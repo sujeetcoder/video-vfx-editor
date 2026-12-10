@@ -25,6 +25,23 @@ from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, project_root, read_json, record_stage, work_dir,  # noqa: E402
                     write_json)
 
+
+def _load_repo_env() -> None:
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.is_file():
+        return
+    for raw in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = name.strip().removeprefix("export ").strip()
+        value = value.strip().strip("\"'")
+        if name and name not in os.environ:
+            os.environ[name] = value
+
+_load_repo_env()
+
 UA = {"User-Agent": "video-vfx-editor/0.1 (local editing)"}
 BAD_LICENSES = ("by-nc", "noncommercial", "by-nd")
 STOPWORDS = set("""the a an and or but if then than this that these those is are was were be been
@@ -86,15 +103,36 @@ def fetch_cached(asset: dict, root: Path, timeout: int = 120) -> Path | None:
     url = asset.get("url")
     if not url:
         return None
+    # Unsplash requires a download event when its photo is used.
+    if asset.get("provider") == "unsplash" and asset.get("category"):
+        try:
+            _provider_get(asset["category"], "unsplash", root,
+                          {"Authorization": f"Client-ID {_key('unsplash')}"}, ttl=86400)
+        except Exception as exc:  # noqa: BLE001 - don't abort other photo providers
+            log(f"WARN Unsplash download event failed: {exc}")
     # NASA ids carry spaces; a raw urlopen refuses them
     alt = asset.get("alt_url")
     fetch_url = urllib.parse.quote(alt or url, safe=":/?=&%+~")
+    if asset.get("provider") == "coverr":
+        root_state = source_state(root, "coverr")
+        if float(root_state.get("sleep_until", 0)) > time.time():
+            return None
+        try:
+            signed = _provider_get(fetch_url, "coverr", root,
+                                   {"x-api-key": _key("coverr") or ""}, ttl=0)
+            fetch_url = signed if isinstance(signed, str) else (
+                signed.get("url") or signed.get("mp4_download") or "")
+            if not fetch_url:
+                return None
+        except Exception as exc:  # noqa: BLE001 - this source is optional
+            log(f"WARN Coverr signed download URL failed: {exc}")
+            return None
     cap = (60 if asset.get("kind") == "video" else 15) * 1024 * 1024
     lib = library(root)
     index_path = lib / "index.json"
     index = read_json(index_path, {"files": {}}) if index_path.is_file() else {"files": {}}
     entry = (index.get("files") or {}).get(url)
-    if entry:
+    if entry and asset.get("provider") != "coverr":
         path = lib / entry["name"]
         if path.is_file() and path.stat().st_size > 1024:
             asset["cached"] = True
@@ -221,10 +259,13 @@ SOURCES = {
                "license": "Pexels License", "license_url": "https://www.pexels.com/license/",
                "credit_required": False,
                "license_note": "free for commercial use, no attribution required"},
-    "pixabay": {"kind": "video+photo", "key_env": "PIXABAY_KEY",
+    "pixabay": {"kind": "video+photo", "key_env": "PIXABAY_API_KEY",
                 "license": "Pixabay Content License", "license_url": "https://pixabay.com/service/license-summary/",
                 "credit_required": False,
                 "license_note": "free for commercial use, no attribution required"},
+    "coverr": {"kind": "video", "key_env": "COVERR_API_KEY",
+               "license": "Coverr License", "license_url": "https://coverr.co/license",
+               "credit_required": False, "license_note": "Coverr license"},
     "openverse": {"kind": "photo", "key_env": None,
                   "license": "CC (per item)", "license_url": "https://creativecommons.org/licenses/",
                   "credit_required": True,
@@ -250,7 +291,8 @@ def available_sources() -> dict:
     out = {}
     for name, spec in SOURCES.items():
         key = spec.get("key_env")
-        ready = True if not key else bool(os.environ.get(key))
+        ready = True if not key else bool(os.environ.get(key) or
+                  (name == "pixabay" and os.environ.get("PIXABAY_KEY")))
         out[name] = {"ready": ready, "key_env": key, "license": spec["license"],
                      "credit_required": spec["credit_required"], "kind": spec["kind"]}
     return out
@@ -274,7 +316,79 @@ def _asset(provider: str, *, title: str, url: str, page: str, kind: str,
 
 def _key(name: str) -> str | None:
     env = SOURCES.get(name, {}).get("key_env")
+    if name == "pixabay":
+        return os.environ.get("PIXABAY_API_KEY") or os.environ.get("PIXABAY_KEY")
     return os.environ.get(env) if env else None
+
+
+def source_state(root: Path, provider: str) -> dict:
+    path = root / "edit" / "stock-state" / f"{provider}.json"
+    return read_json(path, {"provider": provider, "window_started": 0, "requests_used": 0,
+                            "sleep_until": 0, "responses": {}, "last_headers": {}})
+
+
+def _save_source_state(root: Path, provider: str, state: dict) -> None:
+    path = root / "edit" / "stock-state" / f"{provider}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json(path, state)
+
+
+def _provider_get(url: str, provider: str, root: Path, headers: dict | None = None,
+                  ttl: int = 0, timeout: int = 30) -> dict:
+    import hashlib
+    import time as _time
+    state = source_state(root, provider)
+    now = _time.time()
+    if ttl:
+        cache_key = hashlib.sha256(url.encode()).hexdigest()
+        cached = state.get("responses", {}).get(cache_key)
+        if cached and now - float(cached.get("saved_at", 0)) < ttl:
+            return cached["data"]
+    if float(state.get("sleep_until", 0)) > now:
+        raise RuntimeError(f"{provider} paused until {int(state['sleep_until'])}")
+    limit = 50 if provider in ("unsplash", "coverr") else (100 if provider == "pixabay" else None)
+    window = 3600 if provider in ("unsplash", "coverr") else (60 if provider == "pixabay" else None)
+    if window and now - float(state.get("window_started", 0)) >= window:
+        state["window_started"], state["requests_used"] = now, 0
+    if limit and int(state.get("requests_used", 0)) >= limit:
+        state["sleep_until"] = now + 3600
+        _save_source_state(root, provider, state)
+        raise RuntimeError(f"{provider} local request limit reached; paused one hour")
+    request = urllib.request.Request(url, headers={**UA, **(headers or {})})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8", "replace"))
+            hs = {k.lower(): v for k, v in response.headers.items()}
+            state["requests_used"] = int(state.get("requests_used", 0)) + 1
+            if provider == "coverr":
+                try:
+                    state["rate_limit"] = int(hs.get("x-ratelimit-limit", state.get("rate_limit", 50)))
+                    if hs.get("x-ratelimit-remaining") == "0":
+                        state["sleep_until"] = now + 3600
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(body, dict) and (body.get("error") or body.get("message")):
+                detail = str(body.get("error") or body.get("message")).lower()
+                if "quota" in detail or "rate" in detail or "key" in detail:
+                    state["sleep_until"] = now + 3600
+                    _save_source_state(root, provider, state)
+                    raise RuntimeError(f"{provider} auth/quota error; paused one hour")
+            state["last_headers"] = {k: hs[k] for k in
+                ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset") if k in hs}
+            if ttl:
+                state.setdefault("responses", {})[cache_key] = {"saved_at": now, "data": body}
+            _save_source_state(root, provider, state)
+            return body
+    except urllib.error.HTTPError as exc:
+        hs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
+        state["requests_used"] = int(state.get("requests_used", 0)) + 1
+        state["last_headers"] = {k: hs[k] for k in
+            ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset") if k in hs}
+        detail = exc.read(4096).decode("utf-8", "replace").lower()
+        if exc.code in (401, 429) or "quota" in detail or "quota" in str(exc).lower():
+            state["sleep_until"] = now + 3600
+        _save_source_state(root, provider, state)
+        raise
 
 
 def search_pexels(query: str, count: int, kind: str = "video") -> list:
@@ -309,16 +423,18 @@ def search_pixabay(query: str, count: int, kind: str = "video") -> list:
     key = _key("pixabay")
     if not key:
         return []
+    root = project_root()
     if kind == "photo":
-        data = _get("https://pixabay.com/api/?" + urllib.parse.urlencode(
-            {"key": key, "q": query, "per_page": count, "image_type": "photo", "safesearch": "true"}))
+        data = _provider_get("https://pixabay.com/api/?" + urllib.parse.urlencode(
+            {"key": key, "q": query, "per_page": count, "image_type": "photo", "safesearch": "true"}),
+            "pixabay", root, ttl=86400)
         return [_asset("pixabay", title=item.get("tags") or query, url=item.get("largeImageURL"),
                        page=item.get("pageURL"), kind="image", width=item.get("imageWidth"),
                        height=item.get("imageHeight"), creator=item.get("user"),
                        tags=(item.get("tags") or "").split(","))
                 for item in data.get("hits", [])]
-    data = _get("https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
-        {"key": key, "q": query, "per_page": count, "safesearch": "true"}))
+    data = _provider_get("https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
+        {"key": key, "q": query, "per_page": count, "safesearch": "true"}), "pixabay", root, ttl=86400)
     out = []
     for item in data.get("hits", []):
         vids = item.get("videos") or {}
@@ -336,9 +452,10 @@ def search_unsplash(query: str, count: int) -> list:
     key = _key("unsplash")
     if not key:
         return []
-    data = _get("https://api.unsplash.com/search/photos?"
-                + urllib.parse.urlencode({"query": query, "per_page": count, "orientation": "landscape"}),
-                key=key)
+    root = project_root()
+    data = _provider_get("https://api.unsplash.com/search/photos?"
+                         + urllib.parse.urlencode({"query": query, "per_page": count, "orientation": "landscape"}),
+                         "unsplash", root, {"Authorization": f"Client-ID {key}"}, ttl=3600)
     out = []
     for item in data.get("results", []):
         urls = item.get("urls") or {}
@@ -348,7 +465,32 @@ def search_unsplash(query: str, count: int) -> list:
                           width=item.get("width"), height=item.get("height"),
                           creator=(item.get("user") or {}).get("name"),
                           description=item.get("description") or item.get("alt_description") or "",
-                          tags=[tag.get("title", "") for tag in (item.get("tags") or [])]))
+                          tags=[tag.get("title", "") for tag in (item.get("tags") or [])],
+                          category=(item.get("links") or {}).get("download_location")))
+    return out
+
+
+def search_coverr(query: str, count: int) -> list:
+    """Coverr's documented public search route; the OpenAPI search lists no auth."""
+    root = project_root()
+    key = _key("coverr")
+    if not key:
+        return []
+    url = "https://api.coverr.co/videos?" + urllib.parse.urlencode(
+        {"query": query, "page": 0, "page_size": min(count, 100), "urls": "true"})
+    data = _provider_get(url, "coverr", root, {"x-api-key": key}, ttl=86400)
+    items = data if isinstance(data, list) else data.get("videos", data.get("results", []))
+    out = []
+    for item in items[:count]:
+        links = item.get("urls") or {}
+        video_url = links.get("mp4_download")
+        if not video_url:
+            continue
+        out.append(_asset("coverr", title=item.get("title") or query, url=video_url,
+                          page=f"https://coverr.co/videos/{item.get('id', '')}", kind="video",
+                          creator=item.get("contributor_name"), duration=item.get("duration"),
+                          width=item.get("max_width"), height=item.get("max_height"),
+                          description=item.get("description") or "", tags=item.get("tags") or []))
     return out
 
 
@@ -474,7 +616,7 @@ def search_wikimedia_category(topic: str, count: int, max_categories: int = 2) -
 def search_videos(query: str, count: int) -> list:
     """Video clips first: keyed stock when configured, then the keyless archives."""
     out = []
-    for fn in (search_pexels, search_pixabay, search_nasa_videos, search_wikimedia_videos):
+    for fn in (search_coverr, search_pexels, search_pixabay, search_nasa_videos, search_wikimedia_videos):
         try:
             out.extend(fn(query, count))
         except Exception as exc:  # noqa: BLE001 - sources fail independently
@@ -487,7 +629,7 @@ def search_videos(query: str, count: int) -> list:
 def search_stills(query: str, count: int) -> list:
     """Photos only when no clip fits; Unsplash/Pexels/Pixabay stay keyed, Openverse is free."""
     out = []
-    for fn, args in ((search_pexels, (query, count, "photo")), (search_unsplash, (query, count)),
+    for fn, args in ((search_unsplash, (query, count)), (search_pexels, (query, count, "photo")),
                      (search_pixabay, (query, count, "photo"))):
         try:
             out.extend(fn(*args))

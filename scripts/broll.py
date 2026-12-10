@@ -148,7 +148,13 @@ GENERIC = ("video", "videos", "footage", "stock", "clip", "clips", "file", "webm
            "pixabay", "nasa", "public", "domain", "licence", "license", "original",
            "version", "untitled", "media", "category", "categories")
 CONCEPT_INDEX = {word: cid for cid, words in CONCEPT_GROUPS.items() for word in words}
-MIN_MATCHES = 3       # independent content matches a pick needs
+# Weighted semantic fit: objects/actions carry the meaning; people/groups add
+# supporting evidence; places and numbers cannot carry a pick.
+MIN_FIT_SCORE = 2.0
+OBJECT_ACTION_CONCEPTS = {"corruption", "protest", "slogan", "office", "document", "money",
+                          "court", "election", "parliament", "police", "research", "school",
+                          "hospital", "market", "village", "farm", "road", "water", "building"}
+GROUP_CONCEPTS = {"citizen", "audience"}
 ABSTRACT_CONCEPTS = {"mission", "system", "development", "problem", "strength"}
 
 
@@ -181,12 +187,12 @@ def sentence_concepts(text: str) -> dict:
 
 def item_matches(asset: dict, concepts: dict) -> tuple[list, list]:
     """Match evidence across title, description, tags and categories."""
-    evidence = [asset.get("title"), asset.get("description"), asset.get("category"),
-                asset.get("url"), *(asset.get("tags") or []), *(asset.get("categories") or [])]
-    hay = " ".join(str(value or "") for value in evidence).lower()
     matched, nouns = [], []
+    hay = " ".join(str(value or "") for value in (
+        asset.get("title"), asset.get("description"), asset.get("category"),
+        asset.get("url"), *(asset.get("tags") or []), *(asset.get("categories") or []))).lower()
     for cid, synonyms in concepts.items():
-        if any(word in hay for word in synonyms):
+        if any(re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", hay) for word in synonyms):
             matched.append(cid)
             if cid != "place" and not cid.startswith("number:"):
                 nouns.append(cid)
@@ -194,40 +200,44 @@ def item_matches(asset: dict, concepts: dict) -> tuple[list, list]:
 
 
 def fit_item(asset: dict, concepts: dict, media: dict | None = None) -> dict:
-    """The fit rule: 3 content matches, at least one a noun that carries the meaning.
-
-    A place name, a channel name and a bare number are evidence of nothing, so an
-    item that matches only those is rejected whatever else it offers. A title that
-    contains the sentence's own noun outweighs one that merely hints at it.
-    """
+    """Score sentence evidence; require a concrete object/action, never place-only."""
     title = str(asset.get("title") or "").lower()
-    matched, nouns = item_matches(asset, concepts)
-    required = MIN_MATCHES
-    content = [cid for cid in matched if cid != "place" and not cid.startswith("number:")]
-    meaningful_nouns = [cid for cid in content if cid not in ABSTRACT_CONCEPTS]
-    in_title = [cid for cid in meaningful_nouns if any(w in title for w in concepts[cid])]
+    matched, _ = item_matches(asset, concepts)
+    breakdown = []
+    for cid in matched:
+        if cid == "place" or cid.startswith("number:"):
+            weight = 0.05
+        elif cid in OBJECT_ACTION_CONCEPTS:
+            weight = 1.0
+        elif cid in GROUP_CONCEPTS:
+            weight = 0.6
+        else:
+            weight = 0.35
+        terms = concepts.get(cid, ())
+        title_hit = any(term in title for term in terms)
+        if title_hit and cid in OBJECT_ACTION_CONCEPTS:
+            weight += 0.2
+        breakdown.append({"match": cid, "weight": weight, "title": title_hit})
+    score = round(sum(item["weight"] for item in breakdown), 2)
+    has_object_action = any(item["match"] in OBJECT_ACTION_CONCEPTS for item in breakdown)
+    place_only = bool(breakdown) and all(item["match"] == "place" or item["match"].startswith("number:")
+                                         for item in breakdown)
     dur = float((media or {}).get("duration") or 0)
-    fit = 2 * len(nouns) + (len(matched) - len(nouns)) + (2 if in_title else 0)
     if 3.0 <= dur <= 60.0:
-        fit += 1
+        score += 0.1
     elif dur > 90.0:
-        fit -= 2
-    verdict = {"ok": False, "fit": fit, "matched": matched, "nouns": nouns,
-               "required": required, "in_title": in_title}
+        score -= 0.2
+    score = round(score, 2)
+    reason = "score threshold met" if score >= MIN_FIT_SCORE else f"score {score:.2f} below {MIN_FIT_SCORE:.2f}"
     if any(bad in title for bad in BAD_TITLE):
-        verdict["reason"] = "a talk, lecture or trailer title, not footage"
-    elif not concepts:
-        verdict["reason"] = "the sentence names nothing a camera can show"
-    elif len(content) < required:
-        verdict["reason"] = (f"only {len(content)} independent content matches "
-                             f"(needs {required}): {', '.join(matched) or 'none'}")
-    elif not meaningful_nouns:
-        verdict["reason"] = f"no meaning-carrying noun matched ({', '.join(matched)})"
-    else:
-        verdict["ok"] = True
-        verdict["reason"] = ("matched " + ", ".join(matched)
-                             + (f" (title names {', '.join(in_title)})" if in_title else ""))
-    return verdict
+        reason = "a talk, lecture or trailer title, not footage"
+    elif place_only or not has_object_action:
+        reason = "no sentence object/action match; place or number cannot support a pick"
+    ok = (score >= MIN_FIT_SCORE and has_object_action and not place_only
+          and not any(bad in title for bad in BAD_TITLE))
+    return {"ok": ok, "fit": score, "score": score, "matched": matched,
+            "breakdown": breakdown, "has_object_action": has_object_action,
+            "place_only": place_only, "threshold": MIN_FIT_SCORE, "reason": reason}
 
 
 def search_queries(text: str, k: int = 6) -> list[str]:
@@ -463,7 +473,8 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             return
         rejections.append({"title": asset.get("title"), "provider": asset.get("provider"),
                            "kind": asset.get("kind"), "at": stage,
-                           "matched": verdict.get("matched"), "fit": verdict.get("fit"),
+                           "matched": verdict.get("matched"), "score": verdict.get("score", verdict.get("fit")),
+                           "breakdown": verdict.get("breakdown", []),
                            "reason": verdict.get("reason")})
 
     for query in queries:
@@ -495,10 +506,11 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
                                    "fit": verdict["fit"], "matched": verdict["matched"]}, "length")
                 continue
             verdict = fit_item(asset, concepts, media)
-            if verdict["ok"] and verdict["fit"] >= 3:
+            if verdict["ok"]:
                 return {**asset, "path": str(path), "query": query, "media": media,
-                        "fit": verdict["fit"], "matched": verdict["matched"],
-                        "required": verdict["required"], "reason": verdict["reason"],
+                        "fit": verdict["fit"], "score": verdict["score"],
+                        "score_breakdown": verdict["breakdown"], "matched": verdict["matched"],
+                        "required": verdict["threshold"], "reason": verdict["reason"],
                         "reason_why": "names " + ", ".join(verdict["matched"])}
             reject(asset, verdict, "fit")
     # no clip fit: a photo, but only after every video source missed
@@ -513,7 +525,7 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             trace.append({"query": query, "stills": len(found)})
         for asset in found:
             verdict = fit_item(asset, concepts, None)
-            if not verdict["ok"] or verdict["fit"] < 3:
+            if not verdict["ok"]:
                 reject(asset, verdict, "still")
                 continue
             if not has_budget():
@@ -522,8 +534,9 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             media = probe_media(path) if path else None
             if media and media["width"] and media["height"]:
                 return {**asset, "path": str(path), "query": query, "media": media,
-                        "fit": verdict["fit"], "matched": verdict["matched"],
-                        "required": verdict["required"], "reason": verdict["reason"],
+                        "fit": verdict["fit"], "score": verdict["score"],
+                        "score_breakdown": verdict["breakdown"], "matched": verdict["matched"],
+                        "required": verdict["threshold"], "reason": verdict["reason"],
                         "reason_why": "names " + ", ".join(verdict["matched"])}
     return None
 
@@ -707,12 +720,14 @@ def main(argv=None) -> int:
             write_json(manifest, {
                 "count": len(inserts), "requested": count, "duration": round(duration, 3),
                 "run_queries": list(dict.fromkeys(queries_used)),
+                "fit_threshold": MIN_FIT_SCORE,
+                "rejected_candidates": rejected,
                 "share": round(share, 4), "panel": rect, "safe": {
                     "caption_band_top": rect["band_top"], "captions_bottom_pct": CAPTION_PCT},
                 "inserts": inserts, "skipped": skipped, "unresolved": unresolved,
                 "queries": list(dict.fromkeys(queries_used)),
                 "run_queries": list(dict.fromkeys(queries_used)),
-                "rejected": rejected[:60], "rejected_count": len(rejected),
+                "rejected": rejected, "rejected_count": len(rejected),
                 "sources": available_sources()})
             write_json(credits_json, {"video": str(out_path), "items": items,
                                       "note": "credit_required=false means the licence asks for no credit"})
@@ -734,10 +749,11 @@ def main(argv=None) -> int:
                       len(items), "every item has a title, author, licence and URL")
         run.add_check("broll_credit_url", "pass" if not dead else "fail",
                       len(items), "every credit URL answers")
-        weak = [i for i in inserts if len(i.get("matched") or []) < int(i.get("required") or 3)]
+        weak = [i for i in inserts if float(i.get("score") or 0) < MIN_FIT_SCORE
+                or not any(m in OBJECT_ACTION_CONCEPTS for m in i.get("matched", []))]
         run.add_check("broll_fit", "pass" if inserts and not weak else "warn",
                       f"{len(inserts) - len(weak)}/{len(inserts)}" if inserts else 0,
-                      "every pick has 3 content matches and one real noun")
+                      f"score >= {MIN_FIT_SCORE:.1f} plus an object/action match; no place-only pick")
         run.ok(output=str(out_path), artifacts=[str(out_path), str(manifest), str(credits_json),
                                                str(credits_txt)],
                next_cmd=f'python scripts/caption.py "{out_path}" --burn')
