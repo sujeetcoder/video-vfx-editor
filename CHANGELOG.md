@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.4.0 — 2026-12-10
+
+Free b-roll with automatic credits, measured on the same Hindi talking-head clip
+(`V_20261209_125319_N1.mp4`, 16:9, 72.8 s).
+
+### Added
+
+- `stock.py` now speaks to five free sources: Pexels and Pixabay (video + photo,
+  optional keys), Openverse (keyless photos), Wikimedia Commons (keyless video
+  and photos) and NASA (keyless video and photos), plus Unsplash stills when
+  `UNSPLASH_ACCESS_KEY` is set. `available_sources()` reports what is ready, and a
+  missing key is never an error.
+- Every download lands once in `edit/library/broll/` and is indexed by URL, so a
+  second run reads the clip from disk. Downloads are capped (60 MB video / 15 MB
+  photo) and Commons clips come from the 480p transcode, not the 300 MB original.
+- `broll.py` places inserts from the transcript: a sentence earns a cutaway when
+  it names two concrete things (place, object, action, number, example). Each
+  insert records time in/out, source, search words, reason and the sentence.
+  1.5–4 s, muted, 0.22 s fades, at most one per 10 s, and the panel stops above
+  the caption band so burned captions are never covered.
+- `credits.txt` + `credits.json` beside the stage output, copied next to the final
+  render by `export.py`: title, author, source URL, licence, licence URL and a
+  `credit_required` flag that says when no credit is needed.
+- `caption.py --credits` burns a small credit line over the last 3 s (off by
+  default, `--no-credits` keeps it off).
+- Gates: `broll_count`, `broll_share` (< 40%), `broll_caption_overlap` (0 px),
+  `broll_safe_area`, `broll_credit_entries`, `broll_credit_urls` (every URL
+  answers) and `broll_joins` (no black frame at an insert).
+- `tests/test_broll.py`: 10 tests over placement, geometry, fit and credits.
+
+### Fixed
+
+- Wikimedia gave its file URL with tracking parameters, which broke the video
+  check; the path is used now and the mime type decides.
+- NASA collection URLs contain spaces; they are quoted before the request.
+- Openverse answered mostly `by-nc-nd`, which this skill never uses: the search
+  now asks for commercial licences and keeps four times as many results.
+- A clip named "interview", "lecture" or "seminar", or longer than four minutes,
+  is not footage: it is rejected by name and by duration before the download is
+  used.
+
 ## 0.3.0 — 2026-12-10
 
 Transitions and a real sound-design pass, both measured on the Hindi talking-head

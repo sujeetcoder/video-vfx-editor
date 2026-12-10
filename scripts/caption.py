@@ -14,8 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan, encoder_args, fonts_dir  # noqa: E402
 from _contract import InvalidInput, add_common, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, filter_path, project_root,  # noqa: E402
-                    read_json, record_stage, run_cmd, work_dir)
+from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, filter_path,  # noqa: E402
+                    project_root, read_json, record_stage, run_cmd, work_dir)
 
 STYLES = {
     "bold-pop": {"font": "Inter", "size_pct": 0.052, "bold": -1, "upper": True,
@@ -128,6 +128,32 @@ def chars_per_line(width: int, font_px: int) -> int:
     return max(12, int(width * 0.88 / max(font_px * 0.55, 1)))
 
 
+def credits_ass(items: list, width: int, height: int, start: float, end: float,
+                font: str) -> str:
+    """One small credit block for the last seconds: no card, no music, no logo."""
+    res_x, res_y = width, height
+    size = max(14, int(res_y * 0.026))
+    need = [i for i in items if i.get("credit_required")]
+    rows = ["B-roll: " + ", ".join(dict.fromkeys(
+        str(i.get("provider") or "local").capitalize() for i in items))]
+    for item in (need or items)[:3]:
+        title = str(item.get("title") or "").split("|")[0].strip()[:44]
+        author = str(item.get("author") or "unknown")[:28]
+        rows.append(f"{title} - {author} ({item.get('license')})")
+    text = "\\N".join(rows)
+    return "\n".join([
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {res_x}", f"PlayResY: {res_y}",
+        "WrapStyle: 0", "ScaledBorderAndShadow: yes", "", "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+        "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: CRED,{font},{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,"
+        # sits above the caption band (captions stop 16% up): the two never stack
+        f"1,2,1,2,{int(res_x * 0.08)},{int(res_x * 0.08)},{int(res_y * 0.30)},1", "",
+        "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        f"Dialogue: 1,{ass_ts(start)},{ass_ts(end)},CRED,,0,0,0,,{text}", ""])
+
+
 def build_ass(lines, width: int, height: int, style: dict, position: str = "bottom",
               lang: str = "hi", resolution=None) -> str:
     res_x, res_y = resolution or (width, height)
@@ -186,6 +212,10 @@ def main(argv=None) -> int:
     parser.add_argument("--burn", action="store_true", help="also render captions into a copy")
     parser.add_argument("--max-chars", type=int, default=32)
     parser.add_argument("--words", default=None, help="path to words.json")
+    parser.add_argument("--credits", action="store_true",
+                        help="burn a small b-roll credit line over the last 3 s (default off)")
+    parser.add_argument("--no-credits", dest="credits", action="store_false",
+                        help="keep the credit line off the picture (the default)")
     args = parser.parse_args(argv)
     root = project_root(args.project)
     state = ensure_edit(root)
@@ -237,11 +267,29 @@ def main(argv=None) -> int:
         run.add_check("caption_length", "pass" if not bad else "warn", len(bad), "0 lines over limit")
 
         out_path = str(srt)
+        credit_lines = 0
+        if args.credits and not args.dry_run:
+            credit_src = (state.get("stages", {}).get("broll", {}) or {}).get("credits")
+            credit_path = Path(credit_src) if credit_src else work / "credits.json"
+            items = read_json(credit_path, {}).get("items") or [] if credit_path.is_file() else []
+            if items:
+                tail = float(ffprobe_json(path, dry_run=False).get("format", {}).get("duration") or 0)
+                credit_ass = work / "credits.ass"
+                credit_ass.write_text(
+                    credits_ass(items, width, height, max(0.0, tail - 3.0), tail,
+                                DEVANAGARI_FONT if lang in ("hi", "hinglish") else style["font"]),
+                    encoding="utf-8", newline="\n")
+                credit_lines = len(items)
+            else:
+                log("WARN --credits asked for, but no b-roll credits were found")
         if args.burn:
             burned = work / "captioned.mp4"
             font_dir = fonts_dir(root)
+            vf = f"subtitles={filter_path(ass)}:fontsdir={filter_path(font_dir)}"
+            if credit_lines:
+                vf += f",subtitles={filter_path(work / 'credits.ass')}:fontsdir={filter_path(font_dir)}"
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
-                   "-vf", f"subtitles={filter_path(ass)}:fontsdir={filter_path(font_dir)}",
+                   "-vf", vf,
                    *encoder_args(dev["encoder"], 20), "-c:a", "copy", "-movflags", "+faststart", str(burned)]
             run_cmd(cmd, dry_run=args.dry_run, timeout=7200)
             out_path = str(burned)
@@ -249,6 +297,9 @@ def main(argv=None) -> int:
             state = ensure_edit(root)
             record_stage(root, state, "caption", out_path, lines=len(lines), style=style_name, lang=lang)
         artifacts = [str(srt), str(ass)] + ([out_path] if args.burn else [])
+        if credit_lines:
+            artifacts.append(str(work / "credits.ass"))
+            run.add_check("credits_burned", "pass", credit_lines, "inside the last 3 s")
         run.ok(output=out_path, artifacts=artifacts,
                next_cmd=f'python scripts/audio.py "{out_path}" --json')
         if not args.json:

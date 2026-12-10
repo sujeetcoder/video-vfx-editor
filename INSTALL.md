@@ -118,6 +118,28 @@ refused, and upstream deletions are reported as `leftover` rather than removed.
 Add `--agent all --global` to re-link the agent folders. `SKILL.md` §13 is the
 canonical description; restart the agent so it reloads `SKILL.md`.
 
+## 5b. Optional b-roll keys (never required)
+
+Keyless b-roll already works on Openverse, Wikimedia Commons and NASA. These keys
+add stock video and Unsplash stills; read them from the environment, never from a
+file in the repo:
+
+| variable | adds |
+|---|---|
+| `PEXELS_API_KEY` | Pexels videos and photos |
+| `PIXABAY_KEY` | Pixabay videos and photos |
+| `UNSPLASH_ACCESS_KEY` | Unsplash stills |
+
+```bash
+export PEXELS_API_KEY="..."
+export PIXABAY_KEY="..."
+export UNSPLASH_ACCESS_KEY="..."
+```
+
+`python -c "import sys;sys.path.insert(0,'scripts');import stock;print(stock.available_sources())`
+prints which sources are ready. A missing key is never an error: the stage falls
+back to the free archives and says so in `broll.json`.
+
 ## 6. The six install routes
 
 | Route | Command | Tested here |
@@ -153,7 +175,7 @@ Acceptance: `doctor` exits 0 (or lists exact FAIL fixes) with Python
 4. `--device auto`: CUDA → MPS → CPU, one CPU retry on OOM.
 5. Check first, install only what is missing, never reinstall, ask for system installs.
 6. Captions default Hindi (Devanagari); Hinglish and English optional.
-7. Stock: no-key sources only (Openverse, Wikimedia, NASA); Pixabay only with a user key.
+7. Stock: no-key sources always (Openverse, Wikimedia, NASA); Pexels, Pixabay and Unsplash only when the user sets their own key in the environment.
 8. Six install routes; only the tested ones are marked tested.
 9. Zero paid APIs, zero cloud render, zero telemetry, no watermarks.
 

@@ -106,7 +106,7 @@ fallback ranking. This measures clip strength, **not virality** — say so.
 | "train the skill on these links" | `references/style-learning.md` |
 | motion graphics, kinetic type | `references/motion-graphics.md` |
 | sound effects, risers, whooshes | `references/sound-design.md` |
-| free b-roll / stock images + credits | `references/stock-media.md` |
+| free b-roll: sources, cache, placement, credits | `references/stock-media.md` |
 | resuming on a fresh model | `references/continuation.md` |
 | anything failing | `references/troubleshooting.md` |
 | format-specific recipe | `references/playbooks/<name>.md` |
@@ -201,6 +201,8 @@ leave the crop. Keyframes land in `virtual-camera.json`. Zoom ≤1.25×, 180–3
 python scripts/forge.py init "C:/clips/shoot" --job edit   # folder: roles are classified first
 python scripts/camera.py cut.mp4 --preset pan-right --json  # zoom-in|zoom-out|pan-*|tilt-*|ken-burns|none
 python scripts/broll.py camera.mp4 --count 2 --json         # inserts from the spoken topic
+python scripts/broll.py camera.mp4 --count 6 --query "india protest" --json
+python scripts/caption.py broll.mp4 --burn --credits --json  # burn a credit line (off by default)
 ```
 
 A **folder** is a shoot: `assets.py` classifies `video.mp4`, `background.png`,
@@ -209,12 +211,23 @@ extension decides use) and `plan` folds them in — backdrop layout, ducked musi
 bed, local inserts. Nothing is dropped silently; unknown files are listed.
 
 **Motion** is on by default for short-form playbooks (`ken-burns`), still for
-long-form; `--set motion=none|zoom-in|pan-left` overrides. **B-roll** lands on
-sentence boundaries, local assets first, then Openverse/Wikimedia/NASA keyed off
-that sentence's keywords — never a non-commercial licence. Hindi topics need an
-English hint (`--set broll_query="baiga tribe village india"`); keyword search
-alone matches Devanagari poorly. Full rules, presets and the measured map of the
-reference reels: `references/assets-and-motion.md`.
+long-form; `--set motion=none|zoom-in|pan-left` overrides.
+
+**B-roll is transcript-led and credited.** A sentence earns a cutaway only when it
+names two concrete things (a place, object, action, number or example); the reason
+for every insert is in `broll.json`. A folder asset wins, then a free **video**
+clip (Pexels and Pixabay when a key is set, otherwise Wikimedia and NASA), and a
+photo only when no clip fits. Inserts are 1.5–4 s, muted, faded, at most one per
+10 s, and they sit in a panel that stops above the caption band — so burned
+captions are never covered and the speaker gets the frame back between inserts.
+Downloads are cached in `edit/library/broll`, so a second run makes no network
+call. `credits.txt` + `credits.json` are written beside the output and copied next
+to the final render; each item carries title, author, URL, licence and whether a
+credit is required. `caption.py --credits` burns a small credit line over the last
+3 s (default off). Never a non-commercial licence. Hindi topics need an English
+hint (`--set broll_query="baiga tribe village india"`) when the offline vocabulary
+misses the topic. Full rules, presets and the measured map of the reference
+reels: `references/assets-and-motion.md`, `references/stock-media.md`.
 
 **Long form is first class.** `youtube` / `tutorial` / `podcast` render 16:9@30
 with `motion=none`, bottom captions, 3 spaced inserts (0 for `podcast`), no

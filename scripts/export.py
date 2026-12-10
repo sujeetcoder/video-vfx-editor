@@ -109,14 +109,26 @@ def main(argv=None) -> int:
         rc, out = run_cmd(cmd, dry_run=args.dry_run, timeout=7200)
 
         sidecar = out_path.with_suffix(".json")
+        credits = [out_path.parent / "credits.txt", out_path.parent / "credits.json"]
         if not args.dry_run:
             write_json(sidecar, {"preset": preset_name, "width": width, "height": height, "fps": fps,
                                  "encoder": dev["encoder"], "device": dev["resolved"],
                                  "loudness_target": preset["loudness"], "source": str(path)})
+            # credits belong next to the file a viewer gets, not in the work folder
+            broll = (state.get("stages", {}).get("broll") or {})
+            for key, dest in zip(("credits", "credits_txt"), credits):
+                src = broll.get(key)
+                if not src and key == "credits_txt" and broll.get("credits"):
+                    src = str(Path(broll["credits"]).with_suffix(".txt"))
+                if src and Path(src).is_file():
+                    dest.write_bytes(Path(src).read_bytes())
             state = ensure_edit(root)
             record_stage(root, state, "export", out_path, preset=preset_name)
         run.add_check("preset", "pass", preset_name, aspect)
-        run.ok(output=str(out_path), artifacts=[str(out_path), str(sidecar)],
+        run.add_check("credits_copied", "pass" if all(c.is_file() for c in credits) else "warn",
+                      sum(1 for c in credits if c.is_file()), "credits.txt + credits.json beside the render")
+        run.ok(output=str(out_path), artifacts=[str(out_path), str(sidecar),
+                                               *[str(c) for c in credits if c.is_file()]],
                next_cmd=f'python scripts/check.py "{out_path}" --json')
         if not args.json:
             print(f"{preset_name} {width}x{height}@{fps} -> {out_path}")

@@ -11,7 +11,10 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import assets  # noqa: E402
 import camera  # noqa: E402
-from broll import build_graph, pick_slots  # noqa: E402
+from broll import build_graph, plan_inserts  # noqa: E402
+
+PANEL = {"x": 116, "y": 88, "w": 1688, "h": 740, "band_top": 844,
+         "margin": {"top": 88, "bottom": 236, "side": 116}}
 
 
 @pytest.mark.parametrize("name,role", [
@@ -84,38 +87,42 @@ def test_unknown_preset_is_rejected():
 
 
 SEGMENTS = [
-    {"start": 0.0, "end": 2.0, "text": "hook"},
-    {"start": 2.0, "end": 4.0, "text": "one"},
-    {"start": 5.0, "end": 6.0, "text": "too short"},
-    {"start": 8.0, "end": 11.0, "text": "two"},
-    {"start": 14.0, "end": 18.0, "text": "three"},
-    {"start": 19.5, "end": 21.0, "text": "tail"},
+    {"s": 0.0, "e": 2.0, "text": "नमस्कार साथियों"},
+    {"s": 2.0, "e": 6.0, "text": "मैं बाजार गया और 40 रुपये दिये"},
+    {"s": 7.0, "e": 8.0, "text": "बाजार में 4 दुकानें"},
+    {"s": 9.0, "e": 13.0, "text": "गांव का किसान खेत में"},
+    {"s": 14.0, "e": 18.0, "text": "स्कूल और अस्पताल दूर"},
+    {"s": 19.5, "e": 21.0, "text": "मैं चाहता हूं कि सब समझें"},
 ]
 
 
-def test_pick_slots_avoids_the_hook_and_the_tail():
-    slots = pick_slots(SEGMENTS, duration=22.0, count=2)
-    assert [s["text"] for s in slots] == ["one", "three"]
-    assert all(1.5 <= s["start"] <= 20.5 for s in slots)
+def test_plan_inserts_avoids_the_hook_and_the_tail():
+    slots, skipped = plan_inserts(SEGMENTS, {"captions": {}}, duration=22.0, count=2)
+    starts = [s["start"] for s in slots]
+    assert starts and all(1.5 <= s <= 20.5 for s in starts)
+    assert not any(s["text"] == "नमस्कार साथियों" for s in slots)
+    assert any("hook or the last beat" in s["why"] for s in skipped)
 
 
-def test_pick_slots_clamps_length_and_respects_count():
-    slots = pick_slots(SEGMENTS, duration=22.0, count=9)
-    assert len(slots) == 4                      # every eligible sentence, none invented
-    assert all(1.5 <= s["dur"] <= 2.4 for s in slots)
+def test_plan_inserts_clamps_length_and_respects_count():
+    slots, _ = plan_inserts(SEGMENTS, {"captions": {}}, duration=22.0, count=9)
+    assert 0 < len(slots) <= 3                  # the 10 s gap, not the count, is the limit
+    assert all(1.5 <= s["dur"] <= 4.0 for s in slots)
 
 
-def test_pick_slots_is_empty_without_count_or_transcript():
-    assert pick_slots(SEGMENTS, 22.0, 0) == []
-    assert pick_slots([], 22.0, 3) == []
+def test_plan_inserts_is_empty_without_count_or_transcript():
+    assert plan_inserts(SEGMENTS, {"captions": {}}, 22.0, 0) == ([], [])
+    assert plan_inserts([], {"captions": {}}, 22.0, 3) == ([], [])
 
 
 def test_build_graph_opens_and_closes_every_window():
-    inserts = [{"start": 3.0, "dur": 2.0}, {"start": 9.0, "dur": 1.5}]
-    graph, label = build_graph(inserts, 1080, 1920, 30)
+    inserts = [{"start": 3.0, "dur": 2.0, "rect": PANEL},
+               {"start": 9.0, "dur": 1.5, "rect": PANEL}]
+    graph, label = build_graph(inserts, 1080, 1920, 30, PANEL)
     assert label == "v2"
-    assert "overlay=enable='between(t,3.000,5.000)'" in graph
-    assert "overlay=enable='between(t,9.000,10.500)'" in graph
+    assert "enable='between(t,3.000,5.000)'" in graph
+    assert "enable='between(t,9.000,10.500)'" in graph
     assert graph.count("format=rgba") == 2               # alpha is what makes the fade work
     assert "[v1][o2]overlay" in graph                    # second insert stacks on the first
-    assert graph.count("zoompan=z='1.0000+") == 2        # inserts reuse camera.py's move, not a copy
+    assert graph.count("zoompan=z='1.0000+") == 2        # stills reuse camera.py's move, not a copy
+    assert f"overlay=x={PANEL['x']}:y={PANEL['y']}" in graph

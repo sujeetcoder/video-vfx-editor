@@ -13,6 +13,8 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -47,30 +49,106 @@ def keywords(text: str, k: int = 6) -> str:
     return " ".join(ranked)
 
 
-def _get(url: str, timeout: int = 30) -> dict:
-    req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+def _get(url: str, timeout: int = 30, key: str | None = None) -> dict | list:
+    """JSON with one polite retry: anonymous rate limits answer 401/429 now and then."""
+    headers = dict(UA)
+    if key:
+        headers["Authorization"] = key
+    for attempt in (1, 2):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            if attempt == 1 and exc.code in (401, 429, 503):
+                time.sleep(2.0)
+                continue
+            raise
+
+
+def library(root: Path) -> Path:
+    """The small local clip library: one folder, one index, shared by every run."""
+    return root / "edit" / "library" / "broll"
+
+
+def fetch_cached(asset: dict, root: Path, timeout: int = 120) -> Path | None:
+    """Download an asset once; a later run reads it from the library, no network."""
+    url = asset.get("url")
+    if not url:
+        return None
+    # NASA ids carry spaces; a raw urlopen refuses them
+    alt = asset.get("alt_url")
+    fetch_url = urllib.parse.quote(alt or url, safe=":/?=&%+~")
+    cap = (60 if asset.get("kind") == "video" else 15) * 1024 * 1024
+    lib = library(root)
+    index_path = lib / "index.json"
+    index = read_json(index_path, {"files": {}}) if index_path.is_file() else {"files": {}}
+    entry = (index.get("files") or {}).get(url)
+    if entry:
+        path = lib / entry["name"]
+        if path.is_file() and path.stat().st_size > 1024:
+            asset["cached"] = True
+            return path
+    suffix = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    if suffix not in VIDEO_EXT + (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
+        suffix = ".mp4" if asset.get("kind") == "video" else ".jpg"
+    safe = re.sub(r"[^a-zA-Z0-9]+", "-", str(asset.get("title") or "clip"))[:40].strip("-")
+    name = f"{asset.get('provider') or 'local'}-{safe or 'clip'}-{abs(hash(url)) % 10 ** 8:08d}{suffix}"
+    dest = lib / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    try:
+        req = urllib.request.Request(fetch_url, headers=UA)
+        seen = 0
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as fh:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                seen += len(chunk)
+                if seen > cap:
+                    raise ValueError(f"over the {cap >> 20} MB cap")
+                fh.write(chunk)
+        tmp.replace(dest)
+    except Exception as exc:  # noqa: BLE001 - a dead URL must not stop the edit
+        log(f"WARN download failed ({asset.get('provider')}): {exc}")
+        tmp.unlink(missing_ok=True)
+        if alt and fetch_url == urllib.parse.quote(alt, safe=":/?=&%+~"):
+            # the transcode is missing or too big: try the original once
+            asset["alt_url"] = None
+            return fetch_cached(asset, root, timeout)
+        return None
+    index.setdefault("files", {})[url] = {
+        "name": name, "bytes": dest.stat().st_size, "provider": asset.get("provider"),
+        "title": asset.get("title"), "creator": asset.get("creator"),
+        "license": asset.get("license"), "source": asset.get("source"),
+        "kind": asset.get("kind"), "fetched": dest.stat().st_mtime,
+    }
+    write_json(index_path, index)
+    asset["cached"] = False
+    return dest
 
 
 def search_openverse(query: str, count: int) -> list:
+    """Keyless, free only. 'all' returns mostly by-nc-nd, which this skill never uses."""
     url = ("https://api.openverse.org/v1/images/?"
-           + urllib.parse.urlencode({"q": query, "page_size": count, "license_type": "all"}))
+           + urllib.parse.urlencode({"q": query, "page_size": max(count * 4, 12),
+                                     "license_type": "commercial"}))
     data = _get(url)
     out = []
     for item in data.get("results", []):
         licence = (item.get("license") or "").lower()
         if any(bad in licence for bad in BAD_LICENSES):
             continue  # never surface a non-commercial asset
-        out.append({
-            "provider": "openverse", "title": item.get("title") or query,
-            "url": item.get("url"), "thumb": item.get("thumbnail"),
-            "width": item.get("width"), "height": item.get("height"),
-            "license": item.get("license"), "license_version": item.get("license_version"),
-            "creator": item.get("creator"), "source": item.get("foreign_landing_url"),
-            "orientation": "portrait" if (item.get("height") or 0) > (item.get("width") or 0)
-            else ("landscape" if item.get("width") else "square"),
-        })
+        if not item.get("url") or not (item.get("width") or item.get("height")):
+            continue
+        out.append(_asset("openverse", title=item.get("title") or query, url=item.get("url"),
+                          page=item.get("foreign_landing_url"), kind="image",
+                          width=item.get("width"), height=item.get("height"),
+                          creator=item.get("creator"),
+                          license_name=f"cc-{licence} {item.get('license_version') or ''}".strip()))
+        if len(out) >= count:
+            break
     return out
 
 
@@ -112,6 +190,227 @@ def search_nasa(query: str, count: int) -> list:
             "creator": d.get("photographer") or d.get("center"), "source": "https://images.nasa.gov",
             "orientation": "landscape",
         })
+    return out
+
+
+# Every source this skill may touch, its licence and whether a credit is required.
+# Keyless sources must work with no setup; keyed ones stay optional.
+SOURCES = {
+    "pexels": {"kind": "video+photo", "key_env": "PEXELS_API_KEY",
+               "license": "Pexels License", "license_url": "https://www.pexels.com/license/",
+               "credit_required": False,
+               "license_note": "free for commercial use, no attribution required"},
+    "pixabay": {"kind": "video+photo", "key_env": "PIXABAY_KEY",
+                "license": "Pixabay Content License", "license_url": "https://pixabay.com/service/license-summary/",
+                "credit_required": False,
+                "license_note": "free for commercial use, no attribution required"},
+    "openverse": {"kind": "photo", "key_env": None,
+                  "license": "CC (per item)", "license_url": "https://creativecommons.org/licenses/",
+                  "credit_required": True,
+                  "license_note": "credit the title, author and licence"},
+    "wikimedia": {"kind": "video+photo", "key_env": None,
+                  "license": "CC (per file)", "license_url": "https://commons.wikimedia.org/wiki/Commons:Licensing",
+                  "credit_required": True,
+                  "license_note": "credit the title, author and licence"},
+    "nasa": {"kind": "video+photo", "key_env": None,
+             "license": "Public domain (NASA)", "license_url": "https://www.nasa.gov/nasa-brand-center/images-and-media/",
+             "credit_required": False,
+             "license_note": "NASA media is not copyrighted; credit is courtesy only"},
+    "unsplash": {"kind": "photo", "key_env": "UNSPLASH_ACCESS_KEY",
+                  "license": "Unsplash License", "license_url": "https://unsplash.com/license",
+                  "credit_required": False,
+                  "license_note": "free to use, no attribution required (photographer credit is good form)"},
+}
+VIDEO_EXT = (".mp4", ".mov", ".webm", ".mkv", ".ogv", ".m4v", ".avi")
+
+
+def available_sources() -> dict:
+    """Which providers can run right now: keyless ones always, keyed ones when the env var is set."""
+    out = {}
+    for name, spec in SOURCES.items():
+        key = spec.get("key_env")
+        ready = True if not key else bool(os.environ.get(key))
+        out[name] = {"ready": ready, "key_env": key, "license": spec["license"],
+                     "credit_required": spec["credit_required"], "kind": spec["kind"]}
+    return out
+
+
+def _asset(provider: str, *, title: str, url: str, page: str, kind: str,
+           width=None, height=None, creator=None, duration=None, license_name=None) -> dict:
+    spec = SOURCES.get(provider, {})
+    return {"provider": provider, "kind": kind, "title": title or "untitled", "url": url,
+            "source": page, "width": width, "height": height, "creator": creator,
+            "duration": duration, "license": license_name or spec.get("license"),
+            "license_url": spec.get("license_url"),
+            "credit_required": spec.get("credit_required", True),
+            "license_note": spec.get("license_note", ""),
+            "orientation": ("portrait" if (height or 0) > (width or 0) else "landscape")}
+
+
+def _key(name: str) -> str | None:
+    env = SOURCES.get(name, {}).get("key_env")
+    return os.environ.get(env) if env else None
+
+
+def search_pexels(query: str, count: int, kind: str = "video") -> list:
+    key = _key("pexels")
+    if not key:
+        return []
+    if kind == "photo":
+        data = _get("https://api.pexels.com/v1/search?"
+                    + urllib.parse.urlencode({"query": query, "per_page": count}), key=key)
+        return [_asset("pexels", title=item.get("alt") or query, url=item.get("src", {}).get("large2x"),
+                       page=item.get("url"), kind="image", width=item.get("width"),
+                       height=item.get("height"), creator=(item.get("photographer") or {}))
+                for item in data.get("photos", []) if item.get("src")]
+    data = _get("https://api.pexels.com/videos/search?"
+                + urllib.parse.urlencode({"query": query, "per_page": count}), key=key)
+    out = []
+    for item in data.get("videos", []):
+        files = [f for f in item.get("video_files") or [] if f.get("link")]
+        files.sort(key=lambda f: (f.get("width") or 0) if (f.get("width") or 0) <= 1920 else 0, reverse=True)
+        if not files:
+            continue
+        best = files[0]
+        out.append(_asset("pexels", title=item.get("url", "").rstrip("/").split("/")[-1] or query,
+                          url=best.get("link"), page=item.get("url"), kind="video",
+                          width=best.get("width"), height=best.get("height"),
+                          creator=item.get("user", {}).get("name"), duration=item.get("duration")))
+    return out
+
+
+def search_pixabay(query: str, count: int, kind: str = "video") -> list:
+    key = _key("pixabay")
+    if not key:
+        return []
+    if kind == "photo":
+        data = _get("https://pixabay.com/api/?" + urllib.parse.urlencode(
+            {"key": key, "q": query, "per_page": count, "image_type": "photo", "safesearch": "true"}))
+        return [_asset("pixabay", title=item.get("tags") or query, url=item.get("largeImageURL"),
+                       page=item.get("pageURL"), kind="image", width=item.get("imageWidth"),
+                       height=item.get("imageHeight"), creator=item.get("user"))
+                for item in data.get("hits", [])]
+    data = _get("https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
+        {"key": key, "q": query, "per_page": count, "safesearch": "true"}))
+    out = []
+    for item in data.get("hits", []):
+        vids = item.get("videos") or {}
+        best = next((vids[k] for k in ("large", "medium", "small") if (vids.get(k) or {}).get("url")), None)
+        if not best:
+            continue
+        out.append(_asset("pixabay", title=item.get("tags") or query, url=best["url"],
+                          page=item.get("pageURL"), kind="video", width=best.get("width"),
+                          height=best.get("height"), creator=item.get("user"),
+                          duration=item.get("duration")))
+    return out
+
+
+def search_unsplash(query: str, count: int) -> list:
+    key = _key("unsplash")
+    if not key:
+        return []
+    data = _get("https://api.unsplash.com/search/photos?"
+                + urllib.parse.urlencode({"query": query, "per_page": count, "orientation": "landscape"}),
+                key=key)
+    out = []
+    for item in data.get("results", []):
+        urls = item.get("urls") or {}
+        out.append(_asset("unsplash", title=(item.get("alt_description") or query),
+                          url=urls.get("full") or urls.get("regular"),
+                          page=(item.get("links") or {}).get("html"), kind="image",
+                          width=item.get("width"), height=item.get("height"),
+                          creator=(item.get("user") or {}).get("name")))
+    return out
+
+
+def search_nasa_videos(query: str, count: int) -> list:
+    """NASA's image API also indexes video; each collection points at its mp4 files."""
+    data = _get("https://images-api.nasa.gov/search?"
+                + urllib.parse.urlencode({"q": query, "media_type": "video"}))
+    out = []
+    for item in (data.get("collection") or {}).get("items", [])[: max(count, 1)]:
+        meta = item.get("data", [{}])[0]
+        href = item.get("href")
+        if not href:
+            continue
+        # NASA ids and titles end up in the path with spaces; quote them or urlopen refuses
+        href = urllib.parse.quote(href, safe=":/?=&%")
+        try:
+            files = _get(href)
+        except Exception as exc:  # noqa: BLE001 - one collection must not stop the search
+            log(f"WARN nasa collection failed: {exc}")
+            continue
+        links = [f for f in files if isinstance(f, str) and f.lower().endswith((".mp4", ".webm"))]
+        small = [f for f in links if any(t in f.lower() for t in ("mobile", "small", "preview"))]
+        pick = (small or links)
+        if not pick:
+            continue
+        out.append(_asset("nasa", title=meta.get("title") or query, url=pick[0],
+                          page=f"https://images.nasa.gov/details/{meta.get('nasa_id')}", kind="video",
+                          creator=meta.get("photographer") or meta.get("center")))
+    return out
+
+
+def search_wikimedia_videos(query: str, count: int) -> list:
+    params = {"action": "query", "generator": "search", "gsrsearch": f"filetype:video {query}",
+              "gsrnamespace": "6", "gsrlimit": str(count), "prop": "imageinfo",
+              "iiprop": "url|size|extmetadata|mime", "format": "json"}
+    data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params))
+    pages = (data.get("query") or {}).get("pages") or {}
+    out = []
+    for page in pages.values():
+        info = (page.get("imageinfo") or [{}])[0]
+        meta = info.get("extmetadata") or {}
+        lic = ((meta.get("LicenseShortName") or {}).get("value") or "see file page").lower()
+        if any(bad in lic.replace("_", "-") for bad in BAD_LICENSES):
+            continue
+        url = info.get("url")
+        if not url:
+            continue
+        # Commons appends tracking params to the file URL; the path is what matters
+        url = urllib.parse.urlsplit(url)._replace(query="").geturl()
+        if not (str(info.get("mime") or "").startswith("video/") or url.lower().endswith(VIDEO_EXT)):
+            continue
+        asset = _asset("wikimedia", title=page.get("title", query), url=url,
+                       page=info.get("descriptionurl"), kind="video", width=info.get("width"),
+                       height=info.get("height"),
+                       creator=re.sub(r"<[^>]+>", "", (meta.get("Artist") or {}).get("value") or "").strip()
+                       or None, license_name=lic)
+        # originals can be 300 MB; the 480p transcode is the same clip for a fraction
+        name = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+        asset["alt_url"] = ("https://upload.wikimedia.org/wikipedia/commons/transcoded/"
+                           + urllib.parse.urlsplit(url).path.split("/commons/", 1)[-1]
+                           + f"/{name}.480p.vp9.webm")
+        out.append(asset)
+    return out
+
+
+def search_videos(query: str, count: int) -> list:
+    """Video clips first: keyed stock when configured, then the keyless archives."""
+    out = []
+    for fn in (search_pexels, search_pixabay, search_nasa_videos, search_wikimedia_videos):
+        try:
+            out.extend(fn(query, count))
+        except Exception as exc:  # noqa: BLE001 - sources fail independently
+            log(f"WARN {getattr(fn, '__name__', 'video')} failed: {exc}")
+        if len(out) >= count:
+            break
+    return out
+
+
+def search_stills(query: str, count: int) -> list:
+    """Photos only when no clip fits; Unsplash/Pexels/Pixabay stay keyed, Openverse is free."""
+    out = []
+    for fn, args in ((search_pexels, (query, count, "photo")), (search_unsplash, (query, count)),
+                     (search_pixabay, (query, count, "photo"))):
+        try:
+            out.extend(fn(*args))
+        except Exception as exc:  # noqa: BLE001
+            log(f"WARN {getattr(fn, '__name__', 'stills')} failed: {exc}")
+    try:
+        out.extend(search_openverse(query, count))
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN openverse failed: {exc}")
     return out
 
 

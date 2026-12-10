@@ -176,6 +176,75 @@ def report_gates(state: dict, duration: float) -> list:
     return out
 
 
+def find_broll(state: dict) -> tuple[Path | None, Path | None]:
+    """The b-roll manifest and its credits file, wherever the stage put them."""
+    stage = (state.get("stages") or {}).get("broll") or {}
+    manifest = Path(stage["manifest"]) if stage.get("manifest") else None
+    credits = Path(stage["credits"]) if stage.get("credits") else None
+    art = (state.get("artifacts") or {}).get("broll")
+    if manifest is None and art:
+        guess = Path(art).parent / "broll.json"
+        manifest = guess if guess.is_file() else None
+    if credits is None and manifest and (manifest.parent / "credits.json").is_file():
+        credits = manifest.parent / "credits.json"
+    return (manifest if manifest and manifest.is_file() else None,
+            credits if credits and credits.is_file() else None)
+
+
+def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> list:
+    """Every rule the b-roll stage promises, measured on the files it wrote."""
+    checks = []
+    inserts = manifest.get("inserts") or []
+    panel = manifest.get("panel") or {}
+
+    def add(cid, ok, value, target, fix=None, warn_only=False):
+        checks.append({"id": cid, "status": "pass" if ok else ("warn" if warn_only else "fail"),
+                       "value": value, "target": target, "fix": None if ok else fix})
+
+    share = float(manifest.get("share") or 0.0)
+    add("broll_count", "pass" if inserts else "warn", len(inserts),
+        f"{manifest.get('requested', 0)} requested",
+        "no sentence named a concrete thing, or no source matched — widen --query")
+    add("broll_share", share <= 0.40, round(share * 100, 1), "<= 40% of the video",
+        "lower the b-roll count or the insert length")
+    # the panel must stay clear of the caption band and inside the side margins
+    band_top = int(panel.get("band_top") or 0)
+    width = int(manifest.get("width") or panel.get("x", 0) + panel.get("w", 0) + panel.get("x", 0))
+    inside = all(int(i["rect"]["y"]) >= 0 and int(i["rect"]["y"]) + int(i["rect"]["h"]) <= band_top
+                 for i in inserts if i.get("rect"))
+    overlap = sum(int(i.get("caption_overlap_px") or 0) for i in inserts)
+    add("broll_caption_overlap", overlap == 0 and inside, overlap,
+        "0 px over the caption band", "keep the panel above the caption band")
+    add("broll_safe_area", inside, f"panel ends at y={band_top}",
+        "inside the top/bottom margins", "recompute the panel rect from the plan safe zone")
+    # credits: one item per insert, a licence each, and a URL that answers
+    items = credits.get("items") or []
+    paired = len(items) == len(inserts)
+    licensed = all(i.get("license") and i.get("license_url") for i in items)
+    linked = all(str(i.get("source_url") or "").startswith("http") or i.get("provider") == "local"
+                 for i in items)
+    live = all(int(i.get("url_status") or 0) in (200, 206) or i.get("provider") == "local"
+               for i in items)
+    add("broll_credit_entries", paired and licensed and linked, len(items),
+        "one licensed, linked entry per insert", "re-run broll.py; it writes credits.json")
+    add("broll_credit_urls", live, sum(1 for i in items if int(i.get("url_status") or 0) in (200, 206)),
+        "every credit URL answers", "a dead source URL means a dead credit: pick another clip")
+    # no black or broken frame at a join
+    bad = 0
+    for ins in inserts:
+        start = max(0.0, float(ins.get("in") or 0) - 0.1)
+        span_len = float(ins.get("dur") or 0) + 0.2
+        rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "info",
+                           "-ss", f"{start:.3f}", "-t", f"{span_len:.3f}", "-i", str(path),
+                           "-vf", "blackdetect=d=0.05:pix_th=0.10", "-an", "-f", "null", "-"],
+                          timeout=600)
+        runs = [b for b in parse_blackdetect(out) if b["duration"] > 0.05]
+        bad += len(runs)
+    add("broll_joins", bad == 0, bad, "0 black frames at an insert",
+        "a downloaded clip may be broken; delete it from edit/library/broll and re-run")
+    return checks
+
+
 def find_captions(path: Path, state: dict) -> Path | None:
     """The SRT sits beside the file caption.py captioned, not the render."""
     candidates = [path.with_suffix(".srt")]
@@ -251,6 +320,10 @@ def main(argv=None) -> int:
             }
             checks = evaluate(result, result["loudness"], result["black"], result["freeze"],
                               result["caption_report"], plan, sidecar)
+            manifest_path, credits_path = find_broll(state)
+            if manifest_path and credits_path:
+                checks += broll_gates(p, read_json(manifest_path, {}), read_json(credits_path, {}),
+                                      duration)
             checks += report_gates(state, duration)
             for c in checks:
                 run.add_check(f"{p.stem}:{c['id']}", c["status"], c["value"], c["target"])
