@@ -66,7 +66,12 @@ def _get(url: str, timeout: int = 30, key: str | None = None) -> dict | list:
                 return json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             if attempt < len(waits) and exc.code in (401, 429, 503):
-                time.sleep(waits[attempt])
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    delay = min(30.0, float(retry_after)) if retry_after else waits[attempt]
+                except (TypeError, ValueError):
+                    delay = waits[attempt]
+                time.sleep(delay)
                 continue
             raise
 
@@ -135,23 +140,34 @@ def fetch_cached(asset: dict, root: Path, timeout: int = 120) -> Path | None:
 
 
 def search_openverse(query: str, count: int) -> list:
-    """Keyless, free only. 'all' returns mostly by-nc-nd, which this skill never uses."""
+    """Free-only Openverse search with optional OAuth credentials."""
+    token = os.environ.get("OPENVERSE_ACCESS_TOKEN")
+    client_id = os.environ.get("OPENVERSE_CLIENT_ID")
+    client_secret = os.environ.get("OPENVERSE_CLIENT_SECRET")
+    if not token and client_id and client_secret:
+        body = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": client_id,
+                                       "client_secret": client_secret}).encode()
+        req = urllib.request.Request("https://api.openverse.org/v1/auth_tokens/token/", data=body,
+                                     headers={**UA, "Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=20) as response:
+            token = json.loads(response.read().decode("utf-8", "replace")).get("access_token")
     url = ("https://api.openverse.org/v1/images/?"
            + urllib.parse.urlencode({"q": query, "page_size": max(count * 4, 12),
                                      "license_type": "commercial"}))
-    data = _get(url)
+    data = _get(url, key=f"Bearer {token}" if token else None)
     out = []
     for item in data.get("results", []):
         licence = (item.get("license") or "").lower()
         if any(bad in licence for bad in BAD_LICENSES):
-            continue  # never surface a non-commercial asset
+            continue
         if not item.get("url") or not (item.get("width") or item.get("height")):
             continue
-        out.append(_asset("openverse", title=item.get("title") or query, url=item.get("url"),
-                          page=item.get("foreign_landing_url"), kind="image",
-                          width=item.get("width"), height=item.get("height"),
-                          creator=item.get("creator"),
-                          license_name=f"cc-{licence} {item.get('license_version') or ''}".strip()))
+        asset = _asset("openverse", title=item.get("title") or query, url=item.get("url"),
+                       page=item.get("foreign_landing_url"), kind="image",
+                       width=item.get("width"), height=item.get("height"), creator=item.get("creator"),
+                       license_name=f"cc-{licence} {item.get('license_version') or ''}".strip())
+        asset.update(description=item.get("description") or "", tags=item.get("tags") or [])
+        out.append(asset)
         if len(out) >= count:
             break
     return out
@@ -242,7 +258,7 @@ def available_sources() -> dict:
 
 def _asset(provider: str, *, title: str, url: str, page: str, kind: str,
            width=None, height=None, creator=None, duration=None, license_name=None,
-           categories=None) -> dict:
+           categories=None, description=None, tags=None, category=None) -> dict:
     spec = SOURCES.get(provider, {})
     return {"provider": provider, "kind": kind, "title": title or "untitled", "url": url,
             "source": page, "width": width, "height": height, "creator": creator,
@@ -252,6 +268,7 @@ def _asset(provider: str, *, title: str, url: str, page: str, kind: str,
             "license_note": spec.get("license_note", ""),
             # the categories/tags an archive gives us are evidence about the picture
             "categories": [c for c in (categories or []) if c],
+            "description": description or "", "tags": list(tags or []), "category": category or "",
             "orientation": ("portrait" if (height or 0) > (width or 0) else "landscape")}
 
 
@@ -269,7 +286,8 @@ def search_pexels(query: str, count: int, kind: str = "video") -> list:
                     + urllib.parse.urlencode({"query": query, "per_page": count}), key=key)
         return [_asset("pexels", title=item.get("alt") or query, url=item.get("src", {}).get("large2x"),
                        page=item.get("url"), kind="image", width=item.get("width"),
-                       height=item.get("height"), creator=(item.get("photographer") or {}))
+                       height=item.get("height"), creator=item.get("photographer"),
+                       description=item.get("alt") or "")
                 for item in data.get("photos", []) if item.get("src")]
     data = _get("https://api.pexels.com/videos/search?"
                 + urllib.parse.urlencode({"query": query, "per_page": count}), key=key)
@@ -296,7 +314,8 @@ def search_pixabay(query: str, count: int, kind: str = "video") -> list:
             {"key": key, "q": query, "per_page": count, "image_type": "photo", "safesearch": "true"}))
         return [_asset("pixabay", title=item.get("tags") or query, url=item.get("largeImageURL"),
                        page=item.get("pageURL"), kind="image", width=item.get("imageWidth"),
-                       height=item.get("imageHeight"), creator=item.get("user"))
+                       height=item.get("imageHeight"), creator=item.get("user"),
+                       tags=(item.get("tags") or "").split(","))
                 for item in data.get("hits", [])]
     data = _get("https://pixabay.com/api/videos/?" + urllib.parse.urlencode(
         {"key": key, "q": query, "per_page": count, "safesearch": "true"}))
@@ -327,7 +346,9 @@ def search_unsplash(query: str, count: int) -> list:
                           url=urls.get("full") or urls.get("regular"),
                           page=(item.get("links") or {}).get("html"), kind="image",
                           width=item.get("width"), height=item.get("height"),
-                          creator=(item.get("user") or {}).get("name")))
+                          creator=(item.get("user") or {}).get("name"),
+                          description=item.get("description") or item.get("alt_description") or "",
+                          tags=[tag.get("title", "") for tag in (item.get("tags") or [])]))
     return out
 
 

@@ -225,15 +225,26 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
             last_pop = c["time"]
         kept.append(c)
         times.append(c["time"])
-    # density floor: earned cues can be sparse on a quiet clip, so top up with
-    # the next emphasis words until one effect per MIN_PER_SECONDS exists
+    # Fill sparse intervals on an even, quiet cadence. When possible, place the
+    # accent on a word so the existing voice duck is applied by the mix.
     need = int(-(-(duration / MIN_PER_SECONDS) // 1)) if duration else 0
     if len(kept) < need:
-        for c in cands:
-            if len(kept) >= need:
-                break
-            if c in kept or any(abs(c["time"] - t) < MIN_GAP for t in times):
+        for index in range(need):
+            target = min(duration - 0.4, (index + 0.5) * duration / need)
+            if any(abs(target - t) < MIN_GAP for t in times):
                 continue
+            candidates = [c for c in cands if c not in kept
+                          and abs(c["time"] - target) < MIN_PER_SECONDS / 2
+                          and all(abs(c["time"] - t) >= MIN_GAP for t in times)]
+            if candidates:
+                c = min(candidates, key=lambda item: abs(item["time"] - target))
+            else:
+                word = min(words, key=lambda item: abs(float(item.get("s", 0)) - target)) if words else None
+                at = float(word.get("s", target)) if word else target
+                if not (0.4 < at < duration - 0.3) or any(abs(at - t) < MIN_GAP for t in times):
+                    at = target
+                c = {"time": round(at, 3), "type": "click", "prio": 10,
+                     "reason": "quiet cadence accent to maintain the one-per-10-second sound bed"}
             kept.append(c)
             times.append(c["time"])
     cap = max(1, int(duration / MAX_PER_SECONDS))
@@ -246,7 +257,7 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
     out = []
     for c in kept:
         w = on_voice(c["time"], words)
-        gain = BASE_GAIN_DB + (GAP_ON_VOICE_DB if w else 0.0)
+        gain = (-20.0 if c.get("prio", 0) <= 10 else BASE_GAIN_DB) + (GAP_ON_VOICE_DB if w else 0.0)
         reason = c["reason"]
         if w:
             reason += f"; ducked to {gain:.0f} dB under the word '{w.get('w')}'"

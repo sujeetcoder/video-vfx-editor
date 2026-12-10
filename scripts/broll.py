@@ -180,9 +180,10 @@ def sentence_concepts(text: str) -> dict:
 
 
 def item_matches(asset: dict, concepts: dict) -> tuple[list, list]:
-    """Which sentence concepts this item's name and categories prove."""
-    hay = " ".join([str(asset.get("title") or ""), str(asset.get("url") or ""),
-                    " ".join(asset.get("categories") or [])]).lower()
+    """Match evidence across title, description, tags and categories."""
+    evidence = [asset.get("title"), asset.get("description"), asset.get("category"),
+                asset.get("url"), *(asset.get("tags") or []), *(asset.get("categories") or [])]
+    hay = " ".join(str(value or "") for value in evidence).lower()
     matched, nouns = [], []
     for cid, synonyms in concepts.items():
         if any(word in hay for word in synonyms):
@@ -405,13 +406,37 @@ def usable(media: dict | None) -> bool:
 
 
 def archive_queries(concepts: dict, text: str) -> list[str]:
-    """Search words for a sentence: its noun concepts, with the place as a hint."""
-    nouns = [cid for cid in concepts if cid != "place" and not cid.startswith("number:")]
-    ordered = sorted(nouns, key=lambda cid: (len(CONCEPT_GROUPS.get(cid, ())), cid))[:3]
-    base = " ".join(ordered) or keywords(text, 3)
-    queries = [f"{base} india" if "place" in concepts else base, base]
-    queries += [" ".join(ordered[:2]), *ordered[:3]]   # wider to narrower
-    return list(dict.fromkeys(q.strip() for q in queries if q.strip() and not devanagari(q)))[:6]
+    """Create up to three concrete English searches from sentence meaning."""
+    nouns = [cid for cid in concepts if cid not in {"place", "mission", "system", "development", "problem", "strength"}
+             and not cid.startswith("number:")]
+    tokens = set(re.findall(r"[a-z]+", (text or "").lower()))
+    mapped = {word.lower() for token in re.findall(r"[ऀ-ॿ]+", text or "")
+              for word in (english_for(token) or "").split()}
+    subjects = set(nouns) | tokens | mapped
+    phrase_groups = [
+        ({"corruption", "department", "government", "bureaucracy", "office", "system"},
+         ["corruption protest crowd", "government office queue", "official reviewing documents"]),
+        ({"citizen", "people", "public", "crowd", "audience"},
+         ["citizens walking city street", "people protest public square", "community meeting raising hands"]),
+        ({"document", "evidence", "research", "truth", "record", "investigation"},
+         ["government office filing documents", "official reviewing paper records", "journalist investigating corruption"]),
+        ({"question", "answer", "discussion", "meeting"},
+         ["person asking question public meeting", "audience raising hands meeting", "speaker answering audience"]),
+        ({"video", "phone", "mobile", "internet", "follower"},
+         ["man recording video on phone", "people watching phone video", "creator speaking to camera"]),
+        ({"road", "street", "walk", "alone"},
+         ["man walking alone street", "people walking city road", "pedestrians crossing urban street"]),
+    ]
+    queries = []
+    for group, phrases in phrase_groups:
+        if subjects & group:
+            queries.extend(phrases)
+    if not queries:
+        visual = [cid for cid in nouns if cid not in ABSTRACT_CONCEPTS]
+        if visual:
+            subject = visual[0].replace("_", " ")
+            queries.extend([f"{subject} people working", f"{subject} city street", f"{subject} public office"])
+    return list(dict.fromkeys(queries))[:3]
 
 
 def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
@@ -430,6 +455,8 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             trace.append({"why": "the sentence names nothing a camera can show"})
         return None
     queries = archive_queries(concepts, text)
+    if trace is not None:
+        trace.extend({"query": query, "source": "video+category+stills"} for query in queries)
 
     def reject(asset: dict, verdict: dict, stage: str) -> None:
         if rejections is None:
@@ -629,12 +656,15 @@ def main(argv=None) -> int:
                 slot["hits"] = [*slot.get("hits", []), f"explicit topic: {topic}"]
 
         inserts, unresolved, rejected = [], [], []
+        queries_used = []
         for slot in slots:
             trace: list = []
             asset = resolve({**slot, "hits": [topic] if topic else slot["hits"]},
                             local, root, out_cfg.get("aspect", "16:9"), trace, rejected)
+            queries_used.extend(item["query"] for item in trace if item.get("query"))
             if not asset:
-                unresolved.append({"start": slot["start"], "text": slot["text"], "why": "no asset matched"})
+                unresolved.append({"start": slot["start"], "text": slot["text"], "why": "no asset matched",
+                                   "queries": [item["query"] for item in trace if item.get("query")]})
                 continue
             band = caption_band(rect, width, height)
             if asset.get("kind") == "video":
@@ -676,9 +706,12 @@ def main(argv=None) -> int:
         if not args.dry_run:
             write_json(manifest, {
                 "count": len(inserts), "requested": count, "duration": round(duration, 3),
+                "run_queries": list(dict.fromkeys(queries_used)),
                 "share": round(share, 4), "panel": rect, "safe": {
                     "caption_band_top": rect["band_top"], "captions_bottom_pct": CAPTION_PCT},
                 "inserts": inserts, "skipped": skipped, "unresolved": unresolved,
+                "queries": list(dict.fromkeys(queries_used)),
+                "run_queries": list(dict.fromkeys(queries_used)),
                 "rejected": rejected[:60], "rejected_count": len(rejected),
                 "sources": available_sources()})
             write_json(credits_json, {"video": str(out_path), "items": items,
