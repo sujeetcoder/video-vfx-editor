@@ -12,16 +12,28 @@ from __future__ import annotations
 
 import argparse
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan, encoder_args  # noqa: E402
 from _contract import add_common, log, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffprobe_json, ffmpeg_bin, project_root,  # noqa: E402
-                    record_stage, run_cmd, work_dir, write_json)
+from _paths import (ensure_edit, expand_inputs, ffprobe_json, ffmpeg_bin, filter_path,  # noqa: E402
+                    project_root, record_stage, run_cmd, work_dir, write_json)
 
 ASPECTS = {"9:16": (1080, 1920), "1:1": (1080, 1080), "4:5": (1080, 1350), "16:9": (1920, 1080)}
+
+
+@lru_cache(maxsize=1)
+def filter_script_flag() -> str:
+    """The flag that reads a filtergraph from a file on THIS ffmpeg build.
+
+    ``-filter_complex_script`` was removed in FFmpeg 8; the generic
+    ``-/<option> <file>`` form is its replacement. Detect once, never guess.
+    """
+    _rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-h", "full"], timeout=120)
+    return "-filter_complex_script" if "filter_complex_script" in out else "-/filter_complex"
 
 
 # --------------------------------------------------------------------------
@@ -66,11 +78,14 @@ def keyframes_from_faces(faces, fps: float, src_w: int, src_h: int, out_aspect: 
     return kfs
 
 
-def build_crop_expression(kfs, src_w: int, src_h: int, out_w: int, out_h: int, zoom_max: float = 1.25) -> dict:
-    """Return {w,h,x,y} ffmpeg expressions for a constant-size moving crop."""
-    if not kfs:
-        kfs = [{"t": 0.0, "center": [0.5, 0.5], "zoom": 1.0}]
-    # tightest crop that can still cover the output aspect at max zoom
+# The AVExpr parser rejects a deeply nested crop path (50 nested if() is too
+# many on FFmpeg 8/9), and on Windows the same path is past the 32 KB command
+# line long before that. Past this many keyframes the path moves to `sendcmd`.
+EXPR_MAX_KEYFRAMES = 40
+
+
+def crop_size(src_w: int, src_h: int, out_w: int, out_h: int, zoom_max: float = 1.25) -> tuple:
+    """Even crop box: the tightest window that still covers the output aspect."""
     target_ratio = out_w / out_h
     if src_w / src_h > target_ratio:
         crop_h = int(src_h / zoom_max)
@@ -78,18 +93,37 @@ def build_crop_expression(kfs, src_w: int, src_h: int, out_w: int, out_h: int, z
     else:
         crop_w = int(src_w / zoom_max)
         crop_h = int(crop_w / target_ratio)
-    crop_w -= crop_w % 2
-    crop_h -= crop_h % 2
+    return crop_w - crop_w % 2, crop_h - crop_h % 2
+
+
+def crop_positions(kfs, src_w: int, src_h: int, crop_w: int, crop_h: int) -> list:
+    """[(t, x, y)] in source pixels: the crop path the camera follows."""
     max_x = max(src_w - crop_w, 0)
     max_y = max(src_h - crop_h, 0)
-
-    def px(kf):
+    out = []
+    for kf in kfs or []:
         cx = float(kf["center"][0]) * src_w - crop_w / 2
         cy = float(kf["center"][1]) * src_h - crop_h / 2
-        return max(0.0, min(max_x, cx)), max(0.0, min(max_y, cy))
+        out.append((max(0.0, float(kf.get("t", 0.0))),
+                    max(0.0, min(max_x, cx)), max(0.0, min(max_y, cy))))
+    return out
 
-    xs = [px(k)[0] for k in kfs]
-    ys = [px(k)[1] for k in kfs]
+
+def crop_commands(positions) -> str:
+    """sendcmd file: one crop x/y pair per keyframe, no expression, no length limit."""
+    lines = [f"{t:.3f} crop x {int(round(x))}; {t:.3f} crop y {int(round(y))};"
+             for t, x, y in positions]
+    return "\n".join(lines) + "\n"
+
+
+def build_crop_expression(kfs, src_w: int, src_h: int, out_w: int, out_h: int, zoom_max: float = 1.25) -> dict:
+    """Return {w,h,x,y} ffmpeg expressions for a constant-size moving crop."""
+    if not kfs:
+        kfs = [{"t": 0.0, "center": [0.5, 0.5], "zoom": 1.0}]
+    crop_w, crop_h = crop_size(src_w, src_h, out_w, out_h, zoom_max)
+    pts = crop_positions(kfs, src_w, src_h, crop_w, crop_h)
+    xs = [p[1] for p in pts]
+    ys = [p[2] for p in pts]
 
     def expr(values):
         if len(values) == 1:
@@ -192,21 +226,47 @@ def main(argv=None) -> int:
         run.add_check("faces", "pass" if faces else "warn", len(faces), ">= 1 tracked face")
 
         out_path = Path(args.out) if args.out else work / f"reframed-{args.aspect.replace(':', 'x')}.mp4"
+        # A tracked path of 900+ keyframes is ~130 KB of nested if(), which is past
+        # the Windows 32 KB command line AND past the FFmpeg expression parser
+        # (50 nested if() is already too many). So the shot is driven from files:
+        #   - over EXPR_MAX_KEYFRAMES, sendcmd sets crop x/y at each keyframe time;
+        #   - the filtergraph itself is written to a script file, never argv.
+        tag = args.aspect.replace(":", "x")
+        cmd_path = work / f"reframe-{tag}.cmd"
+        using_sendcmd = False
         if args.layout == "contain":
-            vf = (f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
-                  f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black,boxblur=0:0")
+            graph = (f"[0:v]scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+                     f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black[base]")
+        elif len(kfs) > EXPR_MAX_KEYFRAMES:
+            positions = crop_positions(kfs, src_w, src_h, cam["crop_w"], cam["crop_h"])
+            if not args.dry_run:
+                cmd_path.write_text(crop_commands(positions), encoding="utf-8", newline="\n")
+            using_sendcmd = True
+            log(f"crop path: {len(positions)} keyframes -> {cmd_path.name}")
+            graph = (f"[0:v]sendcmd=f={filter_path(cmd_path)},"
+                     f"crop={cam['crop_w']}:{cam['crop_h']}:x=0:y=0[base]")
         else:
-            vf = (f"crop={cam['w']}:{cam['h']}:x='{cam['x']}':y='{cam['y']}',"
-                  f"scale={out_w}:{out_h}:flags=lanczos,setsar=1")
-        cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path), "-vf", vf,
+            graph = (f"[0:v]crop={cam['w']}:{cam['h']}:x='{cam['x']}':y='{cam['y']}'[base]")
+        graph += f";[base]scale={out_w}:{out_h}:flags=lanczos,setsar=1,format=yuv420p[v]"
+        graph_path = work / f"reframe-{tag}.filter"
+        if not args.dry_run:
+            graph_path.write_text(graph, encoding="utf-8", newline="\n")
+        log(f"filtergraph {len(graph)} chars -> {graph_path.name}")
+        cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+               filter_script_flag(), str(graph_path), "-map", "[v]", "-map", "0:a?",
                *encoder_args(dev["encoder"], 19), "-c:a", "aac", "-b:a", "192k",
                "-movflags", "+faststart", str(out_path)]
-        run_cmd(cmd, dry_run=args.dry_run, timeout=7200)
+        # check=True: a graph ffmpeg could not parse used to leave a missing file
+        # behind with a green stage status. The render must fail loudly instead.
+        run_cmd(cmd, dry_run=args.dry_run, timeout=7200, check=not args.dry_run)
 
         if not args.dry_run:
             state = ensure_edit(root)
             record_stage(root, state, "reframe", out_path, aspect=args.aspect, faces=len(faces))
-        run.ok(output=str(out_path), artifacts=[str(out_path), str(cam_path)],
+        arts = [str(out_path), str(cam_path), str(graph_path)]
+        if using_sendcmd:
+            arts.append(str(cmd_path))
+        run.ok(output=str(out_path), artifacts=arts,
                next_cmd=f'python scripts/caption.py "{out_path}" --burn --json')
         if not args.json:
             print(f"{args.aspect} {args.layout}: {len(kfs)} keyframes, keep={keep:.0%} -> {out_path}")

@@ -34,7 +34,10 @@ def synth(path: Path, kind: str, duration: float = 1.0, sr: int = 48000) -> Path
                   f"highpass=f=300,lowpass=f=6000,afade=t=in:st=0:d={duration * 0.3:.2f},"
                   f"afade=t=out:st={duration * 0.6:.2f}:d={duration * 0.4:.2f}",
         "tick": "sine=f=1800:duration=0.05,afade=t=out:st=0:d=0.05",
-        "impact": f"sine=f=70:duration={min(duration, 0.8)}:afade=t=out:st=0:d={min(duration, 0.8)}",
+        # afade is a filter, not a `sine` source option: a `:` there makes FFmpeg
+        # fail with "Could not set non-existent option 'afade'". Chain it with a comma.
+        "impact": f"sine=f=70:duration={min(duration, 0.8)},"
+                  f"afade=t=in:st=0:d=0.005,afade=t=out:st=0:d={min(duration, 0.8)}",
         "riser": f"sine=f=200:duration={duration},asetrate=48000,atempo=1.0,"
                  f"afade=t=in:st=0:d=0.2,volume=0.6",
     }[kind]
@@ -116,7 +119,9 @@ def main(argv=None) -> int:
                         dry_run=args.dry_run, timeout=600)
             else:
                 synth(clip, args.type)
-        plan = read_json(state.get("artifacts", {}).get("plan"), {}) or {}
+        # sfx place also runs on a bare project (no plan yet); read_json(None) raises.
+        plan_path = (state.get("artifacts") or {}).get("plan")
+        plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
         sfx_per_min = ((plan.get("style") or {}).get("sfx_per_min")
                        or (plan.get("audio") or {}).get("sfx_per_min") or 4.0)
         if len(times) / max(float(plan.get("output", {}).get("target_duration") or 60) / 60, 0.1) > sfx_per_min:
@@ -129,7 +134,10 @@ def main(argv=None) -> int:
             filters.append(f"[1:a]volume={args.gain}dB,afade=t=in:st=0:d=0.02,"
                            f"afade=t=out:st=0.15:d=0.02,adelay={delay}|{delay}[s{i}]")
             labels.append(f"[s{i}]")
-        filters.append("".join(labels) + f"amix=inputs={len(times) + 1}:duration=first:dropout_transition=0[a]")
+        # normalize=0: amix scales every input by 1/inputs by default, which dropped
+        # the voice ~9 dB under a -18 dB hit and buried the very effect it placed.
+        filters.append("".join(labels) + f"amix=inputs={len(times) + 1}:duration=first:"
+                                        f"dropout_transition=0:normalize=0[a]")
         cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path), "-i", str(clip),
                "-filter_complex", ";".join(filters), "-map", "0:v?", "-map", "[a]",
                *encoder_args(dev["encoder"], 20), "-c:a", "aac", "-b:a", "192k",
