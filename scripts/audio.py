@@ -14,9 +14,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan  # noqa: E402
-from _contract import add_common, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_json,  # noqa: E402
-                    record_stage, run_cmd, work_dir)
+from _contract import add_common, log, stage  # noqa: E402
+from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root,  # noqa: E402
+                    read_json, record_stage, run_cmd, work_dir)
 
 DEHUM_FREQS = (50, 60, 100, 120)
 
@@ -30,18 +30,60 @@ def loudnorm_filter(loudness: float, true_peak: float, measured: dict | None = N
     return ln
 
 
-def mix_graph(voice_chain: str, music_db: float, tail: str) -> str:
-    """Duck the bed under the voice, mix without amix's level halving, then normalise the MIX.
+def measure_lufs(path: Path) -> float | None:
+    """Integrated loudness of a file (fast ebur128 decode), or None."""
+    rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-i", str(path),
+                       "-af", "ebur128=peak=none", "-f", "null", "-"])
+    if rc != 0:
+        return None
+    hits = re.findall(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", out)
+    return float(hits[-1]) if hits else None
 
-    `normalize=0` keeps the voice at its own target; the loudnorm in `tail` is what
-    holds the result at the target once the bed is added (amix default + dynaudnorm
-    used to drag a -14 delivery to -19).
+
+def bed_gain(music: Path, voice_lufs: float, music_db: float) -> float:
+    """Gain that puts the bed itself `music_db` under the voice, not a raw offset.
+
+    A loud master and a quiet one need different numbers: with -18 dB applied
+    blindly a -9 LUFS track still sits on top of the voice. Measured, both land
+    `music_db` under the normalised voice."""
+    bed = measure_lufs(music)
+    if bed is None:
+        return music_db
+    return (voice_lufs + music_db) - bed
+
+
+def extras_graph(voice_chain: str, sfx: list, tp_lin: float, music_db: float = -18.0,
+                 music: bool = False) -> str:
+    """Voice chain -> (ducked bed) + sound effects -> one mix -> true-peak limiter.
+
+    The bed sits `music_db` (default -18 dB) under the voice and is compressed by
+    the voice (sidechain). amix keeps normalize=0 so the voice is never divided
+    down, and the limiter holds the true peak at the plan ceiling.
     """
-    return (f"[0:a]{voice_chain}[voice];"
-            f"[1:a]volume={music_db}dB,aloop=loop=-1:size=2e9[bed];"
-            f"[bed][voice]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400:makeup=1[duck];"
-            f"[voice][duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"alimiter=limit=0.9{tail}[a]")
+    # the voice feeds the mix and the sidechain: without asplit ffmpeg gives the
+    # second consumer silence and the bed plays alone
+    if music:
+        parts = [f"[0:a]{voice_chain},asplit=2[voice][sc]"]
+    else:
+        parts = [f"[0:a]{voice_chain}[voice]"]
+    labels = ["[voice]"]
+    idx = 1
+    if music:
+        parts.append(f"[{idx}:a]volume={music_db:.1f}dB,aloop=loop=-1:size=2e9[bed]")
+        parts.append("[bed][sc]sidechaincompress=threshold=0.05:ratio=8:attack=20:"
+                     "release=400:makeup=1[duck]")
+        labels.append("[duck]")
+        idx += 1
+    for i, p in enumerate(sfx):
+        ms = int(float(p["time"]) * 1000)
+        parts.append(f"[{idx}:a]volume={p['gain_db']}dB,aresample=48000,"
+                     f"aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={ms}|{ms}[s{i}]")
+        labels.append(f"[s{i}]")
+        idx += 1
+    parts.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:"
+                                   f"dropout_transition=0:normalize=0[mix]")
+    parts.append(f"[mix]alimiter=limit={tp_lin:.4f}:level=false[a]")
+    return ";".join(parts)
 
 
 def build_chain(denoise: bool = True, dehum: bool = True, deess: bool = True,
@@ -82,6 +124,7 @@ def main(argv=None) -> int:
     parser.add_argument("--music-db", type=float, default=-18.0)
     parser.add_argument("--duck-db", type=float, default=1.5)
     parser.add_argument("--no-denoise", action="store_true")
+    parser.add_argument("--no-sfx", action="store_true", help="skip the planned sound effects")
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
     root = project_root(args.project)
@@ -114,20 +157,37 @@ def main(argv=None) -> int:
                              highpass=int((plan.get("audio") or {}).get("highpass", 80)),
                              loudness=target, true_peak=tp, measured=measured)
 
+        # the planned effects live on the finished timeline; place them here so the
+        # loudness and true-peak gates are measured on the real delivery
+        lib_dir = work_dir(root, "sfx")
+        sfx_plan = []
+        if not args.no_sfx:
+            plan_file = Path((state.get("artifacts") or {}).get("sfx") or lib_dir / "sfx-plan.json")
+            if plan_file.is_file():
+                planned = read_json(plan_file, {}).get("placements") or []
+                sfx_plan = [p for p in planned if (lib_dir / f"{p.get('type')}.wav").is_file()]
+                if planned and not sfx_plan:
+                    raise InvalidInput(
+                        f"the sfx plan names {len(planned)} effects but none of the wavs exist in {lib_dir}",
+                        fix=f'python scripts/sfx.py design "{path}" --json  # rebuilds the library')
+        tp_lin = min(0.99, 10 ** (float((plan.get("output") or {}).get("true_peak", -1.0)) / 20.0))
+
         music = args.music or (plan.get("audio") or {}).get("music")
+        bed_db = args.music_db
         if music:
             bed = expand_inputs([music])[0]
-            # pass 2: measure the mix itself, so the bed cannot drag the delivery off target
-            rc, mix_out = run_cmd(
-                [ffmpeg_bin(), "-hide_banner", "-nostdin", "-i", str(path), "-stream_loop", "-1",
-                 "-i", str(bed), "-filter_complex",
-                 mix_graph(chain2, args.music_db, f",{loudnorm_filter(target, tp)}:print_format=json"),
-                 "-map", "[a]", "-f", "null", "-"], dry_run=args.dry_run, timeout=3600)
-            mix_measured = {} if args.dry_run else parse_loudnorm(mix_out)
-            graph = mix_graph(chain2, args.music_db,
-                              f",{loudnorm_filter(target, tp, mix_measured)}" if mix_measured else "")
-            cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path), "-stream_loop", "-1",
-                   "-i", str(bed), "-filter_complex", graph, "-map", "0:v?", "-map", "[a]",
+            if not args.dry_run:
+                bed_db = bed_gain(bed, target, args.music_db)
+            log(f"bed gain {bed_db:+.1f} dB ({args.music_db:.0f} dB under the {target:.0f} LUFS voice)")
+        if music or sfx_plan:
+            graph = extras_graph(chain2, sfx_plan, tp_lin, bed_db, music=bool(music))
+            extra = []
+            if music:
+                extra += ["-stream_loop", "-1", "-i", str(bed)]
+            for p in sfx_plan:
+                extra += ["-i", str(lib_dir / f"{p['type']}.wav")]
+            cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path), *extra,
+                   "-filter_complex", graph, "-map", "0:v?", "-map", "[a]",
                    "-c:v", "copy", "-c:a", "pcm_s24le", "-ar", "48000",
                    "-shortest", str(out_path)]
         else:
@@ -135,12 +195,18 @@ def main(argv=None) -> int:
                    "-map", "0:v?", "-map", "0:a:0", "-af", chain2,
                    "-c:v", "copy", "-c:a", "pcm_s24le", "-ar", "48000",
                    str(out_path)]
-        run_cmd(cmd, dry_run=args.dry_run, timeout=7200)
+        run_cmd(cmd, dry_run=args.dry_run, timeout=7200, check=not args.dry_run)
 
         if not args.dry_run:
             state = ensure_edit(root)
-            record_stage(root, state, "audio", out_path, target_lufs=target)
-        run.add_check("loudness_target", "pass", target, f"{target}±1 LUFS")
+            record_stage(root, state, "audio", out_path, target_lufs=target, sfx=len(sfx_plan))
+        heard = None if args.dry_run else measure_lufs(out_path)
+        on_target = heard is not None and abs(heard - target) <= 1.0
+        run.add_check("loudness_target", "pass" if on_target else "warn",
+                      f"{heard} LUFS" if heard is not None else "not measured",
+                      f"{target}±1 LUFS")
+        run.add_check("sfx_mixed", "pass" if (sfx_plan or args.no_sfx) else "warn",
+                      len(sfx_plan), f"effects in the mix, {args.music_db:.0f} dB bed")
         run.ok(output=str(out_path), artifacts=[str(out_path)],
                next_cmd=f'python scripts/export.py "{out_path}" --json')
         if not args.json:

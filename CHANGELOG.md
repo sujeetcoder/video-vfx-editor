@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.3.0 — 2026-12-10
+
+Transitions and a real sound-design pass, both measured on the Hindi talking-head
+clip (`V_20261209_125319_N1.mp4`, 16:9, 72.7 s).
+
+### Added
+
+- `scripts/transitions.py`: decides per cut from three measured signals (the
+  silence the cut removed, framing correlation, luma/colour delta) and renders
+  with `xfade` + `acrossfade` only where one is earned. Four built-in looks
+  (dissolve, slide, zoom, light-leak), 0.2–0.4 s, never two within 2.5 s.
+  Writes `transitions.json` + `transitions.md` with index, time, type, length and
+  reason for every cut.
+- `scripts/sfx.py design`: a six-effect local library (`whoosh, riser, impact,
+  click, pop, swoosh`) synthesised with `aevalsrc`/`anoisesrc`, and automatic
+  placement at cut joins, pauses ≥1.2 s, the loudest word of each sentence and
+  frame-difference spikes. Every placement carries time, type, level and reason.
+- `audio.py` mixes the plan after the voice chain: `amix normalize=0`, a −18 dB
+  sidechain-ducked music bed, and a true-peak limiter.
+- `check.py` gates `transition_count`, `transition_length`, `transition_black`,
+  `transition_freeze`, `sfx_count` and `sfx_density` from the stage reports.
+- `references/transitions.md`; `references/sound-design.md` rewritten.
+
+### Fixed
+
+- `transitions.py` sampled the cut file with source timestamps, so every
+  measurement past the cut length was wrong; it now samples the source.
+- Blend handles were capped at 0.2 s instead of half the transition, which made
+  the render longer than the cut. The render now matches the cut exactly.
+- `_caps.filter_script_flag()`: one place that knows FFmpeg 8 dropped
+  `-filter_complex_script` for `-/filter_complex`.
+- `transitions.py` fed the cut file to a graph that trims source times, so the
+  last five segments had no material and the render came out 17.7 s short with
+  no error. It now reads the source.
+- `sfx.py design` wrote a plan without synthesising the library, and `audio.py`
+  silently mixed nothing because it skips placements whose wav is missing. The
+  stage now builds the wavs, checks them (`sfx_library`) and `audio.py` raises
+  instead of shipping a silent plan.
+- `audio.py` measured the bed gain (`bed_gain`): −18 dB is now 18 dB under the
+  normalised voice, not 18 dB off the track's own level. The music path also
+  reused `[voice]` for `amix` and the sidechain, which gave the mix a silent
+  voice and the bed alone (−22 LUFS). Fixed with `asplit`.
+- `asr.py` kept a stale `asr.wav` and its transcript after a re-render, and its
+  cache branch did not record the stage, so `forge run` looped on `asr` forever.
+  The wav is re-extracted when the input is newer, the cache records itself, and
+  `forge` now stops with `stage_not_recorded` after 3 repeats instead of looping.
+
 ## 0.2.1 — 2026-11-28
 
 Cleanup of the 0.2.0 surface; no behaviour change, one real render re-verified.

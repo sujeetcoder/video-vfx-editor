@@ -31,7 +31,11 @@ PROMPTS = {
 
 def extract_audio(path: Path, work: Path, dry_run: bool = False) -> Path:
     wav = work / "asr.wav"
-    if wav.is_file() and wav.stat().st_size > 1000:
+    # stale wav: a re-render (a transition, a new cut) must be re-extracted,
+    # otherwise the transcript belongs to the previous timeline
+    fresh = (wav.is_file() and wav.stat().st_size > 1000
+             and path.is_file() and wav.stat().st_mtime >= path.stat().st_mtime)
+    if fresh:
         return wav
     run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
              "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)],
@@ -184,6 +188,8 @@ def main(argv=None) -> int:
             if (cached.get("audio_hash") == digest and cached.get("lang") == args.lang
                     and cached.get("model") == args.model):
                 log("using cached transcript")
+                record_stage(root, state, "asr", out_path,
+                             words=len(cached.get("words") or []), backend=cached.get("backend", "cache"))
                 run.ok(output=str(out_path), artifacts=[str(out_path)],
                        next_cmd="python scripts/caption.py <cut.mp4>")
                 return 0

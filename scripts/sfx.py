@@ -1,67 +1,294 @@
 #!/usr/bin/env python3
-"""Sound design: suggest / make / place / mix, via the earshot bridge.
+"""Sound design: a local SFX library, automatic placement, and mixing.
 
+    python scripts/sfx.py make whoosh --json                 # one effect
+    python scripts/sfx.py design captioned.mp4 --json        # plan the whole bed
     python scripts/sfx.py suggest --at 2.4 --type whoosh --json
-    python scripts/sfx.py make "soft whoosh" --json
-    python scripts/sfx.py place video.mp4 --at 2.4,8.1 --type whoosh --json
+    python scripts/sfx.py place video.mp4 --at 2.4 --type impact --json
+
+Every effect is synthesised with FFmpeg's own sources (aevalsrc / anoisesrc):
+no samples to license, no API key, no network. `earshot` is optional and only
+used when it is installed; the synth path always works alone.
+
+Placement is measured, not random: cut joins, long pauses, the loudest word of
+each sentence and frame-difference spikes. Every placement carries its reason.
 """
 from __future__ import annotations
 
 import argparse
 import importlib.util
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _caps import capabilities, device_plan, encoder_args  # noqa: E402
-from _contract import InvalidInput, MissingCapability, add_common, stage  # noqa: E402
+from _caps import capabilities, device_plan, encoder_args, filter_script_flag  # noqa: E402
+from _contract import InvalidInput, MissingCapability, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_json,  # noqa: E402
-                    run_cmd, work_dir, write_json)
+                    record_stage, run_cmd, work_dir, write_json)
 
-TYPES = ("whoosh", "tick", "impact", "riser")
+KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh")
+# type -> (seconds, lavfi source). Envelopes use afade, never volume expressions:
+# the expression form evaluates t before the first frame and logs NaN.
+LIBRARY = {
+    # air moving past: pink noise swept by an envelope, peaks at 0.18 s
+    "whoosh": (0.55, "anoisesrc=color=pink:duration=0.55:amplitude=0.9,"
+                     "highpass=f=350,lowpass=f=7000,"
+                     "afade=t=in:st=0:d=0.18:curve=tri,afade=t=out:st=0:d=0.55:curve=tri"),
+    # build-up: sine that climbs 160 -> 680 Hz while the level swells
+    "riser": (1.10, "aevalsrc=exprs='0.30*sin(2*PI*(160+520*t)*t)':d=1.1:s=48000,"
+                    "afade=t=in:st=0:d=1.0:curve=exp,afade=t=out:st=1.05:d=0.05"),
+    # body thump plus a short click transient, with a little room on the tail
+    "impact": (0.70, "aevalsrc=exprs='0.85*sin(2*PI*62*t)*exp(-8*t)"
+                     "+0.30*sin(2*PI*1500*t)*exp(-55*t)':d=0.7:s=48000,"
+                     "aecho=0.7:0.5:18:0.2"),
+    # a tiny marker under a word
+    "click": (0.06, "aevalsrc=exprs='0.55*sin(2*PI*2400*t)*exp(-80*t)':d=0.06:s=48000"),
+    # mouth pop: 520 Hz falling fast
+    "pop": (0.12, "aevalsrc=exprs='0.6*sin(2*PI*(520-1800*t)*t)*exp(-26*t)':d=0.12:s=48000"),
+    # brighter, shorter air for picture transitions
+    "swoosh": (0.40, "anoisesrc=color=white:duration=0.40:amplitude=0.9,"
+                     "highpass=f=1200,lowpass=f=9000,"
+                     "afade=t=in:st=0:d=0.08:curve=tri,afade=t=out:st=0:d=0.40:curve=tri,"
+                     "aecho=0.6:0.4:12:0.15"),
+}
+
+# --- placement policy -------------------------------------------------------
+MIN_GAP = 0.8            # two effects never sit closer than this
+MIN_PER_SECONDS = 10.0   # density gate: at least one effect every 10 s
+MAX_PER_SECONDS = 8.0    # ...and never more than one every 8 s
+EMPHASIS_EVERY = 12.0    # one word accent per 12 s: more reads as a tic
+CUT_PAUSE = 0.75         # a whoosh only on a cut that also ends a phrase
+GAP_ON_VOICE_DB = -6.0   # extra cut when the effect lands on a spoken word
+BASE_GAIN_DB = -14.0
+PAUSE_MIN = 1.2          # a pause this long earns a riser
+OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
 
 
 def earshot_available() -> bool:
     return importlib.util.find_spec("earshot") is not None or shutil.which("earshot") is not None
 
 
-def synth(path: Path, kind: str, duration: float = 1.0, sr: int = 48000) -> Path:
-    """Deterministic FFmpeg synthesis. Used only behind --synth (earshot is the real bridge)."""
-    src = {
-        "whoosh": f"anoisesrc=color=pink:duration={duration}:amplitude=0.5,"
-                  f"highpass=f=300,lowpass=f=6000,afade=t=in:st=0:d={duration * 0.3:.2f},"
-                  f"afade=t=out:st={duration * 0.6:.2f}:d={duration * 0.4:.2f}",
-        "tick": "sine=f=1800:duration=0.05,afade=t=out:st=0:d=0.05",
-        # afade is a filter, not a `sine` source option: a `:` there makes FFmpeg
-        # fail with "Could not set non-existent option 'afade'". Chain it with a comma.
-        "impact": f"sine=f=70:duration={min(duration, 0.8)},"
-                  f"afade=t=in:st=0:d=0.005,afade=t=out:st=0:d={min(duration, 0.8)}",
-        "riser": f"sine=f=200:duration={duration},asetrate=48000,atempo=1.0,"
-                 f"afade=t=in:st=0:d=0.2,volume=0.6",
-    }[kind]
+# --------------------------------------------------------------------------
+# library
+# --------------------------------------------------------------------------
+def synth(path: Path, kind: str, sr: int = 48000) -> Path:
+    """Render one effect from FFmpeg sources. Deterministic: same bytes every time."""
+    if kind not in LIBRARY:
+        raise InvalidInput(f"unknown sfx type '{kind}'", fix=f"choose one of {list(KINDS)}")
+    _duration, src = LIBRARY[kind]
     path.parent.mkdir(parents=True, exist_ok=True)
     run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-f", "lavfi", "-i", src,
              "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le", str(path)], timeout=120, check=True)
     return path
 
 
+def ensure_library(work: Path, dry_run: bool = False) -> dict:
+    """Every type on disk once; cached across runs."""
+    out = {}
+    for kind in KINDS:
+        p = work / f"{kind}.wav"
+        if not p.is_file() and not dry_run:
+            synth(p, kind)
+        out[kind] = p
+    return out
+
+
+# --------------------------------------------------------------------------
+# measurement
+# --------------------------------------------------------------------------
+def _raw(cmd: list, timeout: int = 600) -> bytes:
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    return proc.stdout or b""
+
+
+def word_levels(video: Path, words: list, work: Path, sr: int = 16000) -> list:
+    """RMS of the voice under every word (one decode, no per-word ffmpeg calls)."""
+    if not words:
+        return []
+    try:
+        import numpy as np
+    except ImportError:
+        return []
+    wav = work / "voice.wav"
+    if not wav.is_file():
+        run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(video),
+                 "-vn", "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le", str(wav)],
+                timeout=1800, check=True)
+    data = np.fromfile(str(wav), dtype="<i2").astype("float32") / 32768.0
+    out = []
+    for w in words:
+        a = max(0, int(float(w.get("s", w.get("start", 0))) * sr))
+        b = min(len(data), int(float(w.get("e", w.get("end", 0))) * sr))
+        out.append(float(np.sqrt(np.mean(data[a:b] ** 2))) if b > a else 0.0)
+    return out
+
+
+def motion_peaks(video: Path, fps: int = 10, limit: int = 6, width: int = 96, height: int = 54) -> list:
+    """Frame-difference spikes: big gesture or a body shift. Cheap, one decode."""
+    try:
+        import numpy as np
+    except ImportError:
+        return []
+    raw = _raw([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "error", "-i", str(video),
+                "-vf", f"fps={fps},scale={width}:{height},format=gray",
+                "-f", "rawvideo", "-"])
+    if len(raw) < width * height * 3:
+        return []
+    arr = np.frombuffer(raw, dtype="uint8")
+    frames = arr[: len(arr) // (width * height) * width * height].reshape(-1, height, width)
+    frames = frames.astype("float32")
+    diff = np.abs(np.diff(frames, axis=0)).mean(axis=(1, 2))
+    if not len(diff):
+        return []
+    thr = float(diff.mean() + 2.0 * diff.std())
+    peaks, last = [], -99.0
+    for i in np.argsort(diff)[::-1]:
+        t = float(i + 1) / fps
+        if diff[i] < thr or t - last < 2.0:
+            continue
+        peaks.append({"t": round(t, 2), "score": round(float(diff[i]), 2)})
+        last = t
+        if len(peaks) >= limit:
+            break
+    return sorted(peaks, key=lambda p: p["t"])
+
+
+def sentence_groups(words: list) -> list:
+    """Split the word list after sentence punctuation, keeping each group whole."""
+    groups, cur = [], []
+    for w in words:
+        cur.append(w)
+        if str(w.get("w", "")).strip().endswith(("।", ".", "?", "!", "॥")):
+            groups.append(cur)
+            cur = []
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def on_voice(t: float, words: list) -> dict | None:
+    for w in words:
+        if float(w.get("s", w.get("start", 0))) - OVERLAP_PAD <= t <= float(w.get("e", w.get("end", 0))) + OVERLAP_PAD:
+            return w
+    return None
+
+
+def place_plan(duration: float, words: list, cuts: list, motion: list,
+               levels: list | None = None) -> list:
+    """Decide every placement. Pure: same input, same output, so it can be reviewed."""
+    cands = []
+    for cut in cuts or []:
+        t = float(cut.get("out_time", cut.get("time", 0)) or 0)
+        if not (0.4 < t < duration - 0.3):
+            continue
+        if cut.get("used"):
+            cands.append({"time": t, "type": "swoosh", "prio": 100,
+                          "reason": f"transition {cut.get('type')} at cut {cut.get('index')}"})
+        elif float(cut.get("pause") or 0) >= CUT_PAUSE:
+            # a whoosh on every breath trim is the classic amateur tell: only
+            # cuts that also end a phrase get one
+            cands.append({"time": t, "type": "whoosh", "prio": 90,
+                          "reason": f"hard cut {cut.get('index')} after a "
+                                    f"{float(cut.get('pause') or 0):.1f}s pause"})
+    for a, b in zip(words, words[1:]):
+        gap = float(b.get("s", 0)) - float(a.get("e", 0))
+        if gap >= PAUSE_MIN:
+            at = max(float(a.get("e", 0)) + 0.10, float(b.get("s", 0)) - 1.0)
+            if 0.4 < at < duration - 0.3:
+                cands.append({"time": round(at, 3), "type": "riser", "prio": 70,
+                              "reason": f"long pause of {gap:.1f}s before the next line"})
+    if levels and len(levels) == len(words):
+        for group in sentence_groups(words):
+            loud = max(group, key=lambda w: levels[words.index(w)])
+            at = float(loud.get("s", 0))
+            if 0.4 < at < duration - 0.3:
+                cands.append({"time": round(at, 3), "type": "pop", "prio": 60,
+                              "reason": f"emphasis: '{loud.get('w')}' is the loudest word in its sentence"})
+    for peak in motion or []:
+        t = float(peak["t"])
+        if 0.4 < t < duration - 0.3:
+            cands.append({"time": round(t, 3), "type": "whoosh", "prio": 50,
+                          "reason": f"motion cue: frame change {peak['score']} (above the median)"})
+
+    # keep the strongest candidate inside MIN_GAP, then hold the density band
+    cands.sort(key=lambda c: (-c["prio"], c["time"]))
+    kept, times, last_pop = [], [], -99.0
+    for c in cands:
+        if any(abs(c["time"] - t) < MIN_GAP for t in times):
+            continue
+        if c["type"] == "pop" and (c["time"] - last_pop) < EMPHASIS_EVERY:
+            continue
+        if c["type"] == "pop":
+            last_pop = c["time"]
+        kept.append(c)
+        times.append(c["time"])
+    # density floor: earned cues can be sparse on a quiet clip, so top up with
+    # the next emphasis words until one effect per MIN_PER_SECONDS exists
+    need = int(-(-(duration / MIN_PER_SECONDS) // 1)) if duration else 0
+    if len(kept) < need:
+        for c in cands:
+            if len(kept) >= need:
+                break
+            if c in kept or any(abs(c["time"] - t) < MIN_GAP for t in times):
+                continue
+            kept.append(c)
+            times.append(c["time"])
+    cap = max(1, int(duration / MAX_PER_SECONDS))
+    if len(kept) > cap:
+        # over the ceiling: drop the weakest, never the cuts (they carry the picture)
+        kept.sort(key=lambda c: (-c["prio"], c["time"]))
+        kept = kept[:cap]
+    kept.sort(key=lambda c: c["time"])
+
+    out = []
+    for c in kept:
+        w = on_voice(c["time"], words)
+        gain = BASE_GAIN_DB + (GAP_ON_VOICE_DB if w else 0.0)
+        reason = c["reason"]
+        if w:
+            reason += f"; ducked to {gain:.0f} dB under the word '{w.get('w')}'"
+        out.append({"time": round(c["time"], 3), "type": c["type"], "gain_db": round(gain, 1),
+                    "overlaps_voice": bool(w), "reason": reason})
+    return out
+
+
+def density(placements: list, duration: float) -> dict:
+    n = len(placements)
+    per_min = round(n / (duration / 60.0), 2) if duration else 0.0
+    need = (duration / MIN_PER_SECONDS) if duration else 0
+    return {"count": n, "per_minute": per_min,
+            "seconds_per_sfx": round(duration / n, 2) if n else None,
+            "min_required": int(-(-need // 1)) if duration else 0,
+            "ok": n >= need}
+
+
+def plan_table(placements: list) -> str:
+    lines = ["| # | time | type | level | reason |", "|---|---|---|---|---|"]
+    for i, p in enumerate(placements, 1):
+        lines.append(f"| {i} | {p['time']:.2f} s | {p['type']} | {p['gain_db']:.1f} dB | {p['reason']} |")
+    return "\n".join(lines)
+
+
 def suggest(at: float, kind: str) -> dict:
     return {"at": round(at, 3), "type": kind, "gain_db": -18.0, "fade_ms": 20,
-            "reason": {"whoosh": "covers a cut", "tick": "accent on a word",
+            "reason": {"whoosh": "covers a cut", "swoosh": "sits under a transition",
+                       "click": "accent on a word", "pop": "emphasis on a word",
                        "impact": "lands a hard cut", "riser": "builds into the hook"}[kind]}
 
 
+# --------------------------------------------------------------------------
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Suggest, make and place SFX")
+    parser = argparse.ArgumentParser(description="Design, make and place sound effects")
     add_common(parser)
-    parser.add_argument("command", choices=["suggest", "make", "place"])
-    parser.add_argument("target", nargs="?", default=None, help="words for make / video for place")
+    parser.add_argument("command", choices=["suggest", "make", "design", "place"])
+    parser.add_argument("target", nargs="?", default=None, help="type for make / video for design+place")
     parser.add_argument("--at", default=None, help="seconds, comma-separated")
-    parser.add_argument("--type", default="whoosh", choices=TYPES)
+    parser.add_argument("--type", default=None, choices=KINDS)
     parser.add_argument("--gain", type=float, default=-18.0)
-    parser.add_argument("--synth", action="store_true", help="explicit FFmpeg synth fallback (no earshot)")
+    parser.add_argument("--synth", action="store_true", help="force the FFmpeg synth (no earshot)")
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
     root = project_root(args.project)
@@ -70,86 +297,138 @@ def main(argv=None) -> int:
     dev = device_plan(args.device, caps)
 
     with stage("sfx", args) as run:
-        run.device = "cpu"  # earshot is CPU by design
+        run.device = "cpu"  # the synth is CPU by design
         work = work_dir(root, "sfx")
+
         if args.command == "suggest":
+            kind = args.type or "whoosh"
             times = [float(x) for x in (args.at or "0").split(",") if x.strip()]
-            items = [suggest(t, args.type) for t in times]
+            items = [suggest(t, kind) for t in times]
             out_path = work / "suggestions.json"
             if not args.dry_run:
                 write_json(out_path, {"sfx": items})
             run.ok(output=str(out_path), artifacts=[str(out_path)],
-                   next_cmd="python scripts/sfx.py place <video> --at ... --type whoosh")
+                   next_cmd="python scripts/sfx.py design <video> --json")
             if not args.json:
                 for it in items:
                     print(f"{it['at']}s {it['type']} {it['gain_db']}dB — {it['reason']}")
             return 0
 
-        if not earshot_available() and not args.synth:
-            raise MissingCapability(
-                "earshot is not installed",
-                fix="python -m pip install --user earshot  (or pass --synth for a plain FFmpeg fallback)",
-                doc="references/sound-design.md",
-            )
-        if not earshot_available() and args.synth:
-            run.warn("using the FFmpeg synth fallback, not earshot")
-
         if args.command == "make":
-            words = args.target or "whoosh"
-            out = Path(args.out) if args.out else work / f"{words.replace(' ', '-')}.wav"
-            if earshot_available():
-                rc, txt = run_cmd([sys.executable, "-m", "earshot", "make", words, "-o", str(out)],
+            kind = args.type or (args.target if args.target in KINDS else "whoosh")
+            out = Path(args.out) if args.out else work / f"{kind}.wav"
+            if earshot_available() and not args.synth:
+                rc, txt = run_cmd([sys.executable, "-m", "earshot", "make", kind, "-o", str(out)],
                                   dry_run=args.dry_run, timeout=600)
                 if rc != 0:
-                    raise InvalidInput(f"earshot failed: {txt[-400:]}", fix="pass --synth")
+                    log("earshot failed; falling back to the FFmpeg synth")
+                    synth(out, kind)
             else:
-                synth(out, args.type if args.type else "whoosh")
-            run.ok(output=str(out), artifacts=[str(out)], next_cmd="python scripts/sfx.py place <video> --at 2.4")
+                synth(out, kind)
+            run.ok(output=str(out), artifacts=[str(out)],
+                   next_cmd=f"python scripts/sfx.py design <video> --json")
+            if not args.json:
+                print(f"{kind} -> {out}")
             return 0
 
-        # place
         if not args.target:
-            raise InvalidInput("place needs a video", fix="python scripts/sfx.py place video.mp4 --at 2.4")
+            raise InvalidInput("design/place needs a video",
+                               fix="python scripts/sfx.py design captioned.mp4 --json")
         path = expand_inputs([args.target])[0]
-        times = [float(x) for x in (args.at or "1.0").split(",") if x.strip()]
-        clip = work / f"{args.type}.wav"
-        if not clip.is_file():
-            if earshot_available():
-                run_cmd([sys.executable, "-m", "earshot", "make", args.type, "-o", str(clip)],
-                        dry_run=args.dry_run, timeout=600)
-            else:
-                synth(clip, args.type)
-        # sfx place also runs on a bare project (no plan yet); read_json(None) raises.
-        plan_path = (state.get("artifacts") or {}).get("plan")
-        plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
-        sfx_per_min = ((plan.get("style") or {}).get("sfx_per_min")
-                       or (plan.get("audio") or {}).get("sfx_per_min") or 4.0)
-        if len(times) / max(float(plan.get("output", {}).get("target_duration") or 60) / 60, 0.1) > sfx_per_min:
-            run.warn(f"{len(times)} SFX exceeds the style budget of {sfx_per_min}/min")
+        art = state.get("artifacts") or {}
+        # the transitions stage writes transitions.json beside its render
+        info = {}
+        if art.get("transitions"):
+            base = Path(art["transitions"])
+            for cand in (base.with_name("transitions.json"), base.with_suffix(".json")):
+                if cand.is_file():
+                    info = read_json(cand, {})
+                    break
+        words_path = art.get("asr")
+        words = read_json(words_path, {}).get("words", []) if words_path and Path(words_path).is_file() else []
+        if not words:
+            w2 = work_dir(root, f"p-{path.stem}") / "words.json"
+            if w2.is_file():
+                words = read_json(w2, {}).get("words", [])
+        if not words:
+            raise InvalidInput("no transcript for the sfx planner",
+                               fix=f'python scripts/asr.py "{path}" --lang hi --json')
+        duration = float(info.get("duration_out") or words[-1].get("e", 0) or 0)
 
+        if args.command == "design":
+            levels = [] if args.dry_run else word_levels(path, words, work)
+            peaks = [] if args.dry_run else motion_peaks(path)
+            placements = place_plan(duration, words, info.get("cuts") or [], peaks, levels)
+            stat = density(placements, duration)
+            # the mix reads these wavs; a plan without them is a silent plan
+            lib = {} if args.dry_run else ensure_library(work)
+            missing = sorted({p["type"] for p in placements} - set(lib))
+            out_path = work / "sfx-plan.json"
+            if not args.dry_run:
+                write_json(out_path, {"schema": 1, "duration": round(duration, 3),
+                                      "min_gap": MIN_GAP, "density": stat,
+                                      "motion_peaks": peaks, "placements": placements})
+                state = ensure_edit(root)
+                record_stage(root, state, "sfx", out_path, count=stat["count"])
+                (work / "sfx.md").write_text(
+                    f"# Sound design — {stat['count']} effects over {duration:.1f}s "
+                    f"({stat['per_minute']}/min)\n\n" + plan_table(placements) + "\n",
+                    encoding="utf-8", newline="\n")
+            run.add_check("sfx_density", "pass" if stat["ok"] else "warn",
+                          stat["count"], f">= {stat['min_required']} (1 per {MIN_PER_SECONDS:.0f}s)")
+            run.add_check("sfx_library", "fail" if missing else "pass",
+                          len(lib), "effect wavs on disk" if not missing
+                          else f"missing: {', '.join(missing)}")
+            run.add_check("sfx_on_voice", "pass",
+                          sum(1 for p in placements if p["overlaps_voice"]), "ducked under the voice")
+            run.ok(output=str(out_path), artifacts=[str(out_path)],
+                   next_cmd=f'python scripts/audio.py "{path}" --json')
+            if not args.json:
+                print(plan_table(placements))
+                print(f"\n{stat['count']} effects, {stat['per_minute']}/min, "
+                      f"1 every {stat['seconds_per_sfx']}s -> {out_path}")
+            return 0
+
+        # place: mix the plan (or --at) straight into a video copy
+        keep = ensure_library(work, args.dry_run)
+        if args.at:
+            times = [float(x) for x in args.at.split(",") if x.strip()]
+            kind = args.type or "impact"
+            plan = [{"time": t, "type": kind, "gain_db": args.gain} for t in times]
+        else:
+            plan = read_json(work / "sfx-plan.json", {}).get("placements") or []
+            if not plan:
+                raise InvalidInput("no sfx plan to place",
+                                   fix=f'python scripts/sfx.py design "{path}" --json')
+        if not plan:
+            raise InvalidInput("the plan is empty", fix="python scripts/sfx.py design <video>")
         out_path = Path(args.out) if args.out else work / f"{path.stem}-sfx.mp4"
-        filters, labels = [], ["[0:a]"]
-        for i, t in enumerate(times):
-            delay = int(t * 1000)
-            filters.append(f"[1:a]volume={args.gain}dB,afade=t=in:st=0:d=0.02,"
-                           f"afade=t=out:st=0.15:d=0.02,adelay={delay}|{delay}[s{i}]")
+        cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path)]
+        for p in plan:
+            cmd += ["-i", str(keep[p["type"]])]
+        parts, labels = [], ["[0:a]"]
+        for i, p in enumerate(plan, 1):
+            delay = int(float(p["time"]) * 1000)
+            parts.append(f"[{i}:a]volume={p['gain_db']}dB,adelay={delay}|{delay}[s{i}]")
             labels.append(f"[s{i}]")
-        # normalize=0: amix scales every input by 1/inputs by default, which dropped
-        # the voice ~9 dB under a -18 dB hit and buried the very effect it placed.
-        filters.append("".join(labels) + f"amix=inputs={len(times) + 1}:duration=first:"
-                                        f"dropout_transition=0:normalize=0[a]")
-        cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path), "-i", str(clip),
-               "-filter_complex", ";".join(filters), "-map", "0:v?", "-map", "[a]",
-               *encoder_args(dev["encoder"], 20), "-c:a", "aac", "-b:a", "192k",
-               "-movflags", "+faststart", "-shortest", str(out_path)]
-        run_cmd(cmd, dry_run=args.dry_run, timeout=3600, check=not args.dry_run)
-        sidecar = work / "sfx.json"
+        parts.append("".join(labels) + f"amix=inputs={len(plan) + 1}:duration=first:"
+                                       f"dropout_transition=0:normalize=0[a]")
+        graph_path = work / "sfx-place.filter"
         if not args.dry_run:
-            write_json(sidecar, {"type": args.type, "at": times, "gain_db": args.gain})
-        run.add_check("sfx_placed", "pass" if times else "warn", len(times), ">= 1")
-        run.ok(output=str(out_path), artifacts=[str(out_path)], next_cmd="python scripts/check.py <out>")
+            graph_path.write_text(";".join(parts), encoding="utf-8", newline="\n")
+        cmd += [filter_script_flag(), str(graph_path), "-map", "0:v?", "-map", "[a]",
+                *encoder_args(dev["encoder"], 20), "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart", "-shortest", str(out_path)]
+        run_cmd(cmd, dry_run=args.dry_run, timeout=3600, check=not args.dry_run)
+        if not args.dry_run:
+            write_json(work / "sfx.json", {"count": len(plan), "placements": plan})
+            state = ensure_edit(root)
+            record_stage(root, state, "sfx", out_path, count=len(plan))
+        run.add_check("sfx_placed", "pass" if plan else "warn", len(plan), ">= 1")
+        run.ok(output=str(out_path), artifacts=[str(out_path)],
+               next_cmd=f'python scripts/check.py "{out_path}"')
         if not args.json:
-            print(f"{len(times)} {args.type} placed at -18 dB -> {out_path}")
+            print(f"{len(plan)} effects placed -> {out_path}")
     return 0
 
 

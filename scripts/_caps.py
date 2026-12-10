@@ -357,6 +357,26 @@ def device_plan(pref: str, caps: dict) -> dict:
     }
 
 
+_SCRIPT_FLAG: str | None = None
+
+
+def filter_script_flag() -> str:
+    """The flag that reads a filtergraph from a file on THIS ffmpeg build.
+
+    ``-filter_complex_script`` exists up to FFmpeg 7; FFmpeg 8 replaced it with
+    the generic ``-/<option> <file>`` form. Detect once, never guess: a long
+    graph must never go on the Windows command line, and the old flag makes
+    ffmpeg fail with "Unrecognized option".
+    """
+    global _SCRIPT_FLAG
+    if _SCRIPT_FLAG is None:
+        ffmpeg = os.environ.get("VFE_FFMPEG") or which("ffmpeg") or local_bin("ffmpeg")
+        _rc, out = _run([str(ffmpeg), "-hide_banner", "-h", "full"], timeout=120)
+        _SCRIPT_FLAG = ("-filter_complex_script" if "filter_complex_script" in out
+                        else "-/filter_complex")
+    return _SCRIPT_FLAG
+
+
 def encoder_args(encoder: str, crf: int = 20) -> list:
     if encoder.endswith("nvenc"):
         return ["-c:v", encoder, "-preset", "p5", "-cq", str(crf), "-rc", "vbr", "-b:v", "0"]

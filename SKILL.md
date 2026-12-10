@@ -4,7 +4,7 @@ description: Professional video editing AND clipping on the local machine with F
 license: MIT (code) + CC-BY-4.0 (prose)
 compatibility: Claude Code, Codex, OpenCode, Cursor, Gemini CLI, GitHub Copilot CLI, Freebuff. Requires Python 3.11-3.13 (3.12.16 auto-provisioned user-locally), FFmpeg with libass, Node 22 (20 acceptable).
 metadata:
-  version: 0.2.1
+  version: 0.3.0
   runtime: python+ffmpeg+node
   models: 100k-context
   install: INSTALL.md
@@ -35,7 +35,9 @@ python scripts/probe.py "<ingested>" --quick --json
 python scripts/intake.py --json            # ask these 5–8 questions in chat
 python scripts/plan.py "<probe.json>" --json
 python scripts/cut.py "<source>" --json
+python scripts/transitions.py "<cut>" --json        # only the cuts that earn one
 python scripts/asr.py "<cut>" --lang hi --json
+python scripts/sfx.py design "<cut>" --json        # sound design plan, no render
 python scripts/caption.py "<cut>" --lang hi --json
 python scripts/audio.py "<cut>" --json
 python scripts/export.py "<audio>" --json
@@ -93,6 +95,7 @@ fallback ranking. This measures clip strength, **not virality** — say so.
 
 | Situation | Read |
 |---|---|
+| transitions on the cuts, light leaks | `references/transitions.md` |
 | green screen / uneven lighting | `references/chroma-key.md` |
 | no green screen, cut the person out | `references/person-matte.md` |
 | captions look wrong, Hindi shaping, karaoke | `references/captions.md` |
@@ -150,6 +153,8 @@ model**, so switching models re-transcribes instead of reusing the old words.
 8. clip gates: hook ≤1.5 s, sentence-aligned start/end, subject inside crop
 9. motion gates: frame-diff energy, no text overflow
 10. style deviation report when a profile is active
+11. transitions: 0.2–0.4 s, count reported, no black and no freeze inside a blend
+12. sound design: at least one effect per 10 s, voice level measured before/after
 
 `check.py` returns FAIL + a fix; **do not** report success when a gate fails.
 
@@ -217,7 +222,40 @@ backdrop unless the source aspect differs, and `--fit contain` still available
 for a talking head that must not be cropped. Nothing in the folder path assumes
 vertical, and `broll`/`camera` are skipped as `none` without shrinking the video.
 
-## 12. Keeping the skill current
+## 12. Transitions and sound design
+
+Both run on the finished cut, before captions and audio, and both write a
+reviewable report next to the render.
+
+```bash
+python scripts/transitions.py cut.mp4 --json      # decide + render
+python scripts/transitions.py cut.mp4 --no-render --json   # plan only
+python scripts/sfx.py make whoosh --json          # one local effect
+python scripts/sfx.py design captioned.mp4 --json # placement plan + reasons
+python scripts/audio.py captioned.mp4 --json      # mixes the plan, keeps the gates
+```
+
+**A cut earns a transition** only for a phrase break (the removed silence is
+0.75 s or longer), a big framing jump or a light/colour change. Small silence
+trims get none, and two transitions never sit closer than 2.5 s. The type comes
+from what changed: dissolve for a phrase on a steady frame, slide for a framing
+jump, light-leak for a light change, zoom for a phrase on a drifting frame. All
+four are built-ins (`xfade` + `acrossfade`), 0.2–0.4 s, picture and sound together.
+`transitions.json` lists every cut with index, time, type, length and why.
+
+**Sound design** is six synthesised effects — `whoosh, riser, impact, click,
+pop, swoosh` — made by `aevalsrc`/`anoisesrc` in `sfx.py`. No samples, no key.
+Placement is measured: cut joins get a swoosh (transition) or whoosh (hard cut
+that also ends a phrase),
+pauses ≥1.2 s get a riser, the loudest word of each sentence gets a pop, and
+frame-difference spikes get a whoosh. Every placement carries its time, type,
+level and reason in `edit/work/sfx/sfx-plan.json`. Effects that land on a word
+are cut 6 dB lower. Density: at least one per 10 s, never more than one per 8 s
+(a breath trim gets nothing).
+The mix keeps `amix normalize=0`, so the voice is not divided down, and ends in a
+true-peak limiter. Details: `references/transitions.md`, `references/sound-design.md`.
+
+## 13. Keeping the skill current
 
 Trigger: *"update the video-vfx-editor skill"* — or whenever the user says the
 repo has changed on GitHub. Update the installed folder in place; never edit it
@@ -240,7 +278,7 @@ python install/update.py --apply --agent all --global --json   # and re-link age
 - After updating, restart the agent session — instructions load at startup — and
   quote `doctor`'s FAIL/WARN list rather than claiming the update "worked".
 
-## 13. House rules
+## 14. House rules
 
 - Ask the user only for: a wrong repo/owner, a licence decision, or permission
   for a system-level install. Everything else: decide, write it down, continue.

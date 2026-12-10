@@ -20,13 +20,14 @@ from _contract import (FailedCheck, InvalidInput, MissingCapability, NeedsUserIn
 from _paths import (Lock, append_decision, edit_dir, ensure_edit, project_root,  # noqa: E402
                     read_json, record_stage, save_state, stage_done, write_json)
 
-EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "asr", "camera", "broll",
-               "caption", "audio", "export", "check"]
+EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "camera",
+               "broll", "sfx", "caption", "audio", "export", "check"]
 CLIP_STAGES = ["ingest", "probe", "intake", "asr", "plan", "approve", "clips", "check"]
 
 STAGE_SCRIPT = {
     "ingest": "ingest.py", "probe": "probe.py", "intake": "intake.py", "plan": "plan.py",
-    "cut": "cut.py", "scenes": "scenes.py", "asr": "asr.py", "caption": "caption.py",
+    "cut": "cut.py", "transitions": "transitions.py", "scenes": "scenes.py", "asr": "asr.py",
+    "sfx": "sfx.py", "caption": "caption.py",
     "camera": "camera.py", "broll": "broll.py", "assets": "assets.py",
     "audio": "audio.py", "export": "export.py", "check": "check.py", "clips": "clips.py",
     "clipfind": "clipfind.py", "style": "style.py", "graphics": "graphics.py",
@@ -60,17 +61,24 @@ def stage_command(state: dict, name: str) -> str:
         return f'{base} "{art.get("probe", "")}"'
     if name == "cut":
         return f'{base} "{art.get("ingest", src)}"'
+    if name == "transitions":
+        return f'{base} "{art.get("cut", src)}"'
     if name == "asr":
-        return f'{base} "{art.get("cut") or art.get("ingest", src)}" --lang {state.get("params", {}).get("lang", "hi")}'
+        return (f'{base} "{art.get("transitions") or art.get("cut") or art.get("ingest", src)}"'
+                f' --lang {state.get("params", {}).get("lang", "hi")}')
     if name == "camera":
-        return f'{base} "{art.get("cut") or art.get("ingest", src)}"'
+        return f'{base} "{art.get("transitions") or art.get("cut") or art.get("ingest", src)}"'
     if name == "broll":
-        return f'{base} "{art.get("camera") or art.get("cut") or art.get("ingest", src)}"'
-    if name == "caption":
-        # burn in the same pass: the export chain must carry the captions
-        return f'{base} "{art.get("broll") or art.get("camera") or art.get("cut") or art.get("ingest", src)}" --burn'
+        target = (art.get("camera") or art.get("transitions") or art.get("cut")
+                  or art.get("ingest", src))
+        return f'{base} "{target}"'
+    if name in ("sfx", "caption"):
+        # sfx plans against the newest picture; caption burns into the same file
+        target = (art.get("broll") or art.get("camera") or art.get("transitions")
+                  or art.get("cut") or art.get("ingest", src))
+        return f'{base} design "{target}"' if name == "sfx" else f'{base} "{target}" --burn'
     if name == "audio":
-        return f'{base} "{art.get("caption") or art.get("cut") or art.get("ingest", src)}"'
+        return f'{base} "{art.get("caption") or art.get("transitions") or art.get("cut") or art.get("ingest", src)}"'
     if name == "export":
         return f'{base} "{art.get("audio") or art.get("cut") or art.get("ingest", src)}"'
     if name == "clips":
@@ -136,9 +144,19 @@ def do_run(state: dict, root: Path, args):
             f"stage '{args.until}' is not part of a {state.get('job', 'edit')} job",
             fix=f"choose one of: {', '.join(seq)}",
         )
+    stuck_name, stuck_n = None, 0
     while True:
         name = next_stage(state)
         if name is None:
+            break
+        # a stage that exits 0 without recording itself would loop forever
+        stuck_n = stuck_n + 1 if name == stuck_name else 1
+        stuck_name = name
+        if stuck_n > 3:
+            detail = f"stage '{name}' exited ok but did not record itself (ran {stuck_n} times)"
+            failure = {"stage": name, "kind": "stage_not_recorded", "detail": detail}
+            state.setdefault("errors", []).append({"stage": name, "detail": detail})
+            save_state(root, state)
             break
         seq = stages_for(state)
         if args.until and name != args.until and seq.index(name) > seq.index(args.until):

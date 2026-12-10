@@ -12,28 +12,16 @@ from __future__ import annotations
 
 import argparse
 import sys
-from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _caps import capabilities, device_plan, encoder_args  # noqa: E402
+from _caps import capabilities, device_plan, encoder_args, filter_script_flag  # noqa: E402
 from _contract import add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffprobe_json, ffmpeg_bin, filter_path,  # noqa: E402
                     project_root, record_stage, run_cmd, work_dir, write_json)
 
 ASPECTS = {"9:16": (1080, 1920), "1:1": (1080, 1080), "4:5": (1080, 1350), "16:9": (1920, 1080)}
-
-
-@lru_cache(maxsize=1)
-def filter_script_flag() -> str:
-    """The flag that reads a filtergraph from a file on THIS ffmpeg build.
-
-    ``-filter_complex_script`` was removed in FFmpeg 8; the generic
-    ``-/<option> <file>`` form is its replacement. Detect once, never guess.
-    """
-    _rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-h", "full"], timeout=120)
-    return "-filter_complex_script" if "filter_complex_script" in out else "-/filter_complex"
 
 
 # --------------------------------------------------------------------------

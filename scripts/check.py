@@ -128,6 +128,54 @@ def evaluate(info: dict, loud: dict, black: list, freeze: list, caption_report: 
     return checks
 
 
+def report_gates(state: dict, duration: float) -> list:
+    """Gates that come from the stage reports: transitions and sound design."""
+    out = []
+    art = state.get("artifacts") or {}
+
+    def sidecar(key: str) -> dict:
+        path = art.get(key)
+        if not path:
+            return {}
+        # transitions.json / sfx-plan.json sit beside the render, named after the stage
+        base = Path(path)
+        for cand in (base.with_name(f"{key}.json"), base.with_name(f"{key}-plan.json"),
+                     base.with_suffix(".json")):
+            if cand.is_file():
+                return read_json(cand, {})
+        return {}
+
+    tr = sidecar("transitions")
+    if tr:
+        used, longest = int(tr.get("count_used") or 0), float(tr.get("longest") or 0.0)
+        window = tr.get("window") or {}
+        limit = float(tr.get("max_len") or 0.4)
+        out.append({"id": "transition_count", "status": "pass", "value": used,
+                    "target": f"{tr.get('count_cuts')} cuts reviewed", "fix": None})
+        out.append({"id": "transition_length", "status": "pass" if longest <= limit + 1e-6 else "fail",
+                    "value": longest, "target": f"<= {limit} s",
+                    "fix": None if longest <= limit else "shorten --max-len in transitions.py"})
+        for key, label in (("black", "transition_black"), ("frozen", "transition_freeze")):
+            v = int(window.get(key) or 0)
+            out.append({"id": label, "status": "pass" if v == 0 else "fail", "value": v,
+                        "target": "0 frames",
+                        "fix": None if v == 0 else "the blend lands on a still or black frame; change the transition type"})
+
+    sfx = sidecar("sfx")
+    if sfx:
+        places = sfx.get("placements") or []
+        from sfx import density  # local import: keep check.py usable without the planner
+        stat = density(places, duration)
+        out.append({"id": "sfx_count", "status": "pass" if stat["ok"] else "warn",
+                    "value": stat["count"],
+                    "target": f">= {stat['min_required']} (1 per 10 s)",
+                    "fix": None if stat["ok"] else "add cut or pause cues in the plan"})
+        out.append({"id": "sfx_density", "status": "pass" if stat["ok"] else "warn",
+                    "value": stat["seconds_per_sfx"], "target": "<= 10 s between effects",
+                    "fix": None})
+    return out
+
+
 def find_captions(path: Path, state: dict) -> Path | None:
     """The SRT sits beside the file caption.py captioned, not the render."""
     candidates = [path.with_suffix(".srt")]
@@ -203,6 +251,7 @@ def main(argv=None) -> int:
             }
             checks = evaluate(result, result["loudness"], result["black"], result["freeze"],
                               result["caption_report"], plan, sidecar)
+            checks += report_gates(state, duration)
             for c in checks:
                 run.add_check(f"{p.stem}:{c['id']}", c["status"], c["value"], c["target"])
                 if c.get("fix"):
