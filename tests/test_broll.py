@@ -77,19 +77,51 @@ def test_count_zero_means_off():
     assert broll.plan_inserts(segs, PLAN, 60.0, 0) == ([], [])
 
 
-def test_clip_fit_prefers_a_short_clip_named_after_the_query():
-    media = {"duration": 8.0, "width": 1920, "height": 1080}
-    good = broll.clip_fit({"title": "village market street"}, "village market", media)
-    weak = broll.clip_fit({"title": "artemis mission"}, "village market", media)
-    long_clip = broll.clip_fit({"title": "village market lecture"},
-                               "village market", {**media, "duration": 900.0})
-    assert good >= 3 > weak
-    assert long_clip < good
+def test_a_place_name_alone_is_not_a_fit():
+    # the Coast Guard ship was picked for "reach every citizen" because the title
+    # held the word "India". It must fail now.
+    concepts = broll.sentence_concepts("मेरा मिशन है भारत के हर नागरिक तक पहुंचाना")
+    verdict = broll.fit_item({"title": "File:Indian Coast Guard.webm", "categories": []}, concepts)
+    assert not verdict["ok"]
+    assert "place" in verdict["matched"]
+    assert "only" in verdict["reason"]
 
 
-def test_a_talking_head_title_is_not_footage():
-    assert not broll.relevant({"title": "Anti-Corruption Evidence seminar"}, "corruption")
-    assert broll.relevant({"title": "Anti-corruption rally 1492"}, "corruption")
+def test_three_content_matches_with_a_real_noun_pass():
+    concepts = broll.sentence_concepts("भारत में भ्रष्टाचार के खिलाफ नारेबाजी")
+    item = {"title": "Anti-corruption protest with slogans in Delhi",
+            "categories": ["Corruption in India"]}
+    verdict = broll.fit_item(item, concepts)
+    assert verdict["ok"], verdict["reason"]
+    assert {"corruption", "protest", "slogan"} <= set(verdict["nouns"])
+    assert verdict["fit"] >= 3
+
+
+def test_two_matches_are_not_enough_when_the_sentence_names_three():
+    concepts = broll.sentence_concepts("मेरा मिशन है भारत के हर नागरिक तक पहुंचाना")
+    verdict = broll.fit_item({"title": "Citizens queue at an office in India",
+                              "categories": ["Government offices in India"]}, concepts)
+    assert not verdict["ok"]
+    assert verdict["required"] == 3
+    assert "needs 3" in verdict["reason"]
+
+
+def test_a_bare_number_and_a_talk_title_are_rejected():
+    concepts = broll.sentence_concepts("मैंने 4 वर्ष रिसर्च किया")
+    only_number = broll.fit_item({"title": "Report 2019 photos"}, concepts)
+    assert not only_number["ok"] or only_number["nouns"]
+    talk = broll.fit_item({"title": "Anti-corruption research seminar", "categories": []},
+                          broll.sentence_concepts("रिसर्च और सबूत"))
+    assert not talk["ok"]
+    assert "talk" in talk["reason"]
+
+
+def test_the_title_noun_outweighs_a_category_only_match():
+    concepts = broll.sentence_concepts("भारत में भ्रष्टाचार")
+    in_title = broll.fit_item({"title": "Corruption files of India"}, concepts)
+    in_category = broll.fit_item({"title": "Some office", "categories": ["Corruption in India"]},
+                                 concepts)
+    assert in_title["fit"] > in_category["fit"]
 
 
 def test_credits_say_when_no_credit_is_needed():

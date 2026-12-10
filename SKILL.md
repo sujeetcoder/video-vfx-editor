@@ -134,12 +134,23 @@ fallback ranking. This measures clip strength, **not virality** — say so.
 `--mask-res 540 --every 2`. FFmpeg: `h264_nvenc` / `h264_videotoolbox` only when
 probed present, else `libx264`. earshot is CPU-only by design.
 
-ASR model: **`medium` is the default** (1.5 GB, downloaded by
-`ensure.py --models`; `--model medium`). On the Hindi reference clip it recovered
-3/5 proper nouns where `small` got 1/5 (बैगा, डिंडोरी, जाति) for ~2.7× the ASR
-time — see PROGRESS.md. `--model small` / `VFE_WHISPER_MODEL=small` is the 484 MB
-fast opt-in for previews. The transcript cache is keyed by audio, language **and
-model**, so switching models re-transcribes instead of reusing the old words.
+ASR model: **`large-v3` is the default** (3 GB; `ensure.py --models` fetches it,
+`--model medium` is the 1.5 GB fast opt-in). On the Hindi talking-head reference
+clip it read 21 of the 30 checked words correctly where `medium` at temperature 0
+read 12, measured with the same audio and scoring — see `references/asr.md`.
+`VFE_WHISPER_MODEL` overrides it. The transcript cache is keyed by audio,
+language, model, decoder profile **and glossary**, so changing any of them
+re-transcribes instead of reusing the old words.
+
+**Speech reaches the model prepared.** The wav is cut to 16 kHz mono, rumble under
+80 Hz is removed and the level is normalised (`highpass=f=80,loudnorm`); the
+model's voice activity detector keeps only speech. The decoder uses beam search
+with a temperature fallback ladder (`--profile tuned`), never streaming. A Hindi
+prompt with the wanted punctuation, the project glossary and the speaker's own
+topic words from a first pass all go into `initial_prompt`. Words under 0.60
+confidence are flagged in `words.json` (`low`, `low_confidence`). `edit/glossary.txt`
+holds project terms, one per line, as `term` or `wrong => right`; terms bias the
+decoder and a word one letter away from a term is repaired after ASR.
 
 ## 7. Gates — nothing is done until these pass
 

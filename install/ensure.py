@@ -335,9 +335,10 @@ def download_fonts() -> str:
 
 
 def predownload_model(model: str | None = None) -> str:
-    # medium is the shipped default (3/5 proper nouns on the Hindi reference clip vs
-    # 1/5 for small); --model small keeps the 484 MB fast path available.
-    model = model or os.environ.get("VFE_WHISPER_MODEL", "medium")
+    # large-v3 is the shipped default (12/30 -> 17/30 checked Hindi words vs
+    # medium at temperature 0, see references/asr.md); medium stays the fast opt-in.
+    # (the old default recovered 3/5 proper nouns against 1/5 for small).
+    model = model or os.environ.get("VFE_WHISPER_MODEL", "large-v3")
     code = ("from faster_whisper import WhisperModel\n"
             f"WhisperModel({model!r}, device='cpu', compute_type='int8')\n"
             "print('ok')\n")
@@ -363,7 +364,7 @@ def main(argv=None) -> int:
     parser.add_argument("--fonts", action="store_true", help="download fonts only")
     parser.add_argument("--models", action="store_true", help="pre-download whisper model")
     parser.add_argument("--model", default=None, choices=["small", "medium", "large-v3"],
-                        help="whisper size to pre-download (default: medium)")
+                        help="whisper size to pre-download (default: large-v3)")
     args = parser.parse_args(argv)
 
     if not python_supported() and os.environ.get("VFE_BOOTSTRAPPED") != "1":

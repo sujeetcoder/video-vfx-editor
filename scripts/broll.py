@@ -33,7 +33,7 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, projec
 from assets import VIDEO_EXT  # noqa: E402
 from camera import motion_filter  # noqa: E402 - inserts borrow the same move as the shot
 from stock import (SOURCES, UA, available_sources, fetch_cached, keywords,  # noqa: E402
-                   search_stills, search_videos)
+                   search_stills, search_videos, search_wikimedia_category)
 
 # Offline Hindi -> English concepts for the search, not a translation engine.
 HI_TO_EN = {
@@ -90,6 +90,143 @@ bureaucracy office crowd audience glass money police court election vote citizen
 street market building city village India farmland factory worker student school hospital""".split())
 SPACE_WORDS = ("space", "earth", "satellite", "climate", "nasa", "moon", "mars", "orbit",
                "weather", "ocean", "forest", "science")
+
+# Words that show the same picture, grouped. One group counts as one match, so a
+# title cannot win by repeating a synonym three times.
+CONCEPT_GROUPS = {
+    "protest": ("protest", "protests", "protester", "protesters", "rally", "rallying",
+                "march", "marches", "demonstration", "demonstrations", "dharna", "morcha",
+                "strike", "strikes", "agitation"),
+    "slogan": ("slogan", "slogans", "placard", "placards", "banner", "banners",
+               "poster", "posters", "chant", "chants"),
+    "corruption": ("corruption", "corrupt", "bribe", "bribery", "bribes", "scam", "scams",
+                   "graft", "fraud", "kickback", "kickbacks"),
+    "citizen": ("citizen", "citizens", "people", "public", "crowd", "crowds", "voter",
+                "voters", "resident", "residents"),
+    "office": ("office", "offices", "department", "departments", "ministry", "bureau",
+               "bureaucracy", "official", "officials", "secretariat", "paperwork", "clerk"),
+    "document": ("document", "documents", "file", "files", "paper", "papers", "record",
+                 "records", "evidence", "report", "reports", "receipt", "receipts", "ledger"),
+    "money": ("money", "cash", "rupee", "rupees", "currency", "banknote", "payment",
+              "payments", "wallet"),
+    "court": ("court", "courts", "judge", "judges", "law", "legal", "justice", "hearing",
+              "verdict"),
+    "election": ("election", "elections", "vote", "votes", "voting", "ballot", "ballots",
+                 "poll", "polls", "queue"),
+    "parliament": ("parliament", "politician", "politicians", "assembly", "minister",
+                   "ministers", "leader", "leaders", "legislature", "debate"),
+    "police": ("police", "policeman", "policemen", "officer", "officers", "constable",
+               "security", "crpf", "barricade", "barricades"),
+    "research": ("research", "study", "investigation", "investigate", "journalist",
+                 "journalism", "reporter", "reporters", "press", "media", "news", "camera",
+                 "microphone", "interview"),
+    "school": ("school", "schools", "classroom", "classrooms", "student", "students",
+               "teacher", "teachers"),
+    "hospital": ("hospital", "hospitals", "doctor", "doctors", "clinic", "medicine",
+                 "patient", "patients", "ambulance"),
+    "market": ("market", "markets", "shop", "shops", "vendor", "vendors", "stall", "stalls",
+               "mandi", "bazaar"),
+    "village": ("village", "villages", "rural", "hamlet", "farmland"),
+    "farm": ("farm", "farms", "farmer", "farmers", "field", "fields", "crop", "crops",
+             "harvest", "tractor", "wheat", "paddy"),
+    "road": ("road", "roads", "highway", "highways", "street", "streets", "traffic",
+             "pothole", "potholes"),
+    "water": ("water", "river", "lake", "well", "handpump", "pipeline", "tap", "flood"),
+    "building": ("building", "buildings", "tower", "towers", "construction", "site",
+                 "scaffolding"),
+}
+
+# A place name is not evidence about the picture: the Coast Guard ship matched
+# "India" and nothing else.
+PLACE = ("india", "indian", "bharat", "delhi", "mumbai", "kolkata", "chennai", "bengaluru",
+         "gujarat", "mehsana", "uttarakhand", "kerala", "punjab", "bihar", "rajasthan",
+         "maharashtra", "bengal", "pakistan", "nepal", "china", "america", "american",
+         "russia", "asia", "africa", "europe", "country", "state", "city", "district")
+# Archive boilerplate: matching it says nothing about what is in the picture.
+GENERIC = ("video", "videos", "footage", "stock", "clip", "clips", "file", "webm", "ogv",
+           "mp4", "mov", "wikipedia", "wikimedia", "commons", "openverse", "pexels",
+           "pixabay", "nasa", "public", "domain", "licence", "license", "original",
+           "version", "untitled", "media", "category", "categories")
+CONCEPT_INDEX = {word: cid for cid, words in CONCEPT_GROUPS.items() for word in words}
+MIN_MATCHES = 3       # independent content matches a pick needs
+ABSTRACT_CONCEPTS = {"mission", "system", "development", "problem", "strength"}
+
+
+def sentence_concepts(text: str) -> dict:
+    """Grouped meanings of a sentence: {concept: the words that would prove it}.
+
+    Hindi goes through the offline map, numbers count as their own concept, and all
+    place names share one group so a country name can never look like three matches.
+    """
+    out: dict[str, set[str]] = {}
+    for token in re.findall(r"[A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F'-]{2,}",
+                            (text or "").lower()):
+        english = english_for(token)
+        spoken = [token] if token in CONCRETE else []
+        words = [w.lower() for w in spoken + (english.split() if english else [])]
+        for word in words:
+            if word in GENERIC:
+                continue
+            if word in PLACE:
+                out.setdefault("place", set()).update(PLACE)
+                continue
+            cid = CONCEPT_INDEX.get(word, word)
+            if len(word) < 3:
+                continue
+            out.setdefault(cid, set()).update(CONCEPT_GROUPS.get(cid, (word,)))
+    for number in NUMBER_RE.finditer(text or ""):
+        out[f"number:{number.group(0)}"] = {number.group(0)}
+    return out
+
+
+def item_matches(asset: dict, concepts: dict) -> tuple[list, list]:
+    """Which sentence concepts this item's name and categories prove."""
+    hay = " ".join([str(asset.get("title") or ""), str(asset.get("url") or ""),
+                    " ".join(asset.get("categories") or [])]).lower()
+    matched, nouns = [], []
+    for cid, synonyms in concepts.items():
+        if any(word in hay for word in synonyms):
+            matched.append(cid)
+            if cid != "place" and not cid.startswith("number:"):
+                nouns.append(cid)
+    return matched, nouns
+
+
+def fit_item(asset: dict, concepts: dict, media: dict | None = None) -> dict:
+    """The fit rule: 3 content matches, at least one a noun that carries the meaning.
+
+    A place name, a channel name and a bare number are evidence of nothing, so an
+    item that matches only those is rejected whatever else it offers. A title that
+    contains the sentence's own noun outweighs one that merely hints at it.
+    """
+    title = str(asset.get("title") or "").lower()
+    matched, nouns = item_matches(asset, concepts)
+    required = MIN_MATCHES
+    content = [cid for cid in matched if cid != "place" and not cid.startswith("number:")]
+    meaningful_nouns = [cid for cid in content if cid not in ABSTRACT_CONCEPTS]
+    in_title = [cid for cid in meaningful_nouns if any(w in title for w in concepts[cid])]
+    dur = float((media or {}).get("duration") or 0)
+    fit = 2 * len(nouns) + (len(matched) - len(nouns)) + (2 if in_title else 0)
+    if 3.0 <= dur <= 60.0:
+        fit += 1
+    elif dur > 90.0:
+        fit -= 2
+    verdict = {"ok": False, "fit": fit, "matched": matched, "nouns": nouns,
+               "required": required, "in_title": in_title}
+    if any(bad in title for bad in BAD_TITLE):
+        verdict["reason"] = "a talk, lecture or trailer title, not footage"
+    elif not concepts:
+        verdict["reason"] = "the sentence names nothing a camera can show"
+    elif len(content) < required:
+        verdict["reason"] = (f"only {len(content)} independent content matches "
+                             f"(needs {required}): {', '.join(matched) or 'none'}")
+    elif not meaningful_nouns:
+        verdict["reason"] = f"no meaning-carrying noun matched ({', '.join(matched)})"
+    else:
+        verdict["ok"] = True
+        verdict["reason"] = ("matched " + ", ".join(matched)
+                             + (f" (title names {', '.join(in_title)})" if in_title else ""))
+    return verdict
 
 
 def search_queries(text: str, k: int = 6) -> list[str]:
@@ -263,82 +400,104 @@ def has_budget() -> bool:
     return True
 
 
-def relevant(asset: dict, query: str) -> bool:
-    """A clip whose name has none of the search words is a random clip, not b-roll."""
-    title = (str(asset.get("title") or "") + " " + str(asset.get("url") or "")).lower()
-    if any(bad in title for bad in BAD_TITLE):
-        return False
-    words = [w for w in re.findall(r"[a-z]{4,}", query.lower()) if w not in ("video", "footage", "stock")]
-    return not words or any(w[:6] in title for w in words)
-
-
 def usable(media: dict | None) -> bool:
     return bool(media) and MIN_LEN <= float(media.get("duration") or 0) <= VIDEO_MAX
 
 
-def clip_fit(asset: dict, query: str, media: dict) -> int:
-    """How well a clip answers the sentence: words in the name, and usable length."""
-    title = (str(asset.get("title") or "") + " " + str(asset.get("url") or "")).lower()
-    words = [w for w in re.findall(r"[a-z]{4,}", query.lower()) if w not in ("video", "footage", "stock")]
-    score = 2 if query.lower() in title else 0
-    score += sum(1 for w in words if w[:6] in title)
-    dur = float(media.get("duration") or 0)
-    if 3.0 <= dur <= 60.0:
-        score += 2
-    elif dur > 90.0:
-        score -= 2
-    return score
+def archive_queries(concepts: dict, text: str) -> list[str]:
+    """Search words for a sentence: its noun concepts, with the place as a hint."""
+    nouns = [cid for cid in concepts if cid != "place" and not cid.startswith("number:")]
+    ordered = sorted(nouns, key=lambda cid: (len(CONCEPT_GROUPS.get(cid, ())), cid))[:3]
+    base = " ".join(ordered) or keywords(text, 3)
+    queries = [f"{base} india" if "place" in concepts else base, base]
+    queries += [" ".join(ordered[:2]), *ordered[:3]]   # wider to narrower
+    return list(dict.fromkeys(q.strip() for q in queries if q.strip() and not devanagari(q)))[:6]
 
 
-def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list) -> dict | None:
-    """One asset for one slot: a folder asset if any, else the best free clip, then a still."""
+def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
+            rejections: list | None = None) -> dict | None:
+    """One asset for one slot: a folder asset if any, else the best free clip, then a still.
+
+    The fit rule runs before a download: an item whose own name cannot prove three
+    content matches is rejected for free, and the reason is kept for the report.
+    """
     if local:
         return local_asset(Path(local.pop(0)))
     text = slot.get("text") or ""
-    terms = search_queries(text)
-    # broad to narrow: the phrase, then its first two words, then the first word
-    widened = []
-    for term in terms:
-        words = str(term).split()
-        widened.extend([" ".join(words[:3]), " ".join(words[:2]), words[0] if words else ""])
-    queries = list(dict.fromkeys(q for q in widened if q))[:4]
-    for query in queries:
-        clean = re.sub(r"\bnames\b|\basks for an example\b|\(|\)", " ", str(query)).strip()
-        if not clean or devanagari(clean):
-            continue
-        wants_space = any(w in clean.lower() for w in SPACE_WORDS)
-        clips = [a for a in search_videos(clean, 8)
-                 if a.get("url") and relevant(a, clean)
-                 and (a.get("provider") != "nasa" or wants_space)]
+    concepts = sentence_concepts(text)
+    if not concepts:
         if trace is not None:
-            trace.append({"query": clean, "videos": len(clips)})
-        for asset in clips[:MAX_DOWNLOADS]:
+            trace.append({"why": "the sentence names nothing a camera can show"})
+        return None
+    queries = archive_queries(concepts, text)
+
+    def reject(asset: dict, verdict: dict, stage: str) -> None:
+        if rejections is None:
+            return
+        rejections.append({"title": asset.get("title"), "provider": asset.get("provider"),
+                           "kind": asset.get("kind"), "at": stage,
+                           "matched": verdict.get("matched"), "fit": verdict.get("fit"),
+                           "reason": verdict.get("reason")})
+
+    for query in queries:
+        wants_space = any(w in query.lower() for w in SPACE_WORDS)
+        found = [a for a in search_videos(query, 8)
+                 if a.get("url") and (a.get("provider") != "nasa" or wants_space)]
+        if trace is not None:
+            trace.append({"query": query, "videos": len(found)})
+        # the archive's own category for the topic: files that are the thing
+        if has_budget() and len(found) < 3:
+            try:
+                found += [a for a in search_wikimedia_category(query, 4) if a.get("kind") == "video"]
+                if trace is not None:
+                    trace.append({"query": query, "category_videos": len(found)})
+            except Exception as exc:  # noqa: BLE001 - a category lookup must not stop the edit
+                log(f"WARN category search failed: {exc}")
+        for asset in found:
+            verdict = fit_item(asset, concepts, None)
+            if not verdict["ok"]:
+                reject(asset, verdict, "title")
+                continue
             if not has_budget():
                 break
             path = fetch_cached(asset, root, timeout=45)
             media = probe_media(path) if path else None
-            if usable(media):
-                fit = clip_fit(asset, clean, media)
-                if fit >= 3:
-                    return {**asset, "path": str(path), "query": clean, "media": media,
-                            "fit": fit}
-                if trace is not None:
-                    trace.append({"query": clean, "weak_clip": asset.get("title")})
+            if not usable(media):
+                if media:
+                    reject(asset, {"reason": f"{media.get('duration', 0):.0f} s long, outside 3-240 s",
+                                   "fit": verdict["fit"], "matched": verdict["matched"]}, "length")
+                continue
+            verdict = fit_item(asset, concepts, media)
+            if verdict["ok"] and verdict["fit"] >= 3:
+                return {**asset, "path": str(path), "query": query, "media": media,
+                        "fit": verdict["fit"], "matched": verdict["matched"],
+                        "required": verdict["required"], "reason": verdict["reason"],
+                        "reason_why": "names " + ", ".join(verdict["matched"])}
+            reject(asset, verdict, "fit")
     # no clip fit: a photo, but only after every video source missed
-    for query in queries[:3]:
-        clean = re.sub(r"\bnames\b|\basks for an example\b|\(|\)", " ", str(query)).strip()
-        if devanagari(clean):
-            continue
-        stills = [a for a in search_stills(clean, 6) if a.get("url")]
+    for query in queries[:4]:
+        found = [a for a in search_stills(query, 6) if a.get("url")]
+        if has_budget() and len(found) < 3:
+            try:
+                found += [a for a in search_wikimedia_category(query, 6) if a.get("kind") == "image"]
+            except Exception as exc:  # noqa: BLE001
+                log(f"WARN category search failed: {exc}")
         if trace is not None:
-            trace.append({"query": clean, "stills": len(stills)})
-        for asset in stills[:MAX_DOWNLOADS]:
+            trace.append({"query": query, "stills": len(found)})
+        for asset in found:
+            verdict = fit_item(asset, concepts, None)
+            if not verdict["ok"] or verdict["fit"] < 3:
+                reject(asset, verdict, "still")
+                continue
             if not has_budget():
                 break
             path = fetch_cached(asset, root, timeout=45)
             media = probe_media(path) if path else None
             if media and media["width"] and media["height"]:
-                return {**asset, "path": str(path), "query": clean, "media": media}
+                return {**asset, "path": str(path), "query": query, "media": media,
+                        "fit": verdict["fit"], "matched": verdict["matched"],
+                        "required": verdict["required"], "reason": verdict["reason"],
+                        "reason_why": "names " + ", ".join(verdict["matched"])}
     return None
 
 
@@ -469,11 +628,11 @@ def main(argv=None) -> int:
             for slot in slots:
                 slot["hits"] = [*slot.get("hits", []), f"explicit topic: {topic}"]
 
-        inserts, unresolved = [], []
+        inserts, unresolved, rejected = [], [], []
         for slot in slots:
             trace: list = []
             asset = resolve({**slot, "hits": [topic] if topic else slot["hits"]},
-                            local, root, out_cfg.get("aspect", "16:9"), trace)
+                            local, root, out_cfg.get("aspect", "16:9"), trace, rejected)
             if not asset:
                 unresolved.append({"start": slot["start"], "text": slot["text"], "why": "no asset matched"})
                 continue
@@ -520,6 +679,7 @@ def main(argv=None) -> int:
                 "share": round(share, 4), "panel": rect, "safe": {
                     "caption_band_top": rect["band_top"], "captions_bottom_pct": CAPTION_PCT},
                 "inserts": inserts, "skipped": skipped, "unresolved": unresolved,
+                "rejected": rejected[:60], "rejected_count": len(rejected),
                 "sources": available_sources()})
             write_json(credits_json, {"video": str(out_path), "items": items,
                                       "note": "credit_required=false means the licence asks for no credit"})
@@ -541,6 +701,10 @@ def main(argv=None) -> int:
                       len(items), "every item has a title, author, licence and URL")
         run.add_check("broll_credit_url", "pass" if not dead else "fail",
                       len(items), "every credit URL answers")
+        weak = [i for i in inserts if len(i.get("matched") or []) < int(i.get("required") or 3)]
+        run.add_check("broll_fit", "pass" if inserts and not weak else "warn",
+                      f"{len(inserts) - len(weak)}/{len(inserts)}" if inserts else 0,
+                      "every pick has 3 content matches and one real noun")
         run.ok(output=str(out_path), artifacts=[str(out_path), str(manifest), str(credits_json),
                                                str(credits_txt)],
                next_cmd=f'python scripts/caption.py "{out_path}" --burn')

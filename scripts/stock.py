@@ -50,18 +50,23 @@ def keywords(text: str, k: int = 6) -> str:
 
 
 def _get(url: str, timeout: int = 30, key: str | None = None) -> dict | list:
-    """JSON with one polite retry: anonymous rate limits answer 401/429 now and then."""
+    """JSON with backoff: anonymous Openverse answers 401/429 under load.
+
+    Three tries, 2 s then 4 s: enough to ride out a burst without making a
+    caller wait on a host that is simply down.
+    """
     headers = dict(UA)
     if key:
         headers["Authorization"] = key
-    for attempt in (1, 2):
+    waits = (2.0, 4.0)
+    for attempt in range(3):
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
-            if attempt == 1 and exc.code in (401, 429, 503):
-                time.sleep(2.0)
+            if attempt < len(waits) and exc.code in (401, 429, 503):
+                time.sleep(waits[attempt])
                 continue
             raise
 
@@ -236,7 +241,8 @@ def available_sources() -> dict:
 
 
 def _asset(provider: str, *, title: str, url: str, page: str, kind: str,
-           width=None, height=None, creator=None, duration=None, license_name=None) -> dict:
+           width=None, height=None, creator=None, duration=None, license_name=None,
+           categories=None) -> dict:
     spec = SOURCES.get(provider, {})
     return {"provider": provider, "kind": kind, "title": title or "untitled", "url": url,
             "source": page, "width": width, "height": height, "creator": creator,
@@ -244,6 +250,8 @@ def _asset(provider: str, *, title: str, url: str, page: str, kind: str,
             "license_url": spec.get("license_url"),
             "credit_required": spec.get("credit_required", True),
             "license_note": spec.get("license_note", ""),
+            # the categories/tags an archive gives us are evidence about the picture
+            "categories": [c for c in (categories or []) if c],
             "orientation": ("portrait" if (height or 0) > (width or 0) else "landscape")}
 
 
@@ -353,7 +361,8 @@ def search_nasa_videos(query: str, count: int) -> list:
 
 def search_wikimedia_videos(query: str, count: int) -> list:
     params = {"action": "query", "generator": "search", "gsrsearch": f"filetype:video {query}",
-              "gsrnamespace": "6", "gsrlimit": str(count), "prop": "imageinfo",
+              "gsrnamespace": "6", "gsrlimit": str(count), "prop": "imageinfo|categories",
+              "clshow": "!hidden", "cllimit": "20",
               "iiprop": "url|size|extmetadata|mime", "format": "json"}
     data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params))
     pages = (data.get("query") or {}).get("pages") or {}
@@ -375,13 +384,69 @@ def search_wikimedia_videos(query: str, count: int) -> list:
                        page=info.get("descriptionurl"), kind="video", width=info.get("width"),
                        height=info.get("height"),
                        creator=re.sub(r"<[^>]+>", "", (meta.get("Artist") or {}).get("value") or "").strip()
-                       or None, license_name=lic)
+                       or None, license_name=lic,
+                       categories=[str(c.get("title") or "").replace("Category:", "")
+                                   for c in page.get("categories") or []])
         # originals can be 300 MB; the 480p transcode is the same clip for a fraction
         name = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
         asset["alt_url"] = ("https://upload.wikimedia.org/wikipedia/commons/transcoded/"
                            + urllib.parse.urlsplit(url).path.split("/commons/", 1)[-1]
                            + f"/{name}.480p.vp9.webm")
         out.append(asset)
+    return out
+
+
+def search_wikimedia_category(topic: str, count: int, max_categories: int = 2) -> list:
+    """Files that live in the category named after the topic, not just its words.
+
+    A free-text search answers with titles that mention the word; a category answers
+    with files that *are* the thing (Category:Protests in India). This is the supply
+    the strict fit rule needs.
+    """
+    cats = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(
+        {"action": "query", "list": "search", "srsearch": topic, "srnamespace": "14",
+         "srlimit": str(max_categories), "format": "json"}))
+    titles = [h.get("title") for h in ((cats.get("query") or {}).get("search") or [])
+              if str(h.get("title") or "").startswith("Category:")]
+    out = []
+    for title in titles:
+        data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "query", "generator": "categorymembers", "gcmtitle": title,
+             "gcmtype": "file", "gcmlimit": str(count * 3), "prop": "imageinfo|categories",
+             "clshow": "!hidden", "cllimit": "20",
+             "iiprop": "url|size|extmetadata|mime", "format": "json"}))
+        for page in ((data.get("query") or {}).get("pages") or {}).values():
+            info = (page.get("imageinfo") or [{}])[0]
+            meta = info.get("extmetadata") or {}
+            lic = ((meta.get("LicenseShortName") or {}).get("value") or "see file page").lower()
+            if any(bad in lic.replace("_", "-") for bad in BAD_LICENSES):
+                continue
+            url = urllib.parse.urlsplit(info.get("url") or "")._replace(query="").geturl()
+            mime = str(info.get("mime") or "")
+            if not url:
+                continue
+            kind = "video" if (mime.startswith("video/") or url.lower().endswith(VIDEO_EXT)) else \
+                   ("image" if mime.startswith("image/") or url.lower().endswith(
+                       (".jpg", ".jpeg", ".png", ".webp")) else None)
+            if not kind:
+                continue
+            asset = _asset("wikimedia", title=page.get("title", topic), url=url,
+                           page=info.get("descriptionurl"), kind=kind,
+                           width=info.get("width"), height=info.get("height"),
+                           creator=re.sub(r"<[^>]+>", "",
+                                         (meta.get("Artist") or {}).get("value") or "").strip() or None,
+                           license_name=lic,
+                           categories=[title.replace("Category:", "")]
+                           + [str(c.get("title") or "").replace("Category:", "")
+                              for c in page.get("categories") or []])
+            if kind == "video":
+                name = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
+                asset["alt_url"] = ("https://upload.wikimedia.org/wikipedia/commons/transcoded/"
+                                    + urllib.parse.urlsplit(url).path.split("/commons/", 1)[-1]
+                                    + f"/{name}.480p.vp9.webm")
+            out.append(asset)
+            if len(out) >= count:
+                return out
     return out
 
 

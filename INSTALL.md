@@ -140,6 +140,22 @@ export UNSPLASH_ACCESS_KEY="..."
 prints which sources are ready. A missing key is never an error: the stage falls
 back to the free archives and says so in `broll.json`.
 
+## 5c. Speech recognition model and glossary (optional)
+
+The default recogniser model is `large-v3` (3 GB). Fetch it once and the stage
+never downloads again:
+
+```bash
+python install/ensure.py --models --json
+```
+
+On a slow machine use `--model medium` per run, or set `VFE_WHISPER_MODEL=medium`.
+
+Names and topic words the decoder keeps getting wrong go in `edit/glossary.txt`,
+one entry per line: a correct term, or `wrong => right` for a spelling it produced
+before. Terms go into the prompt and repair near-miss words after ASR. A missing
+file is normal.
+
 ## 6. The six install routes
 
 | Route | Command | Tested here |
