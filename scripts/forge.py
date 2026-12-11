@@ -17,8 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _contract import (FailedCheck, InvalidInput, MissingCapability, NeedsUserInput,  # noqa: E402
                        SkillError, add_common, log, stage)
-from _paths import (Lock, append_decision, edit_dir, ensure_edit, project_root,  # noqa: E402
-                    read_json, record_stage, save_state, stage_done, write_json)
+from _paths import (Lock, append_decision, edit_dir, ensure_edit, pid_alive,  # noqa: E402
+                    project_root, read_json, record_stage, save_state, stage_done, write_json)
 
 EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "camera",
                "broll", "sfx", "caption", "audio", "export", "check"]
@@ -244,6 +244,11 @@ def main(argv=None) -> int:
     sub.add_parser("resume")
     sub.add_parser("status")
     sub.add_parser("handoff")
+    p_unlock = sub.add_parser("unlock", help="clear a stage lock left by a dead run")
+    p_unlock.add_argument("job", nargs="?", default=None,
+                          help="stage name such as transitions, or leave out to clear every forge lock")
+    p_unlock.add_argument("--force", action="store_true",
+                          help="break the lock even when its owner still runs")
     p_appr = sub.add_parser("approve")
     p_appr.add_argument("ids", nargs="*", help="candidate ids, e.g. 1 4 7")
     p_appr.add_argument("--all", action="store_true")
@@ -313,6 +318,38 @@ def main(argv=None) -> int:
                    next_cmd=stage_command(state, next_stage(state)) if next_stage(state) else None)
             if not args.json:
                 print(text)
+
+        elif cmd == "unlock":
+            locks = sorted((edit_dir(root)).glob(".*.lock"))
+            want = (args.job or "").removeprefix("forge-")
+            targets = [p for p in locks
+                       if not want or p.stem.strip(".").removeprefix("forge-") == want]
+            cleared, kept = [], []
+            for path in targets:
+                owner = {}
+                try:
+                    owner = json.loads(path.read_text(encoding="utf-8") or "{}")
+                except (OSError, json.JSONDecodeError):
+                    owner = {}
+                pid = int(owner.get("pid") or 0)
+                if pid and pid != os.getpid() and pid_alive(pid) and not args.force:
+                    kept.append({"lock": path.name, "pid": pid, "reason": "owner still runs"})
+                    continue
+                path.unlink(missing_ok=True)
+                cleared.append({"lock": path.name, "pid": pid or None})
+                append_decision(root, f"unlocked {path.name} by hand (pid {pid or 'unknown'})")
+            if not targets:
+                log(f"no lock matches '{args.job or 'any'}'")
+            run.ok(output={"cleared": cleared, "kept": kept},
+                   artifacts=[str(edit_dir(root))],
+                   next_cmd=stage_command(state, next_stage(state)) if next_stage(state) else None)
+            if not args.json:
+                for item in cleared:
+                    print(f"cleared {item['lock']}")
+                for item in kept:
+                    print(f"kept {item['lock']}: {item['reason']}")
+                if not targets:
+                    print("no locks to clear")
 
         elif cmd == "approve":
             plan_path = Path(state.get("artifacts", {}).get("plan", ""))

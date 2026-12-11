@@ -102,7 +102,10 @@ CONCEPT_GROUPS = {
     "corruption": ("corruption", "corrupt", "bribe", "bribery", "bribes", "scam", "scams",
                    "graft", "fraud", "kickback", "kickbacks"),
     "citizen": ("citizen", "citizens", "people", "public", "crowd", "crowds", "voter",
-                "voters", "resident", "residents"),
+                "voters", "resident", "residents", "person", "persons", "pedestrian",
+                "pedestrians", "man", "woman", "men", "women"),
+    "question": ("question", "questions", "asking", "asks", "asked", "interview",
+                 "press conference", "hand raised", "public meeting", "town hall"),
     "office": ("office", "offices", "department", "departments", "ministry", "bureau",
                "bureaucracy", "official", "officials", "secretariat", "paperwork", "clerk"),
     "document": ("document", "documents", "file", "files", "paper", "papers", "record",
@@ -150,10 +153,11 @@ GENERIC = ("video", "videos", "footage", "stock", "clip", "clips", "file", "webm
 CONCEPT_INDEX = {word: cid for cid, words in CONCEPT_GROUPS.items() for word in words}
 # Weighted semantic fit: objects/actions carry the meaning; people/groups add
 # supporting evidence; places and numbers cannot carry a pick.
-MIN_FIT_SCORE = 2.0
+MIN_FIT_SCORE = 1.5
 OBJECT_ACTION_CONCEPTS = {"corruption", "protest", "slogan", "office", "document", "money",
                           "court", "election", "parliament", "police", "research", "school",
-                          "hospital", "market", "village", "farm", "road", "water", "building"}
+                          "hospital", "market", "village", "farm", "road", "water", "building",
+                          "question"}
 GROUP_CONCEPTS = {"citizen", "audience"}
 ABSTRACT_CONCEPTS = {"mission", "system", "development", "problem", "strength"}
 
@@ -481,6 +485,8 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
         wants_space = any(w in query.lower() for w in SPACE_WORDS)
         found = [a for a in search_videos(query, 8)
                  if a.get("url") and (a.get("provider") != "nasa" or wants_space)]
+        # the best fit first: a weak but passing clip must not win over a strong one
+        found.sort(key=lambda a: fit_item(a, concepts, None)["fit"], reverse=True)
         if trace is not None:
             trace.append({"query": query, "videos": len(found)})
         # the archive's own category for the topic: files that are the thing
@@ -580,22 +586,33 @@ def build_graph(inserts: list, width: int, height: int, fps: int, rect: dict) ->
 # --------------------------------------------------------------------------
 # credits
 # --------------------------------------------------------------------------
+# Some stock sites answer 403 to a bot; that is not a dead credit page.
+BLOCKED = (403, 429, 500, 503)
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/122.0 Safari/537.36")
+
+
 def url_ok(url: str | None) -> int | None:
     """HTTP status of a credit URL; a 404 in the credits file is a broken credit."""
     if not url or not str(url).startswith("http"):
         return 200  # local file: nothing to check
-    try:
-        req = urllib.request.Request(url, headers=UA, method="HEAD")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return int(resp.status)
-    except Exception:  # noqa: BLE001 - some hosts reject HEAD; try a ranged GET
+    for headers in ({**UA}, {"User-Agent": BROWSER_UA, "Accept": "text/html"}):
         try:
-            req = urllib.request.Request(url, headers={**UA, "Range": "bytes=0-1024"})
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            req = urllib.request.Request(url, headers=headers, method="HEAD")
+            with urllib.request.urlopen(req, timeout=15) as resp:
                 return int(resp.status)
-        except Exception as exc:  # noqa: BLE001
-            detail = getattr(exc, "code", None)
-            return int(detail) if detail else 0
+        except Exception as exc:  # noqa: BLE001 - some hosts reject HEAD; try a ranged GET
+            code = getattr(exc, "code", None)
+            try:
+                req = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-1024"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    return int(resp.status)
+            except Exception as exc2:  # noqa: BLE001
+                code = getattr(exc2, "code", None) or code
+            if code and int(code) not in BLOCKED:
+                return int(code)
+            last = int(code) if code else 0
+    return int(locals().get("last") or 0)
 
 
 def credit_items(inserts: list) -> list:
@@ -738,7 +755,8 @@ def main(argv=None) -> int:
                          credits_txt=str(credits_txt))
 
         missing_credit = [i for i in items if not i.get("source_url") or not i.get("license")]
-        dead = [i for i in items if i.get("url_status") not in (200, 206, None)]
+        dead = [i for i in items if i.get("url_status") not in (200, 206, None)
+                and int(i.get("url_status") or 0) not in BLOCKED]
         run.add_check("broll", "pass" if inserts else "warn", len(inserts), f"{count} requested")
         run.add_check("broll_share", "pass" if share <= MAX_SHARE else "fail",
                       round(share * 100, 1), f"<= {MAX_SHARE * 100:.0f}% of the video")

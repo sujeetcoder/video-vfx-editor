@@ -182,25 +182,81 @@ def decided_text(root) -> str:
 # --------------------------------------------------------------------------
 # locks
 # --------------------------------------------------------------------------
+def pid_alive(pid: int) -> bool:
+    """True when a process with this id still runs on this machine."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 class Lock:
-    def __init__(self, root, name: str, stale: int = LOCK_STALE_SECONDS):
+    """One stage at a time; a lock left by a dead process clears itself.
+
+    The lock file holds the pid and the start time of the owner. The next run
+    reads it, asks the OS whether that pid still lives, and breaks the lock when
+    the owner is gone or the age passes the stage timeout.
+    """
+
+    def __init__(self, root, name: str, stale: int | None = None):
         self.path = edit_dir(root) / f".{name}.lock"
         self.name = name
-        self.stale = stale
+        self.stale = int(stale if stale is not None else
+                         os.environ.get("VFE_LOCK_STALE") or LOCK_STALE_SECONDS)
+        self.owner = {"pid": os.getpid(), "started": now_iso(), "start_time": time.time()}
+
+    def _read_owner(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8") or "{}")
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def stale_reason(self) -> str | None:
+        """Why the lock may be broken, or None when the owner still works on it."""
+        owner = self._read_owner()
+        pid = int(owner.get("pid") or 0)
+        age = time.time() - self.path.stat().st_mtime
+        if pid and pid != os.getpid() and not pid_alive(pid):
+            return f"owner pid {pid} is gone"
+        if not pid and age >= self.stale:
+            return f"no owner pid recorded and {int(age)}s old"
+        if age >= self.stale * 6:  # a stage never runs this long
+            return f"{int(age)}s old, past the stage timeout"
+        return None
 
     def __enter__(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if self.path.exists():
-            age = time.time() - self.path.stat().st_mtime
-            if age < self.stale:
+            reason = self.stale_reason()
+            if reason is None:
+                age = int(time.time() - self.path.stat().st_mtime)
                 raise InvalidInput(
-                    f"stage '{self.name}' is locked ({int(age)}s old)",
-                    fix=f"wait, or delete {self.path} if the previous run died",
+                    f"stage '{self.name}' is locked ({age}s old)",
+                    fix=f"wait, run `python scripts/forge.py unlock {self.name.removeprefix('forge-')}`,"
+                        f" or delete {self.path} if the previous run died",
                     doc="references/troubleshooting.md#stale-lock",
                 )
-            log(f"breaking stale lock {self.path.name} ({int(age)}s old)")
+            log(f"WARN breaking stale lock {self.path.name}: {reason}")
             self.path.unlink(missing_ok=True)
-        self.path.write_text(now_iso(), encoding="utf-8")
+        self.path.write_text(json.dumps({**self.owner, "name": self.name}, indent=2) + "\n",
+                             encoding="utf-8")
         return self
 
     def __exit__(self, *exc):

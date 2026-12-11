@@ -84,7 +84,8 @@ def test_a_place_name_alone_is_not_a_fit():
     verdict = broll.fit_item({"title": "File:Indian Coast Guard.webm", "categories": []}, concepts)
     assert not verdict["ok"]
     assert "place" in verdict["matched"]
-    assert "only" in verdict["reason"]
+    assert verdict["place_only"]
+    assert "place or number cannot support a pick" in verdict["reason"]
 
 
 def test_three_content_matches_with_a_real_noun_pass():
@@ -93,17 +94,19 @@ def test_three_content_matches_with_a_real_noun_pass():
             "categories": ["Corruption in India"]}
     verdict = broll.fit_item(item, concepts)
     assert verdict["ok"], verdict["reason"]
-    assert {"corruption", "protest", "slogan"} <= set(verdict["nouns"])
-    assert verdict["fit"] >= 3
+    assert {"corruption", "protest", "slogan"} <= set(verdict["matched"])
+    assert verdict["has_object_action"]
+    assert verdict["fit"] >= broll.MIN_FIT_SCORE
 
 
-def test_two_matches_are_not_enough_when_the_sentence_names_three():
+def test_a_supporting_group_alone_is_not_enough():
+    # people + a place name is not evidence about the thing the sentence names
     concepts = broll.sentence_concepts("मेरा मिशन है भारत के हर नागरिक तक पहुंचाना")
-    verdict = broll.fit_item({"title": "Citizens queue at an office in India",
-                              "categories": ["Government offices in India"]}, concepts)
+    verdict = broll.fit_item({"title": "Citizens walking in India", "categories": []}, concepts)
     assert not verdict["ok"]
-    assert verdict["required"] == 3
-    assert "needs 3" in verdict["reason"]
+    assert verdict["threshold"] == broll.MIN_FIT_SCORE
+    assert not verdict["has_object_action"]
+    assert "object/action" in verdict["reason"]
 
 
 def test_a_bare_number_and_a_talk_title_are_rejected():

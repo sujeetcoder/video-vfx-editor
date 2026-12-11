@@ -99,10 +99,19 @@ def library(root: Path) -> Path:
 
 
 def fetch_cached(asset: dict, root: Path, timeout: int = 120) -> Path | None:
-    """Download an asset once; a later run reads it from the library, no network."""
+    """Use the local cache first, then download and cache a missing asset."""
     url = asset.get("url")
     if not url:
         return None
+    lib = library(root)
+    index_path = lib / "index.json"
+    index = read_json(index_path, {"files": {}}) if index_path.is_file() else {"files": {}}
+    entry = (index.get("files") or {}).get(url)
+    if entry and asset.get("provider") != "coverr":
+        cached_path = lib / entry["name"]
+        if cached_path.is_file() and cached_path.stat().st_size > 1024:
+            asset["cached"] = True
+            return cached_path
     # Unsplash requires a download event when its photo is used.
     if asset.get("provider") == "unsplash" and asset.get("category"):
         try:
@@ -114,29 +123,13 @@ def fetch_cached(asset: dict, root: Path, timeout: int = 120) -> Path | None:
     alt = asset.get("alt_url")
     fetch_url = urllib.parse.quote(alt or url, safe=":/?=&%+~")
     if asset.get("provider") == "coverr":
+        # The search result already carries a short-lived signed mp4 URL.
+        # Download that file directly; never send it through the JSON helper.
         root_state = source_state(root, "coverr")
         if float(root_state.get("sleep_until", 0)) > time.time():
-            return None
-        try:
-            signed = _provider_get(fetch_url, "coverr", root,
-                                   {"x-api-key": _key("coverr") or ""}, ttl=0)
-            fetch_url = signed if isinstance(signed, str) else (
-                signed.get("url") or signed.get("mp4_download") or "")
-            if not fetch_url:
-                return None
-        except Exception as exc:  # noqa: BLE001 - this source is optional
-            log(f"WARN Coverr signed download URL failed: {exc}")
+            log("WARN coverr is paused; skipping this download")
             return None
     cap = (60 if asset.get("kind") == "video" else 15) * 1024 * 1024
-    lib = library(root)
-    index_path = lib / "index.json"
-    index = read_json(index_path, {"files": {}}) if index_path.is_file() else {"files": {}}
-    entry = (index.get("files") or {}).get(url)
-    if entry and asset.get("provider") != "coverr":
-        path = lib / entry["name"]
-        if path.is_file() and path.stat().st_size > 1024:
-            asset["cached"] = True
-            return path
     suffix = Path(urllib.parse.urlparse(url).path).suffix.lower()
     if suffix not in VIDEO_EXT + (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
         suffix = ".mp4" if asset.get("kind") == "video" else ".jpg"
@@ -339,8 +332,8 @@ def _provider_get(url: str, provider: str, root: Path, headers: dict | None = No
     import time as _time
     state = source_state(root, provider)
     now = _time.time()
+    cache_key = hashlib.sha256(url.encode()).hexdigest()
     if ttl:
-        cache_key = hashlib.sha256(url.encode()).hexdigest()
         cached = state.get("responses", {}).get(cache_key)
         if cached and now - float(cached.get("saved_at", 0)) < ttl:
             return cached["data"]
@@ -360,6 +353,8 @@ def _provider_get(url: str, provider: str, root: Path, headers: dict | None = No
             body = json.loads(response.read().decode("utf-8", "replace"))
             hs = {k.lower(): v for k, v in response.headers.items()}
             state["requests_used"] = int(state.get("requests_used", 0)) + 1
+            state["request_count"] = int(state.get("request_count", 0)) + 1
+            state.setdefault("request_log", []).append({"at": int(now), "cached": False})
             if provider == "coverr":
                 try:
                     state["rate_limit"] = int(hs.get("x-ratelimit-limit", state.get("rate_limit", 50)))
@@ -382,11 +377,14 @@ def _provider_get(url: str, provider: str, root: Path, headers: dict | None = No
     except urllib.error.HTTPError as exc:
         hs = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else [])}
         state["requests_used"] = int(state.get("requests_used", 0)) + 1
+        state["request_count"] = int(state.get("request_count", 0)) + 1
+        state.setdefault("request_log", []).append({"at": int(now), "status": exc.code})
         state["last_headers"] = {k: hs[k] for k in
             ("x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset") if k in hs}
         detail = exc.read(4096).decode("utf-8", "replace").lower()
         if exc.code in (401, 429) or "quota" in detail or "quota" in str(exc).lower():
             state["sleep_until"] = now + 3600
+            state.setdefault("sleeps", []).append({"at": int(now), "seconds": 3600, "reason": f"HTTP {exc.code}"})
         _save_source_state(root, provider, state)
         raise
 
@@ -441,10 +439,12 @@ def search_pixabay(query: str, count: int, kind: str = "video") -> list:
         best = next((vids[k] for k in ("large", "medium", "small") if (vids.get(k) or {}).get("url")), None)
         if not best:
             continue
-        out.append(_asset("pixabay", title=item.get("tags") or query, url=best["url"],
-                          page=item.get("pageURL"), kind="video", width=best.get("width"),
-                          height=best.get("height"), creator=item.get("user"),
-                          duration=item.get("duration")))
+        asset = _asset("pixabay", title=item.get("tags") or query, url=best["url"],
+                       page=item.get("pageURL"), kind="video", width=best.get("width"),
+                       height=best.get("height"), creator=item.get("user"),
+                       duration=item.get("duration"))
+        asset["item_id"] = f"pixabay-{item.get('id')}" if item.get("id") else None
+        out.append(asset)
     return out
 
 
@@ -479,18 +479,23 @@ def search_coverr(query: str, count: int) -> list:
     url = "https://api.coverr.co/videos?" + urllib.parse.urlencode(
         {"query": query, "page": 0, "page_size": min(count, 100), "urls": "true"})
     data = _provider_get(url, "coverr", root, {"x-api-key": key}, ttl=86400)
-    items = data if isinstance(data, list) else data.get("videos", data.get("results", []))
+    # The live route answers with {hits: [...]}; older docs show a bare list.
+    items = data if isinstance(data, list) else (
+        data.get("hits") or data.get("videos") or data.get("results") or [])
     out = []
     for item in items[:count]:
         links = item.get("urls") or {}
-        video_url = links.get("mp4_download")
+        video_url = links.get("mp4_download") or links.get("mp4")
         if not video_url:
             continue
-        out.append(_asset("coverr", title=item.get("title") or query, url=video_url,
-                          page=f"https://coverr.co/videos/{item.get('id', '')}", kind="video",
-                          creator=item.get("contributor_name"), duration=item.get("duration"),
-                          width=item.get("max_width"), height=item.get("max_height"),
-                          description=item.get("description") or "", tags=item.get("tags") or []))
+        ident = item.get("id") or item.get("video_id") or ""
+        asset = _asset("coverr", title=item.get("title") or query, url=video_url,
+                       page=f"https://coverr.co/videos/{ident}", kind="video",
+                       creator=item.get("contributor_name"), duration=item.get("duration"),
+                       width=item.get("max_width"), height=item.get("max_height"),
+                       description=item.get("description") or "", tags=item.get("tags") or [])
+        asset["item_id"] = ident
+        out.append(asset)
     return out
 
 
@@ -614,31 +619,25 @@ def search_wikimedia_category(topic: str, count: int, max_categories: int = 2) -
 
 
 def search_videos(query: str, count: int) -> list:
-    """Video clips first: keyed stock when configured, then the keyless archives."""
+    """Search each available source independently; don't hide later providers."""
     out = []
     for fn in (search_coverr, search_pexels, search_pixabay, search_nasa_videos, search_wikimedia_videos):
         try:
             out.extend(fn(query, count))
         except Exception as exc:  # noqa: BLE001 - sources fail independently
             log(f"WARN {getattr(fn, '__name__', 'video')} failed: {exc}")
-        if len(out) >= count:
-            break
     return out
 
 
 def search_stills(query: str, count: int) -> list:
-    """Photos only when no clip fits; Unsplash/Pexels/Pixabay stay keyed, Openverse is free."""
+    """Photos only when no clip fits; include every keyed and keyless still source."""
     out = []
     for fn, args in ((search_unsplash, (query, count)), (search_pexels, (query, count, "photo")),
-                     (search_pixabay, (query, count, "photo"))):
+                     (search_pixabay, (query, count, "photo")), (search_openverse, (query, count))):
         try:
             out.extend(fn(*args))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - sources fail independently
             log(f"WARN {getattr(fn, '__name__', 'stills')} failed: {exc}")
-    try:
-        out.extend(search_openverse(query, count))
-    except Exception as exc:  # noqa: BLE001
-        log(f"WARN openverse failed: {exc}")
     return out
 
 

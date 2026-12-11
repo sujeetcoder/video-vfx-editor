@@ -47,7 +47,9 @@ def test_skill_under_400_lines():
 
 
 def test_repo_size_and_file_limits():
-    files = [p for p in ROOT.rglob("*") if p.is_file() and ".git" not in p.parts]
+    # edit/ is generated output and gitignored; it is not part of the shipped repo
+    files = [p for p in ROOT.rglob("*") if p.is_file() and ".git" not in p.parts
+             and "edit" not in p.parts]
     assert len(files) < 1000
     total = sum(p.stat().st_size for p in files)
     assert total < 25 * 1024 * 1024

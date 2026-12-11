@@ -223,11 +223,13 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
     licensed = all(i.get("license") and i.get("license_url") for i in items)
     linked = all(str(i.get("source_url") or "").startswith("http") or i.get("provider") == "local"
                  for i in items)
-    live = all(int(i.get("url_status") or 0) in (200, 206) or i.get("provider") == "local"
+    # 403/429 only means the host blocks bots; the page itself still answers
+    live = all(int(i.get("url_status") or 0) in (200, 206, 403, 429) or i.get("provider") == "local"
                for i in items)
     add("broll_credit_entries", paired and licensed and linked, len(items),
         "one licensed, linked entry per insert", "re-run broll.py; it writes credits.json")
-    add("broll_credit_urls", live, sum(1 for i in items if int(i.get("url_status") or 0) in (200, 206)),
+    add("broll_credit_urls", live,
+        sum(1 for i in items if int(i.get("url_status") or 0) in (200, 206, 403, 429)),
         "every credit URL answers", "a dead source URL means a dead credit: pick another clip")
     # no black or broken frame at a join
     bad = 0

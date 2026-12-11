@@ -53,6 +53,17 @@ to re-link the agent folders, then restart the agent so it reloads `SKILL.md`.
 - **Motion/SFX**: HyperFrames bridge (Node) and earshot, both gated
 - **Gates**: loudness, black/freeze, caption overflow, platform specs, contact sheets
 
+## Stock media keys (optional)
+
+Stock sources can use these optional keys:
+
+- **Coverr** — set `COVERR_API_KEY`. Get a free demo key at [coverr.co](https://coverr.co/) under Profile → API. The demo limit is 50 requests per hour.
+- **Unsplash** — set `UNSPLASH_ACCESS_KEY`. Create a demo app at [developer.unsplash.com](https://developer.unsplash.com/). The demo limit is 50 requests per hour.
+- **Pixabay** — set `PIXABAY_API_KEY`. Get a key at [pixabay.com/api/docs](https://pixabay.com/api/docs/). The limit is 100 requests per 60 seconds.
+- **Pexels** — `PEXELS_API_KEY` is optional. Pexels currently issues no new keys, so leave it empty unless you already have one.
+
+Copy `.env.example` to `.env`, then fill only the keys you have. Do not commit `.env`. A missing key does not stop stock search. The skill uses keyless sources such as Wikimedia Commons, Openverse and NASA instead. Stock needs are met from the local cache first. The skill sleeps a source for one hour after a limit or authentication error, so nobody gets blocked.
+
 ## Requirements
 
 Python 3.11–3.13 (CPython 3.12.16 is provisioned user-locally when yours is

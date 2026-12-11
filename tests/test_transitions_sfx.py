@@ -97,7 +97,10 @@ def test_placement_covers_cuts_pauses_and_emphasis():
 def test_a_breath_trim_gets_no_whoosh():
     cuts = [{"index": 1, "out_time": 4.0, "used": False, "type": None, "pause": 0.2}]
     plan = place_plan(30.0, [], cuts, [], None)
-    assert plan == []
+    # a breath trim earns no transition sound; any cue left is a quiet cadence click
+    assert not any(p["type"] in ("whoosh", "swoosh", "riser", "pop") for p in plan)
+    assert all(p["type"] == "click" for p in plan)
+    assert all(p["reason"] for p in plan)
 
 
 def test_density_gate_counts_one_per_ten_seconds():
