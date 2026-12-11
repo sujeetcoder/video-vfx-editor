@@ -13,22 +13,61 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan, encoder_args, fonts_dir  # noqa: E402
-from _contract import InvalidInput, add_common, stage  # noqa: E402
+from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, filter_path,  # noqa: E402
-                    project_root, read_json, record_stage, run_cmd, work_dir)
+                    project_root, read_json, record_stage, run_cmd, work_dir, write_json)
 
-STYLES = {
-    "bold-pop": {"font": "Inter", "size_pct": 0.052, "bold": -1, "upper": True,
-                 "primary": "&H00FFFFFF", "highlight": "&H0000D7FF", "outline": 6, "shadow": 2},
-    "clean": {"font": "Inter", "size_pct": 0.040, "bold": 0, "upper": False,
-              "primary": "&H00FFFFFF", "highlight": "&H00FFFFFF", "outline": 4, "shadow": 1},
-    "karaoke": {"font": "Inter", "size_pct": 0.050, "bold": -1, "upper": False,
-                "primary": "&H00FFFFFF", "highlight": "&H0000C8FF", "outline": 5, "shadow": 2},
-    # one word at a time, mid-frame: the short-form look (see references/assets-and-motion.md)
-    "kinetic": {"font": "Inter", "size_pct": 0.068, "bold": -1, "upper": False,
-                "primary": "&H00FFFFFF", "highlight": "&H00FFFFFF", "outline": 7, "shadow": 3},
-}
+# Caption looks are data: one JSON file per preset in styles/captions/. Editing a
+# preset changes every caption that uses it, with no code change.
+PRESET_DIR = Path(__file__).resolve().parent.parent / "styles" / "captions"
+PRESET_KEYS = ("name", "font", "size_pct", "bold", "upper", "primary", "highlight",
+               "inactive_alpha", "outline", "shadow", "backing", "pop_ms", "pop_scale",
+               "max_chars", "max_words", "margin_bottom_pct")
+# Old plan values keep working; they point at the file presets.
+LEGACY_STYLES = {"bold-pop": "shorts-pop", "karaoke": "shorts-pop",
+                 "clean": "minimal", "kinetic": "bold-yellow"}
+DEFAULT_STYLE = "shorts-pop"
 DEVANAGARI_FONT = "Noto Sans Devanagari"
+
+
+def load_preset(name: str, folder: Path | None = None) -> dict:
+    """Read one caption preset and check every key it needs."""
+    folder = folder or PRESET_DIR
+    name = LEGACY_STYLES.get(name, name)
+    path = folder / f"{name}.json"
+    if not path.is_file():
+        raise InvalidInput(f"caption preset '{name}' not found",
+                           fix=f"use one of {sorted(p.stem for p in folder.glob('*.json'))}")
+    data = read_json(path, {})
+    missing = [k for k in PRESET_KEYS if k not in data]
+    if missing:
+        raise InvalidInput(f"caption preset {path.name} is missing {missing}",
+                           fix="copy styles/captions/shorts-pop.json and edit the values")
+    data["file"] = str(path)
+    return data
+
+
+def available_presets(folder: Path | None = None) -> dict:
+    folder = folder or PRESET_DIR
+    return {p.stem: str(p) for p in sorted(folder.glob("*.json"))}
+
+
+def _builtin_styles() -> dict:
+    """Presets loaded from files, plus the legacy names the old plans use."""
+    out = {}
+    for name in available_presets():
+        try:
+            out[name] = load_preset(name)
+        except InvalidInput:
+            continue
+    out[DEFAULT_STYLE] = out.get(DEFAULT_STYLE) or {}
+    for legacy, name in LEGACY_STYLES.items():
+        if name in out:
+            out[legacy] = out[name]
+    return out
+
+
+STYLES = _builtin_styles()
 
 
 # --------------------------------------------------------------------------
@@ -154,13 +193,76 @@ def credits_ass(items: list, width: int, height: int, start: float, end: float,
         f"Dialogue: 1,{ass_ts(start)},{ass_ts(end)},CRED,,0,0,0,,{text}", ""])
 
 
+POSITION_MARGIN = {"bottom": 0.16, "middle": 0.48, "top": 0.10}
+POSITION_ALIGN = {"bottom": 2, "middle": 5, "top": 8}
+
+
+def line_rect(line, width: int, height: int, font_size: int, position: str,
+              margin_pct: float = 0.16, padding: int = 8) -> dict:
+    """Where the burned line sits, from the same numbers libass uses."""
+    text = " ".join(str(w.get("w", "")) for w in line)
+    text_w = min(int(len(text) * font_size * 0.56 + padding * 2), int(width * 0.88))
+    text_h = int(font_size * 1.30 + padding * 2)
+    margin_v = int(height * (margin_pct if position == "bottom" else POSITION_MARGIN[position]))
+    x = (width - text_w) // 2
+    if position == "bottom":
+        y = height - margin_v - text_h
+    elif position == "top":
+        y = margin_v
+    else:
+        y = (height - text_h) // 2
+    return {"x": x, "y": y, "w": text_w, "h": text_h}
+
+
+def rect_overlap(a: dict, b: dict) -> int:
+    dx = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
+    dy = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
+    return max(dx, 0) * max(dy, 0)
+
+
+def face_boxes(path: Path, times: list, width: int, height: int) -> list:
+    """Face rectangles at a few moments, in output pixels. Empty when OpenCV is absent."""
+    try:
+        import cv2
+    except Exception:  # noqa: BLE001 - a missing face check must not stop the burn
+        return []
+    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    if cascade.empty():
+        return []
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        return []
+    out = []
+    try:
+        for t in times:
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(t)) * 1000)
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            fh, fw = frame.shape[:2]
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            for (x, y, w, h) in cascade.detectMultiScale(gray, 1.15, 5, minSize=(40, 40)):
+                out.append({"t": round(float(t), 2),
+                            "x": int(x * width / fw), "y": int(y * height / fh),
+                            "w": int(w * width / fw), "h": int(h * height / fh)})
+    finally:
+        cap.release()
+    return out
+
+
 def build_ass(lines, width: int, height: int, style: dict, position: str = "bottom",
               lang: str = "hi", resolution=None) -> str:
+    """ASS captions: a dark bar, a per-word karaoke highlight and a 0.15 s pop-in."""
     res_x, res_y = resolution or (width, height)
     font_size = caption_font_px(res_x, res_y, style["size_pct"])
-    margin_v = int(res_y * {"bottom": 0.16, "middle": 0.48, "top": 0.10}[position])
-    align = {"bottom": 2, "middle": 5, "top": 8}[position]
+    margin_pct = float(style.get("margin_bottom_pct") or 0.16)
+    margin_v = int(res_y * (margin_pct if position == "bottom" else POSITION_MARGIN[position]))
+    align = POSITION_ALIGN[position]
     font = DEVANAGARI_FONT if lang in ("hi", "hinglish") else style["font"]
+    backing = style.get("backing") or {}
+    pad = int(backing.get("padding") or 0)
+    pop_ms = int(style.get("pop_ms") or 150)
+    pop_scale = int(style.get("pop_scale") or 88)
     header = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -177,6 +279,10 @@ def build_ass(lines, width: int, height: int, style: dict, position: str = "bott
         f"Style: VFE,{font},{font_size},{style['primary']},{style['highlight']},&H00101010,&H80000000,"
         f"{style['bold']},0,0,0,100,100,0,0,1,{style['outline']},{style['shadow']},{align},"
         f"{int(res_x * 0.06)},{int(res_x * 0.06)},{margin_v},1",
+        # VBOX: border style 4 draws a filled box in OutlineColour; the text is invisible
+        f"Style: VBOX,{font},{font_size},&H00000000,&H00000000,{backing.get('colour', '&H4D000000')},"
+        f"&H00000000,0,0,0,0,100,100,0,0,4,{pad},0,{align},"
+        f"{int(res_x * 0.06)},{int(res_x * 0.06)},{margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -185,15 +291,20 @@ def build_ass(lines, width: int, height: int, style: dict, position: str = "bott
     for line in lines:
         start = float(line[0].get("s", 0))
         end = float(line[-1].get("e", start + 0.6))
+        words_txt = [w["w"].upper() if style.get("upper") else w["w"] for w in line]
+        if pad > 0:
+            # the bar sits on layer 0 with invisible text, so layer 1 keeps a clean outline
+            events.append(f"Dialogue: 0,{ass_ts(start)},{ass_ts(end)},VBOX,,0,0,0,,"
+                          f"{{\\1a&HFF&}}{' '.join(words_txt)}")
         pieces = []
         for w in line:
-            text = w["w"]
-            if style.get("upper"):
-                text = text.upper()
             dur = max(int(round((float(w.get("e", 0)) - float(w.get("s", 0))) * 100)), 8)
-            pieces.append(f"{{\\k{dur}}}{text}")
-        events.append(f"Dialogue: 0,{ass_ts(start)},{ass_ts(end)},VFE,,0,0,0,,{' '.join(pieces)}")
-    return "\n".join(header + events) + "\n"
+            pieces.append(f"{{\\k{dur}}}{w['w'].upper() if style.get('upper') else w['w']}")
+        pop = f"{{\\fscx{pop_scale}\\fscy{pop_scale}\\t(0,{pop_ms},\\fscx100\\fscy100)}}"
+        events.append(f"Dialogue: 1,{ass_ts(start)},{ass_ts(end)},VFE,,0,0,0,,{pop}{' '.join(pieces)}")
+    out = "\n".join(header + events) + "\n"
+    # one backslash per ASS tag: a doubled one prints as literal text
+    return out.replace(chr(92) * 2, chr(92))
 
 
 def safe_zone_ok(lines, max_chars: int = 32, max_words: int = 4) -> list:
@@ -207,10 +318,11 @@ def main(argv=None) -> int:
     add_common(parser)
     parser.add_argument("input")
     parser.add_argument("--lang", default=None, choices=["hi", "hinglish", "en", "none"])
-    parser.add_argument("--style", default=None, choices=sorted(STYLES))
+    parser.add_argument("--style", default=None,
+                        help=f"preset in styles/captions: {', '.join(sorted(available_presets()))}")
     parser.add_argument("--position", default=None, choices=["bottom", "middle", "top"])
     parser.add_argument("--burn", action="store_true", help="also render captions into a copy")
-    parser.add_argument("--max-chars", type=int, default=32)
+    parser.add_argument("--max-chars", type=int, default=30)
     parser.add_argument("--words", default=None, help="path to words.json")
     parser.add_argument("--credits", action="store_true",
                         help="burn a small b-roll credit line over the last 3 s (default off)")
@@ -230,8 +342,12 @@ def main(argv=None) -> int:
         plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
         cap_cfg = plan.get("captions", {}) or {}
         lang = args.lang or cap_cfg.get("lang", "hi")
-        style_name = args.style or cap_cfg.get("style", "bold-pop")
-        style = dict(STYLES.get(style_name, STYLES["bold-pop"]))
+        style_name = args.style or cap_cfg.get("style", DEFAULT_STYLE)
+        try:
+            style = load_preset(style_name)
+        except InvalidInput:
+            log(f"WARN preset '{style_name}' not found; using {DEFAULT_STYLE}")
+            style_name, style = DEFAULT_STYLE, load_preset(DEFAULT_STYLE)
         width = int((plan.get("output") or {}).get("width", 1080))
         height = int((plan.get("output") or {}).get("height", 1920))
 
@@ -248,23 +364,81 @@ def main(argv=None) -> int:
             )
         transcript = read_json(words_path, {})
         font_px = caption_font_px(width, height, style["size_pct"])
-        max_chars = min(args.max_chars, chars_per_line(width, font_px))
+        max_words = int(style.get("max_words") or 4)
+        max_chars = min(args.max_chars, int(style.get("max_chars") or 30),
+                        chars_per_line(width, font_px))
+        words_cfg = cap_cfg.get("words_per_line", [2, max_words])
         lines = chunk_words(transcript.get("words", []), max_chars,
-                            cap_cfg.get("words_per_line", [2, 4])[0],
-                            cap_cfg.get("words_per_line", [2, 4])[1])
+                            min(int(words_cfg[0]), 2), min(int(words_cfg[1]), max_words))
         if not lines:
             raise InvalidInput("no caption lines produced", fix="check words.json has timings")
+
+        output_aspect = str((plan.get("output") or {}).get("aspect") or "16:9")
+        portrait = output_aspect in ("9:16", "4:5") or height > width
+        position = args.position or cap_cfg.get("position", "bottom")
+        # a face in the caption band moves the captions to the top of the frame
+        faces = [] if args.dry_run else face_boxes(
+            path, [float(line[0].get("s", 0)) + 0.6 for line in lines[::3]], width, height)
+        # a detector answers with small false boxes too; a real face is big
+        faces = [f for f in faces if f["h"] >= height * 0.10 and f["w"] >= width * 0.05]
+        pad = int((style.get("backing") or {}).get("padding") or 0)
+        margin_pct = float(style.get("margin_bottom_pct") or 0.16)
+
+        def rects_for(where: str) -> list:
+            return [line_rect(line, width, height, font_px, where, margin_pct, pad)
+                    for line in lines]
+
+        def overlap_for(where: str) -> int:
+            return sum(rect_overlap(r, f) for r in rects_for(where) for f in faces)
+
+        rects = rects_for(position)
+        if faces and overlap_for(position) > 0:
+            # keep the captions in the band that is clearest of the face
+            best = min(("bottom", "top"), key=overlap_for)
+            if overlap_for(best) < overlap_for(position):
+                log(f"WARN the captions at {position} touch a face; moved to {best}")
+                position = best
+                rects = rects_for(position)
 
         srt = path.with_suffix(".srt")
         ass = path.with_suffix(".ass")
         if not args.dry_run:
             srt.write_text(to_srt(lines), encoding="utf-8", newline="\n")
-            position = args.position or cap_cfg.get("position", "bottom")
             ass.write_text(build_ass(lines, width, height, style, position, lang), encoding="utf-8", newline="\n")
 
-        bad = safe_zone_ok(lines, max_chars, 4)
+        max_side = int(width * 0.06)
+        safe = {"top": int(height * 0.08), "bottom": int(height * 0.08), "side": max_side}
+        outside = [r for r in rects
+                   if r["x"] < safe["side"] or r["x"] + r["w"] > width - safe["side"]
+                   or r["y"] < safe["top"] or r["y"] + r["h"] > height - safe["bottom"]]
+        overlap_px = sum(rect_overlap(r, f) for r in rects for f in faces)
+        bad = safe_zone_ok(lines, max_chars, max_words)
+        animated = sum(1 for line in lines if len(line) > 1)
+        sidecar = work / "captions.json"
+        if not args.dry_run:
+            write_json(sidecar, {
+                "preset": style_name, "preset_file": style.get("file"), "lang": lang,
+                "position": position, "portrait": portrait,
+                "font_px": font_px, "max_chars": max_chars, "max_words": max_words,
+                "safe": safe, "face_boxes": faces,
+                "face_overlap_px": overlap_px, "outside_safe": len(outside),
+                "animated_lines": animated, "pop_ms": int(style.get("pop_ms") or 150),
+                "highlight": style["highlight"], "primary": style["primary"],
+                "lines": [{"start": float(line[0].get("s", 0)),
+                          "end": float(line[-1].get("e", 0)),
+                          "words": len(line), "text": " ".join(w["w"] for w in line),
+                          "rect": rect} for line, rect in zip(lines, rects)]})
         run.add_check("caption_lines", "pass" if not bad else "warn", len(lines), "> 0")
-        run.add_check("caption_length", "pass" if not bad else "warn", len(bad), "0 lines over limit")
+        run.add_check("caption_length", "pass" if not bad else "fail", len(bad),
+                      f"0 lines over {max_chars} chars")
+        run.add_check("caption_style", "pass", style_name, "preset file loads")
+        run.add_check("caption_safe_area", "pass" if not outside else "fail", len(outside),
+                      "0 captions outside the safe area")
+        face_ok = not faces or overlap_px == 0
+        run.add_check("caption_face", "pass" if face_ok else "fail", overlap_px,
+                      "0 px over a face box" if faces else "no face found; not measured")
+        run.add_check("caption_animation", "pass" if animated else "warn", animated,
+                      "every multi-word line has a per-word highlight")
 
         out_path = str(srt)
         credit_lines = 0
@@ -295,13 +469,14 @@ def main(argv=None) -> int:
             out_path = str(burned)
         if not args.dry_run:
             state = ensure_edit(root)
-            record_stage(root, state, "caption", out_path, lines=len(lines), style=style_name, lang=lang)
-        artifacts = [str(srt), str(ass)] + ([out_path] if args.burn else [])
+            record_stage(root, state, "caption", out_path, lines=len(lines), style=style_name,
+                         lang=lang, sidecar=str(sidecar), preset=style.get("file"))
+        artifacts = [str(srt), str(ass), str(sidecar)] + ([out_path] if args.burn else [])
         if credit_lines:
             artifacts.append(str(work / "credits.ass"))
             run.add_check("credits_burned", "pass", credit_lines, "inside the last 3 s")
         run.ok(output=out_path, artifacts=artifacts,
-               next_cmd=f'python scripts/audio.py "{out_path}" --json')
+               next_cmd=f'python scripts/graphics.py "{out_path}" --from-transcript --json')
         if not args.json:
             print(f"{len(lines)} caption lines -> {srt}")
     return 0

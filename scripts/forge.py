@@ -21,7 +21,7 @@ from _paths import (Lock, append_decision, edit_dir, ensure_edit, pid_alive,  # 
                     project_root, read_json, record_stage, save_state, stage_done, write_json)
 
 EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "camera",
-               "broll", "sfx", "caption", "audio", "export", "check"]
+               "broll", "sfx", "caption", "graphics", "audio", "export", "check"]
 CLIP_STAGES = ["ingest", "probe", "intake", "asr", "plan", "approve", "clips", "check"]
 
 STAGE_SCRIPT = {
@@ -77,10 +77,19 @@ def stage_command(state: dict, name: str) -> str:
         target = (art.get("broll") or art.get("camera") or art.get("transitions")
                   or art.get("cut") or art.get("ingest", src))
         return f'{base} design "{target}"' if name == "sfx" else f'{base} "{target}" --burn'
+    if name == "graphics":
+        # motion cards ride on the captioned picture and come from the transcript
+        target = (art.get("caption") or art.get("broll") or art.get("camera")
+                  or art.get("ingest", src))
+        return f'{base} "{target}" --from-transcript'
     if name == "audio":
-        return f'{base} "{art.get("caption") or art.get("transitions") or art.get("cut") or art.get("ingest", src)}"'
+        target = (art.get("graphics") or art.get("caption") or art.get("transitions")
+                  or art.get("cut") or art.get("ingest", src))
+        return f'{base} "{target}"'
     if name == "export":
-        return f'{base} "{art.get("audio") or art.get("cut") or art.get("ingest", src)}"'
+        target = (art.get("audio") or art.get("graphics") or art.get("cut")
+                  or art.get("ingest", src))
+        return f'{base} "{target}"'
     if name == "clips":
         return f'{base} --from-plan'
     if name == "check":

@@ -176,6 +176,110 @@ def report_gates(state: dict, duration: float) -> list:
     return out
 
 
+FIXTURE = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "hindi_30_words.json"
+
+
+def norm_tokens(text: str) -> list:
+    """Comparable words: no punctuation, no extra spaces, lower case."""
+    cleaned = re.sub(r"[^\w\u0900-\u097f ]+", " ", str(text or "").lower())
+    return [t for t in cleaned.split() if t]
+
+
+def word_accuracy(ref: list, hyp: list) -> dict:
+    """1 - word error rate against the ground truth."""
+    if not ref:
+        return {"accuracy": 0.0, "errors": 0, "ref": 0}
+    prev = list(range(len(hyp) + 1))
+    for i, a in enumerate(ref, 1):
+        cur = [i]
+        for j, b in enumerate(hyp, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a != b)))
+        prev = cur
+    errors = prev[-1]
+    return {"accuracy": round(max(0.0, 1 - errors / len(ref)), 3), "errors": errors,
+            "ref": len(ref)}
+
+
+def accuracy_gate(state: dict) -> list:
+    """Compare the transcript's first words with the stored ground truth."""
+    if not FIXTURE.is_file():
+        return [{"id": "caption_word_accuracy", "status": "warn", "value": "no fixture",
+                 "target": str(FIXTURE), "fix": "add tests/fixtures/hindi_30_words.json"}]
+    fixture = read_json(FIXTURE, {})
+    ref = norm_tokens(" ".join(fixture.get("words") or []))
+    asr_path = (state.get("artifacts") or {}).get("asr")
+    transcript = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
+    hyp = norm_tokens(" ".join(str(w.get("w", "")) for w in (transcript.get("words") or [])[:len(ref)]))
+    if not hyp:
+        return [{"id": "caption_word_accuracy", "status": "warn", "value": 0.0,
+                 "target": ">= 0.80", "fix": "run asr.py first"}]
+    result = word_accuracy(ref, hyp)
+    target = float(fixture.get("pass_min_accuracy") or 0.8)
+    return [{"id": "caption_word_accuracy", "status": "pass" if result["accuracy"] >= target else "fail",
+             "value": result["accuracy"], "target": f">= {target:.2f} of {result['ref']} words",
+             "fix": None if result["accuracy"] >= target else
+             "add the wrong spellings to edit/glossary.txt as `wrong => right` and re-run asr.py --force"}]
+
+
+def caption_gates(state: dict) -> list:
+    """The animated caption promises, measured on the files the stage wrote."""
+    stage = (state.get("stages") or {}).get("caption") or {}
+    side = stage.get("sidecar")
+    if not side or not Path(side).is_file():
+        return [{"id": "caption_sidecar", "status": "warn", "value": "missing",
+                 "target": "captions.json beside the burn", "fix": "re-run caption.py"}]
+    data = read_json(side, {})
+    checks = []
+    try:
+        from caption import load_preset
+        preset = load_preset(data.get("preset") or "shorts-pop")
+        loaded = bool(preset.get("file"))
+    except Exception:  # noqa: BLE001 - a broken preset is the failure we report
+        loaded, preset = False, {}
+    checks.append({"id": "caption_style_loads", "status": "pass" if loaded else "fail",
+                   "value": data.get("preset"), "target": "preset file loads",
+                   "fix": None if loaded else "fix styles/captions/<preset>.json"})
+    checks.append({"id": "caption_safe_area", "status": "pass" if not data.get("outside_safe") else "fail",
+                   "value": data.get("outside_safe"), "target": "0 lines outside the safe area",
+                   "fix": None if not data.get("outside_safe") else "lower the font size or margin"})
+    faces = data.get("face_boxes") or []
+    overlap = int(data.get("face_overlap_px") or 0)
+    checks.append({"id": "caption_face_overlap",
+                   "status": "pass" if (not faces or overlap == 0) else "fail",
+                   "value": overlap if faces else "no face detected",
+                   "target": "0 px over a face box",
+                   "fix": None if (not faces or overlap == 0) else "move the captions away from the face"})
+    animated = int(data.get("animated_lines") or 0)
+    pop_ms = int(data.get("pop_ms") or 999)
+    moves = data.get("highlight") != data.get("primary")
+    ok = animated > 0 and pop_ms <= 200 and moves
+    checks.append({"id": "caption_animation", "status": "pass" if ok else "fail",
+                   "value": f"{animated} lines, pop {pop_ms} ms",
+                   "target": "per-word highlight + <= 200 ms pop-in",
+                   "fix": None if ok else "check highlight and pop_ms in the preset file"})
+    return checks
+
+
+def motion_gates(state: dict) -> list:
+    """Motion graphics: at most three, 1.5-3 s each, driven by the transcript."""
+    stage = (state.get("stages") or {}).get("graphics") or {}
+    manifest = stage.get("manifest")
+    if not manifest or not Path(manifest).is_file():
+        return [{"id": "motion_graphics", "status": "warn", "value": "none",
+                 "target": "1 to 3 cards", "fix": "run graphics.py --from-transcript"}]
+    data = read_json(Path(manifest), {})
+    cards = data.get("cards") or []
+    durations = [round(float(c["end"]) - float(c["start"]), 2) for c in cards]
+    inside = all(1.4 <= d <= 3.1 for d in durations)
+    return [{"id": "motion_graphics", "status": "pass" if 1 <= len(cards) <= 3 else "fail",
+             "value": len(cards), "target": "1 to 3 cards",
+             "fix": None if 1 <= len(cards) <= 3 else "the transcript named too many beats"},
+            {"id": "motion_length", "status": "pass" if inside else "fail", "value": durations,
+             "target": "each 1.5-3 s", "fix": None if inside else "clamp the card length"},
+            {"id": "motion_from_transcript", "status": "pass" if data.get("driven_by") else "warn",
+             "value": data.get("driven_by") or "fixed times", "target": "asr transcript"}]
+
+
 def find_broll(state: dict) -> tuple[Path | None, Path | None]:
     """The b-roll manifest and its credits file, wherever the stage put them."""
     stage = (state.get("stages") or {}).get("broll") or {}
@@ -327,6 +431,9 @@ def main(argv=None) -> int:
                 checks += broll_gates(p, read_json(manifest_path, {}), read_json(credits_path, {}),
                                       duration)
             checks += report_gates(state, duration)
+            checks += caption_gates(state)
+            checks += motion_gates(state)
+            checks += accuracy_gate(state)
             for c in checks:
                 run.add_check(f"{p.stem}:{c['id']}", c["status"], c["value"], c["target"])
                 if c.get("fix"):

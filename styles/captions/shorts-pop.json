@@ -1,0 +1,22 @@
+{
+  "name": "shorts-pop",
+  "description": "Bold white words, orange word highlight, dark bar behind the line",
+  "font": "Inter",
+  "size_pct": 0.062,
+  "bold": -1,
+  "upper": false,
+  "primary": "&H00FFFFFF",
+  "highlight": "&H0000D7FF",
+  "inactive_alpha": "&H48",
+  "outline": 3,
+  "shadow": 1,
+  "backing": {
+    "colour": "&H4D000000",
+    "padding": 8
+  },
+  "pop_ms": 150,
+  "pop_scale": 88,
+  "max_chars": 30,
+  "max_words": 4,
+  "margin_bottom_pct": 0.16
+}

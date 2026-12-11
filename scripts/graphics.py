@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _caps import capabilities, device_plan, encoder_args, fonts_dir  # noqa: E402
 from _contract import InvalidInput, add_common, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, filter_path,  # noqa: E402
-                    project_root, record_stage, run_cmd, work_dir, write_json)
+                    project_root, read_json, record_stage, run_cmd, work_dir, write_json)
 
 
 def lower_third_ass(name: str, role: str, width: int, height: int, start: float, end: float) -> str:
@@ -59,6 +59,9 @@ def main(argv=None) -> int:
     parser.add_argument("--logo-pos", default="top-right", choices=["top-left", "top-right", "bottom-left", "bottom-right"])
     parser.add_argument("--progress-bar", action="store_true")
     parser.add_argument("--chapter-card", default=None)
+    parser.add_argument("--from-transcript", action="store_true",
+                        help="build the motion cards from the ASR transcript (lower third, stat, end card)")
+    parser.add_argument("--title", default=None, help="title text for the cards (default: opening line)")
     parser.add_argument("--start", type=float, default=0.8)
     parser.add_argument("--duration-on-screen", type=float, default=4.0)
     parser.add_argument("--out", default=None)
@@ -82,6 +85,47 @@ def main(argv=None) -> int:
         height = int(streams[0].get("height") or 1920)
         work = work_dir(root, f"p-{path.stem}")
         vf_parts, inputs = [], []
+
+        if args.from_transcript:
+            from _motioncards import build_cards, cards_ass  # noqa: E402 - small, local
+            asr_path = (state.get("artifacts") or {}).get("asr")
+            transcript = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
+            if not transcript.get("words"):
+                raise InvalidInput("no transcript for the motion cards",
+                                   fix="run scripts/asr.py on the cut first")
+            cards = build_cards(transcript, duration, args.title)
+            if not cards:
+                raise InvalidInput("the transcript named no beat for a card",
+                                   fix="pass --title, or skip --from-transcript")
+            font = ("Noto Sans Devanagari"
+                    if any("\u0900" <= ch <= "\u097f" for ch in "".join(c["text"] for c in cards))
+                    else "Inter")
+            card_ass = work / "motion-cards.ass"
+            card_ass.write_text(cards_ass(cards, width, height, font), encoding="utf-8", newline="\n")
+            manifest = work / "graphics.json"
+            write_json(manifest, {"cards": cards, "count": len(cards), "font": font,
+                                  "width": width, "height": height, "duration": duration,
+                                  "ass": str(card_ass), "source": str(path),
+                                  "driven_by": "asr transcript"})
+            out_path = Path(args.out) if args.out else work / "graphics.mp4"
+            vf = f"subtitles={filter_path(card_ass)}:fontsdir={filter_path(fonts_dir(root))}"
+            cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                   "-vf", vf, *encoder_args(dev["encoder"], 20),
+                   "-c:a", "copy", "-movflags", "+faststart", str(out_path)]
+            run_cmd(cmd, dry_run=args.dry_run, timeout=7200, check=not args.dry_run)
+            if not args.dry_run:
+                record_stage(root, state, "graphics", out_path, cards=len(cards),
+                             manifest=str(manifest))
+            durations = [round(c["end"] - c["start"], 2) for c in cards]
+            run.add_check("motion_cards", "pass" if 1 <= len(cards) <= 3 else "fail", len(cards),
+                          "1 to 3 cards")
+            run.add_check("motion_length", "pass" if all(1.4 <= d <= 3.1 for d in durations)
+                          else "fail", durations, "each 1.5-3 s")
+            run.ok(output=str(out_path), artifacts=[str(out_path), str(card_ass), str(manifest)],
+                   next_cmd=f'python scripts/audio.py "{out_path}" --json')
+            if not args.json:
+                print(f"motion cards: {[(c['type'], c['start']) for c in cards]} -> {out_path}")
+            return 0
 
         if args.lower_third:
             name, _, role = args.lower_third.partition("/")

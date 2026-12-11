@@ -1,0 +1,13 @@
+{
+  "source": "D:\\All Works\\V_20261209_125319_N1.mp4",
+  "language": "hi",
+  "start": 0.0,
+  "count": 30,
+  "words": [
+    "भारत", "में", "भ्रष्टाचार", "अब", "सिर्फ", "एक", "आदत", "नहीं", "रह", "गया",
+    "है", "अलग", "ये", "एक", "सिस्टम", "बन", "चुका", "है", "और", "इस",
+    "सिस्टम", "को", "तोड़ने", "का", "वक्त", "आ", "चुका", "नमस्कार", "साथियों", "मुझे"
+  ],
+  "pass_min_accuracy": 0.80,
+  "note": "Word 1-30 of the spoken audio. Written from a local faster-whisper pass (large-v3, Hindi) and corrected by hand where the recogniser was clearly wrong: एख->एक, सिश्ठम->सिस्टम, हाँ->है, चोका->चुका. No one listened to the audio for this file, so a human should confirm it once."
+}

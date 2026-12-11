@@ -88,9 +88,9 @@ def load_glossary(path: Path) -> dict:
                     continue
                 split = re.split(r"\s*=>\s*|\s*=\s*|\t", line, maxsplit=1)
                 if len(split) == 2 and split[0].strip() and split[1].strip():
+                    # a fix is a repair, not a prompt hint: common words such as
+                    # "एक" or "है" in the prompt pull the decoder off the speech
                     fixes[split[0].strip()] = split[1].strip()
-                    if split[1].strip() not in terms:
-                        terms.append(split[1].strip())
                 else:
                     terms.append(line)
         elif Path(path).suffix.lower() == ".json":
@@ -454,6 +454,8 @@ def main(argv=None) -> int:
                 raise
 
         apply_fixes(result, glossary["fixes"])
+        # Snap only to content terms. A fix value such as "मुझे" is one letter from
+        # "में", so using fix values as targets rewrites half the sentence.
         result, snapped = correct_terms(result, glossary["terms"])
         low = [{"w": w["w"], "p": w["p"]} for w in result["words"] if w.get("low")]
         result.update({"audio_hash": digest, "lang": args.lang, "backend": backend,

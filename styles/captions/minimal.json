@@ -1,0 +1,22 @@
+{
+  "name": "minimal",
+  "description": "Small clean white words, no bar, gentle highlight",
+  "font": "Inter",
+  "size_pct": 0.05,
+  "bold": 0,
+  "upper": false,
+  "primary": "&H00FFFFFF",
+  "highlight": "&H0000FFFFFF",
+  "inactive_alpha": "&H60",
+  "outline": 2,
+  "shadow": 1,
+  "backing": {
+    "colour": "&H4D000000",
+    "padding": 0
+  },
+  "pop_ms": 150,
+  "pop_scale": 94,
+  "max_chars": 30,
+  "max_words": 4,
+  "margin_bottom_pct": 0.16
+}

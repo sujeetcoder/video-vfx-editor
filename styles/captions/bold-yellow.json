@@ -1,0 +1,22 @@
+{
+  "name": "bold-yellow",
+  "description": "Heavy white words with a yellow highlight and a dark bar",
+  "font": "Inter",
+  "size_pct": 0.066,
+  "bold": -1,
+  "upper": false,
+  "primary": "&H00FFFFFF",
+  "highlight": "&H0000E5FF",
+  "inactive_alpha": "&H40",
+  "outline": 4,
+  "shadow": 2,
+  "backing": {
+    "colour": "&H4D000000",
+    "padding": 10
+  },
+  "pop_ms": 150,
+  "pop_scale": 85,
+  "max_chars": 30,
+  "max_words": 4,
+  "margin_bottom_pct": 0.16
+}
