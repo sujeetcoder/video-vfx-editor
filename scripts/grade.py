@@ -45,6 +45,41 @@ def beat_windows(cuts: list, duration: float, width: float) -> list:
     return out
 
 
+def insert_spans(state: dict) -> list:
+    """Times a b-roll insert covers the picture: a black-and-white beat there is hidden."""
+    stage = (state.get("stages") or {}).get("broll") or {}
+    path = stage.get("manifest")
+    if not path or not Path(path).is_file():
+        art = (state.get("artifacts") or {}).get("broll")
+        path = str(Path(art).with_name("broll.json")) if art else None
+    if not path or not Path(path).is_file():
+        return []
+    try:
+        manifest = read_json(path, {})
+    except Exception:  # noqa: BLE001 - a missing manifest only costs the guard
+        return []
+    return [(float(i.get("in") or 0), float(i.get("out") or 0)) for i in manifest.get("inserts") or []]
+
+
+def free_window(blocked: list, duration: float, width: float) -> dict:
+    """The middle of the longest stretch with no insert, so the beat is actually seen."""
+    gaps, prev = [], 0.0
+    for start, end in sorted(blocked):
+        if start - prev >= width:
+            gaps.append((prev, start))
+        prev = max(prev, end)
+    if duration - prev >= width:
+        gaps.append((prev, duration))
+    if not gaps:
+        return {"start": round(max(duration * 0.4, 0.0), 3),
+                "end": round(max(duration * 0.4, 0.0) + width, 3),
+                "at": round(max(duration * 0.4, 0.0), 3)}
+    start, end = max(gaps, key=lambda g: g[1] - g[0])
+    middle = start + (end - start) / 2 - width / 2
+    middle = max(start, min(middle, end - width))
+    return {"start": round(middle, 3), "end": round(middle + width, 3), "at": round(middle, 3)}
+
+
 def segment_plan(duration: float, windows: list) -> list:
     """Split [0, duration] into graded and plain pieces, in order, without holes."""
     marks = sorted((w["start"], w["end"]) for w in windows)
@@ -140,10 +175,14 @@ def main(argv=None) -> int:
                 break
 
         windows = beat_windows(cuts, duration, width_s) if mode == "bw-beats" else []
-        if mode == "bw-beats" and not windows:
-            # nothing transitioned: one grave beat at the strongest third of the video
-            windows = [{"start": round(duration * 0.4, 3), "end": round(duration * 0.4 + 2.0, 3),
-                        "at": round(duration * 0.4, 3)}]
+        if mode == "bw-beats":
+            # An insert over the beat would hide it: keep the grade where the
+            # speaker is on screen, and fall back to the longest free stretch.
+            blocked = insert_spans(state)
+            windows = [w for w in windows
+                       if not any(s < w["end"] and e > w["start"] for s, e in blocked)]
+            if not windows:
+                windows = [free_window(blocked, duration, max(width_s, 2.0))]
         segments = segment_plan(duration, windows) if mode == "bw-beats" else [
             {"start": 0.0, "end": round(duration, 3), "graded": mode in STYLE}]
         graph = build_graph(segments, mode, fps)
@@ -159,7 +198,10 @@ def main(argv=None) -> int:
 
         measured = {"in_beat": [], "out_beat": []}
         if not args.dry_run:
-            beat_times = [w["at"] for w in windows[:2]] or [duration * 0.5]
+            # the middle of the window: a seek on the first frame can land a
+            # keyframe before the grade starts and report a colour frame
+            beat_times = [w["start"] + (w["end"] - w["start"]) / 2 for w in windows[:2]] \
+                or [duration * 0.5]
             plain = [s["start"] + (s["end"] - s["start"]) / 2 for s in segments if not s["graded"]]
             measured["in_beat"] = measure_saturation(out_path, beat_times) if mode in ("bw", "bw-beats") else []
             measured["out_beat"] = measure_saturation(out_path, plain[:2]) if mode == "bw-beats" else []

@@ -301,7 +301,14 @@ def build_ass(lines, width: int, height: int, style: dict, position: str = "bott
             dur = max(int(round((float(w.get("e", 0)) - float(w.get("s", 0))) * 100)), 8)
             pieces.append(f"{{\\k{dur}}}{w['w'].upper() if style.get('upper') else w['w']}")
         pop = f"{{\\fscx{pop_scale}\\fscy{pop_scale}\\t(0,{pop_ms},\\fscx100\\fscy100)}}"
-        events.append(f"Dialogue: 1,{ass_ts(start)},{ass_ts(end)},VFE,,0,0,0,,{pop}{' '.join(pieces)}")
+        if len(line) == 1:
+            # One word per line: karaoke paints the sung word in the primary
+            # colour, so the single word carries the highlight colour itself.
+            word = pieces[0].split("}", 1)[-1]
+            body = f"{{\\1c{style['highlight']}&}}{word}"
+        else:
+            body = " ".join(pieces)
+        events.append(f"Dialogue: 1,{ass_ts(start)},{ass_ts(end)},VFE,,0,0,0,,{pop}{body}")
     out = "\n".join(header + events) + "\n"
     # one backslash per ASS tag: a doubled one prints as literal text
     return out.replace(chr(92) * 2, chr(92))
@@ -413,7 +420,10 @@ def main(argv=None) -> int:
                    or r["y"] < safe["top"] or r["y"] + r["h"] > height - safe["bottom"]]
         overlap_px = sum(rect_overlap(r, f) for r in rects for f in faces)
         bad = safe_zone_ok(lines, max_chars, max_words)
-        animated = sum(1 for line in lines if len(line) > 1)
+        # A one-word-per-line preset animates every cue: count the cues, not the
+        # multi-word lines, or a full karaoke burn would report zero.
+        animated = (len(lines) if lines and max_words <= 1
+                    else sum(1 for line in lines if len(line) > 1))
         sidecar = work / "captions.json"
         if not args.dry_run:
             write_json(sidecar, {

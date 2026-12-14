@@ -78,7 +78,10 @@ def main(argv=None) -> int:
         out_path = Path(args.out) if args.out else root / "edit" / "out" / f"run-{run_id}" / f"{path.stem}-{preset_name}.mp4"
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
-        background = args.background or (plan.get("assets") or {}).get("background")
+        # A keyed shot already sits on its backdrop: framing it again would show
+        # the art twice and shrink the picture inside a border.
+        keyed = bool((plan.get("effects") or {}).get("chroma"))
+        background = None if keyed else (args.background or (plan.get("assets") or {}).get("background"))
         if background and Path(background).is_file():
             # Supplied backdrop instead of black bars: art fills the frame, the shot sits inside it.
             # Inset the shot so the art frames it: with a 9:16 camera crop already applied,
