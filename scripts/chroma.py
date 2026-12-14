@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _caps import capabilities, device_plan, encoder_args  # noqa: E402
 from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, project_root,  # noqa: E402
-                    record_stage, run_cmd, work_dir, write_json)
+                    read_json, record_stage, run_cmd, work_dir, write_json)
 
 SIMS = (0.06, 0.10, 0.14, 0.18, 0.24, 0.30)
 BLENDS = (0.02, 0.05, 0.08, 0.12)
@@ -152,6 +152,40 @@ def key_graph(color_hex: str, sim: float, blend: float, despill_mix: float = 0.5
     return ",".join(parts)
 
 
+def is_wall_green(pixel) -> bool:
+    """A pale painted wall still counts as green: loose ratio, clear of skin and cloth."""
+    r, g, b = pixel
+    return g > 80 and g > r * 1.12 and g > b * 1.30
+
+
+def rgb_sample(path: Path, ts: float, width: int = 160) -> list:
+    """A small RGB frame, for pixel counts that do not need full resolution."""
+    cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "error", "-ss", f"{ts:.3f}",
+           "-i", str(path), "-frames:v", "1", "-vf", f"scale={width}:-2,format=rgb24",
+           "-f", "rawvideo", "-"]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=120)
+    except Exception:  # noqa: BLE001 - a sample is evidence, never a blocker
+        return []
+    raw = proc.stdout or b""
+    return [(raw[i], raw[i + 1], raw[i + 2]) for i in range(0, len(raw) - 2, 3)]
+
+
+def green_leak(source: Path, keyed: Path, stamps: list) -> dict:
+    """Of the pixels that were wall green in the source, how many stay green after the key?"""
+    wall = leak = left = 0
+    for ts in stamps:
+        before, after = rgb_sample(source, ts), rgb_sample(keyed, ts)
+        for src_px, out_px in zip(before, after):
+            if is_wall_green(src_px):
+                wall += 1
+                if is_wall_green(out_px):
+                    leak += 1
+        left += sum(1 for px in after if is_wall_green(px))
+    return {"wall_px": wall, "still_green_px": leak, "keyed_green_px": left,
+            "leak": round(leak / max(wall, 1), 4)}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Auto chroma key with sweep and QC")
     add_common(parser)
@@ -164,6 +198,7 @@ def main(argv=None) -> int:
     parser.add_argument("--despill", type=float, default=0.5)
     parser.add_argument("--garbage", default=None, help="garbage matte crop, e.g. 1920:1080:0:0")
     parser.add_argument("--choke", action="store_true", help="erode the alpha edge (morpho)")
+    parser.add_argument("--from-plan", action="store_true", help="key only when plan.effects.chroma")
     parser.add_argument("--analyze-only", action="store_true")
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
@@ -176,6 +211,24 @@ def main(argv=None) -> int:
         run.device = dev["resolved"]
         path = expand_inputs([args.input])[0]
         work = work_dir(root, f"p-{path.stem}")
+        plan_path = state.get("artifacts", {}).get("plan")
+        plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
+        if args.from_plan and not (plan.get("effects") or {}).get("chroma"):
+            # Nothing to key: the stage exists so the pipeline order stays fixed.
+            if not args.dry_run:
+                record_stage(root, state, "chroma", path, effect="none")
+            run.add_check("chroma", "pass", "skipped", "plan.effects.chroma")
+            run.ok(output=str(path), artifacts=[str(path)],
+                   next_cmd=f'python scripts/broll.py "{path}"')
+            if not args.json:
+                print(f"chroma: not planned, passing through -> {path}")
+            return 0
+        if not args.bg:
+            # The user's own backdrop outranks any search result.
+            supplied = ((plan.get("assets") or {}).get("background") or None)
+            if supplied and Path(supplied).is_file():
+                args.bg = supplied
+                log(f"background from the plan: {supplied}")
         if not caps["ffmpeg"]["filters"].get("despill"):
             log("WARN despill filter missing; install a full FFmpeg build for cleaner edges")
         sample = border_sample(path, dry_run=args.dry_run)
@@ -183,6 +236,13 @@ def main(argv=None) -> int:
         if args.color:
             key = {"hex": args.color, "rgb": [], "share": 1.0}
         if key is None:
+            if args.from_plan:
+                run.warn("plan asked for chroma but no dominant green was measured; passing through")
+                if not args.dry_run:
+                    record_stage(root, state, "chroma", path, effect="skipped-no-green")
+                run.ok(output=str(path), artifacts=[str(path)],
+                       next_cmd=f'python scripts/broll.py "{path}"')
+                return 0
             raise InvalidInput(
                 "no dominant green found on the border",
                 fix="pass --color 0x00B140 or use scripts/matte.py for a non-green subject",
@@ -233,7 +293,15 @@ def main(argv=None) -> int:
                    "-movflags", "+faststart", str(out_path)]
         rc, out = run_cmd(cmd, timeout=7200)
 
-        # QC previews on white and black
+        # A full-size frame proves how the edges (hair, shoulder) came out.
+        grab = work / "chroma-frame.png"
+        run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", "2", "-i", str(out_path),
+                 "-frames:v", "1", str(grab)], timeout=300)
+        leak = green_leak(path, out_path, [1.0, max(duration / 2, 2.0)])
+        analysis["clean"] = leak
+        write_json(work / "chroma.json", analysis)
+        run.add_check("chroma_clean", "pass" if leak["leak"] <= 0.02 else "fail", leak,
+                      "<= 2% of the wall pixels stay green after the key")
         previews = []
         for bg, name in (("white", "chroma-white.png"), ("black", "chroma-black.png")):
             prev = work / name
@@ -244,7 +312,7 @@ def main(argv=None) -> int:
             previews.append(str(prev))
         state = ensure_edit(root)
         record_stage(root, state, "chroma", out_path, similarity=sim, blend=blend)
-        run.ok(output=str(out_path), artifacts=[str(out_path), *previews],
+        run.ok(output=str(out_path), artifacts=[str(out_path), str(grab), *previews],
                next_cmd=f'python scripts/check.py "{out_path}" --json')
         if not args.json:
             print(f"key {key['hex']} sim={sim} blend={blend} coverage={coverage:.0%} -> {out_path}")

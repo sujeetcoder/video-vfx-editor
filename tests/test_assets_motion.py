@@ -116,13 +116,14 @@ def test_plan_inserts_is_empty_without_count_or_transcript():
 
 
 def test_build_graph_opens_and_closes_every_window():
-    inserts = [{"start": 3.0, "dur": 2.0, "rect": PANEL},
-               {"start": 9.0, "dur": 1.5, "rect": PANEL}]
-    graph, label = build_graph(inserts, 1080, 1920, 30, PANEL)
+    inserts = [{"start": 3.0, "dur": 2.0, "kind": "image"},
+               {"start": 9.0, "dur": 1.5, "kind": "image"}]
+    graph, label = build_graph(inserts, 1080, 1920, 30)
     assert label == "v2"
     assert "enable='between(t,3.000,5.000)'" in graph
     assert "enable='between(t,9.000,10.500)'" in graph
     assert graph.count("format=rgba") == 2               # alpha is what makes the fade work
     assert "[v1][o2]overlay" in graph                    # second insert stacks on the first
     assert graph.count("zoompan=z='1.0000+") == 2        # stills reuse camera.py's move, not a copy
-    assert f"overlay=x={PANEL['x']}:y={PANEL['y']}" in graph
+    # every insert covers the whole frame: overlay at 0,0, no panel rect
+    assert graph.count("overlay=x=0:y=0") == 2

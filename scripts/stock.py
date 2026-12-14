@@ -26,6 +26,12 @@ from _paths import (ensure_edit, project_root, read_json, record_stage, work_dir
                     write_json)
 
 
+KEY_NAMES = ("UNSPLASH_ACCESS_KEY", "PEXELS_API_KEY", "PIXABAY_API_KEY",
+             "PIXABAY_KEY", "COVERR_API_KEY", "OPENVERSE_ACCESS_TOKEN",
+             "OPENVERSE_CLIENT_ID", "OPENVERSE_CLIENT_SECRET")
+_STALE_KEYS: list = []   # env vars .env replaced: reported, never printed
+
+
 def _load_repo_env() -> None:
     env_path = Path(__file__).resolve().parent.parent / ".env"
     if not env_path.is_file():
@@ -37,7 +43,17 @@ def _load_repo_env() -> None:
         name, value = line.split("=", 1)
         name = name.strip().removeprefix("export ").strip()
         value = value.strip().strip("\"'")
-        if name and name not in os.environ:
+        if not name:
+            continue
+        # The project .env is the file the user edits, so it wins over a stale
+        # shell or Windows user variable left from an older key.
+        if name in KEY_NAMES:
+            if os.environ.get(name) and os.environ[name] != value:
+                os.environ[name] = value
+                _STALE_KEYS.append(name)
+            else:
+                os.environ[name] = value
+        elif name not in os.environ:
             os.environ[name] = value
 
 _load_repo_env()
@@ -459,14 +475,16 @@ def search_unsplash(query: str, count: int) -> list:
     out = []
     for item in data.get("results", []):
         urls = item.get("urls") or {}
-        out.append(_asset("unsplash", title=(item.get("alt_description") or query),
+        photo = _asset("unsplash", title=(item.get("alt_description") or query),
                           url=urls.get("full") or urls.get("regular"),
                           page=(item.get("links") or {}).get("html"), kind="image",
                           width=item.get("width"), height=item.get("height"),
                           creator=(item.get("user") or {}).get("name"),
                           description=item.get("description") or item.get("alt_description") or "",
                           tags=[tag.get("title", "") for tag in (item.get("tags") or [])],
-                          category=(item.get("links") or {}).get("download_location")))
+                          category=(item.get("links") or {}).get("download_location"))
+        photo["item_id"] = item.get("id")
+        out.append(photo)
     return out
 
 
@@ -634,6 +652,8 @@ def search_stills(query: str, count: int) -> list:
     out = []
     for fn, args in ((search_unsplash, (query, count)), (search_pexels, (query, count, "photo")),
                      (search_pixabay, (query, count, "photo")), (search_openverse, (query, count))):
+        if len(out) >= count:
+            break
         try:
             out.extend(fn(*args))
         except Exception as exc:  # noqa: BLE001 - sources fail independently
@@ -670,11 +690,13 @@ def score(asset: dict, want: str = "9:16") -> dict:
 
 
 def search(query: str, count: int, provider: str = "auto") -> list:
-    providers = [provider] if provider != "auto" else ["openverse", "wikimedia", "nasa"]
+    providers = ([provider] if provider != "auto"
+                 else ["openverse", "wikimedia", "unsplash", "nasa"])
     results = []
     for name in providers:
         try:
-            fn = {"openverse": search_openverse, "wikimedia": search_wikimedia, "nasa": search_nasa}[name]
+            fn = {"openverse": search_openverse, "wikimedia": search_wikimedia,
+                  "nasa": search_nasa, "unsplash": search_unsplash}[name]
             results.extend(fn(query, count))
         except Exception as exc:  # noqa: BLE001 - network sources fail independently
             log(f"WARN {name} search failed: {exc}")

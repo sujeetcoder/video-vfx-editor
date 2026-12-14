@@ -53,6 +53,10 @@ PROFILES = {
 }
 DEFAULT_PROFILE = "tuned"
 LOW_CONFIDENCE = 0.60  # below this a word is flagged for the caption review step
+HOLE_WORD = 3.0        # a single word this long means the decode lost the audio
+HOLE_GAP = 2.5         # no word for this long inside the file means the same
+WINDOW_S = 20.0        # long files are decoded in windows of this length
+WINDOW_PAD = 1.0       # ...with this much overlap, trimmed at the stitch
 
 # Audio preparation: cut the room rumble under 80 Hz, then normalise the speech
 # level to the broadcast target. Both are cheap and neither moves a timestamp.
@@ -291,20 +295,29 @@ def topic_prompt(result: dict, limit: int = 12) -> str:
     return " ".join(ranked)
 
 
-def run_faster(wav: Path, lang: str, size: str, plan: dict, prompt: str = "",
-               profile: str = DEFAULT_PROFILE) -> dict:
+def load_model(size: str, plan: dict):
     _pyav_compat()
     from faster_whisper import WhisperModel
 
-    model = WhisperModel(size, device=plan["whisper"]["device"], compute_type=plan["whisper"]["compute_type"])
-    settings = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
+    return WhisperModel(size, device=plan["whisper"]["device"],
+                        compute_type=plan["whisper"]["compute_type"])
+
+
+def decode(model, path: Path, lang: str, prompt: str, settings: dict,
+           use_prompts: bool = True) -> dict:
+    """One decode call: segments and words of one audio file.
+
+    ``use_prompts`` is off for the hole repair: a prompt on a stretch the decoder
+    is unsure about comes back as an echo of the prompt itself, which is worse
+    than the missing words it replaces.
+    """
     segments, info = model.transcribe(
-        str(wav),
+        str(path),
         language=LANG_MAP.get(lang),
         word_timestamps=True,
         vad_filter=True,
         vad_parameters=VAD_PARAMS,
-        initial_prompt=" ".join(p for p in (PROMPTS.get(lang), prompt) if p),
+        initial_prompt=" ".join(p for p in (PROMPTS.get(lang), prompt) if p) if use_prompts else None,
         **settings,
     )
     words, segs = [], []
@@ -315,6 +328,176 @@ def run_faster(wav: Path, lang: str, size: str, plan: dict, prompt: str = "",
             words.append({"w": w.word.strip(), "s": round(w.start, 3), "e": round(w.end, 3),
                           "p": p, "low": p < LOW_CONFIDENCE})
     return {"language": getattr(info, "language", lang), "words": words, "segments": segs}
+
+
+def run_faster(wav: Path, lang: str, size: str, plan: dict, prompt: str = "",
+               profile: str = DEFAULT_PROFILE) -> dict:
+    model = load_model(size, plan)
+    settings = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
+    return decode(model, wav, lang, prompt, settings)
+
+
+def wav_seconds(wav: Path) -> float:
+    import wave
+
+    with wave.open(str(wav)) as f:
+        return float(f.getnframes()) / float(f.getframerate() or 16000)
+
+
+def run_faster_windows(wav: Path, lang: str, size: str, plan: dict, prompt: str = "",
+                       profile: str = DEFAULT_PROFILE, work: Path | None = None,
+                       window: float = 0.0, pad: float = 0.0) -> dict:
+    """Decode a long file in overlapping windows and stitch the words by time.
+
+    One whole-file decode silently dropped 20 s and 15 s on the test clip, while
+    the same seconds decoded as their own clip came back complete. Windows keep
+    the decoder honest, and the asr_no_holes gate then has something to hold.
+    """
+    window = float(window or WINDOW_S)
+    pad = float(pad or WINDOW_PAD)
+    total = wav_seconds(wav)
+    settings = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
+    model = load_model(size, plan)
+    out_dir = Path(work) if work else wav.parent
+    words, segs, start = [], [], 0.0
+    while start < total - 0.05:
+        end = min(total, start + window)
+        clip = out_dir / f"win-{int(start * 1000)}.wav"
+        run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", f"{start:.3f}",
+                 "-t", f"{end - start:.3f}", "-i", str(wav), "-ac", "1",
+                 "-c:a", "pcm_s16le", str(clip)], timeout=600, check=True)
+        part = decode(model, clip, lang, prompt, settings)
+        for w in part["words"]:
+            s = float(w["s"]) + start
+            if start > 0 and s < start + pad / 2:
+                continue  # already covered by the previous window
+            words.append({**w, "s": round(s, 3), "e": round(float(w["e"]) + start, 3)})
+        for seg in part["segments"]:
+            segs.append({"s": round(float(seg["s"]) + start, 3),
+                         "e": round(float(seg["e"]) + start, 3), "text": seg["text"]})
+        clip.unlink(missing_ok=True)
+        if end >= total - 1e-6:
+            break
+        start = end - pad
+    words.sort(key=lambda w: w["s"])
+    return {"language": LANG_MAP.get(lang) or lang, "words": words, "segments": segs}
+
+
+def coverage(result: dict) -> dict:
+    """How much speech the transcript accounts for, and how many holes it has.
+
+    A hole is a word that claims more than HOLE_WORD seconds (the decoder lost
+    the audio under it) or a gap of more than HOLE_GAP between two words. This
+    is the measurement that caught the topic pass dropping 20 s of speech while
+    returning a plausible-looking prompt echo.
+    """
+    words = result.get("words") or []
+    covered, holes, prev = 0.0, 0, 0.0
+    for w in words:
+        s, e = float(w.get("s", 0.0)), float(w.get("e", 0.0))
+        if e - s > HOLE_WORD:
+            holes += 1
+        else:
+            covered += max(0.0, e - s)
+        if s - prev > HOLE_GAP:
+            holes += 1
+        prev = max(prev, e)
+    return {"covered": round(covered, 2), "holes": holes, "words": len(words)}
+
+
+def better(first: dict, second: dict) -> tuple:
+    """Pick the transcript with fewer holes, then more covered speech."""
+    a, b = coverage(first), coverage(second)
+    if b["holes"] < a["holes"] or (b["holes"] == a["holes"] and b["covered"] > a["covered"] + 0.5):
+        return second, "topic", b
+    return first, "first", a
+
+
+def rebuild_segments(words: list, gap: float = 0.6, max_s: float = 8.0) -> list:
+    """Group words into segments by speech gaps, so text and prompts stay in step.
+
+    A speaker who never pauses would otherwise become one 70 s 'sentence', which
+    hides every topic change from the b-roll and card stages. Long runs are cut at
+    a short pause, or at ``max_s`` when there is none.
+    """
+    segs, cur = [], []
+    for w in words:
+        if cur and float(w["s"]) - float(cur[-1]["e"]) > gap:
+            segs.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        segs.append(cur)
+    pieces = []
+    for group in segs:
+        chunk = []
+        for w in group:
+            if chunk:
+                pause = float(w["s"]) - float(chunk[-1]["e"])
+                span = float(w["e"]) - float(chunk[0]["s"])
+                if pause > 0.30 or span > max_s:
+                    pieces.append(chunk)
+                    chunk = []
+            chunk.append(w)
+        if chunk:
+            pieces.append(chunk)
+    return [{"s": round(float(g[0]["s"]), 3), "e": round(float(g[-1]["e"]), 3),
+             "text": " ".join(g[0]["w"] if i == 0 else " " + str(w["w"]) for i, w in enumerate(g)).strip()}
+            for g in pieces]
+
+
+def holes_in(words: list, total: float) -> list:
+    """Spans of audio the transcript did not cover: long words and long gaps."""
+    spans, prev = [], 0.0
+    for w in words:
+        s, e = float(w["s"]), float(w["e"])
+        if e - s > HOLE_WORD:
+            spans.append([s, e])
+        elif s - prev > HOLE_GAP:
+            spans.append([prev, s])
+        prev = max(prev, e)
+    if total and total - prev > HOLE_GAP:
+        spans.append([prev, total])
+    return spans
+
+
+def heal_holes(result: dict, wav: Path, lang: str, size: str, plan: dict, prompt: str,
+               profile: str, work: Path, total: float, rounds: int = 2) -> list:
+    """Decode each hole on its own and splice the missing words back in.
+
+    A long file can lose a stretch of speech in one pass; the same stretch as a
+    small clip comes back complete, so each hole gets its own decode. Returns the
+    spans that were healed.
+    """
+    healed = []
+    for _ in range(rounds):
+        spans = holes_in(result["words"], total)
+        if not spans:
+            break
+        model = load_model(size, plan)
+        settings = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
+        for a, b in spans:
+            a, b = max(0.0, a - 0.25), min(total, b + 0.25)
+            if b - a < 0.6:
+                continue
+            clip = Path(work) / f"heal-{int(a * 1000)}.wav"
+            run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", f"{a:.3f}",
+                     "-t", f"{b - a:.3f}", "-i", str(wav), "-ac", "1", "-c:a", "pcm_s16le",
+                     str(clip)], timeout=600, check=True)
+            part = decode(model, clip, lang, "", settings, use_prompts=False)
+            clip.unlink(missing_ok=True)
+            fresh = [{**w, "s": round(float(w["s"]) + a, 3), "e": round(float(w["e"]) + a, 3)}
+                     for w in part["words"]]
+            if not fresh:
+                continue
+            keep = [w for w in result["words"]
+                    if not (float(w["s"]) >= a - 0.3 and float(w["e"]) <= b + 0.3)]
+            result["words"] = sorted(keep + fresh, key=lambda w: w["s"])
+            healed.append({"s": round(a, 2), "e": round(b, 2), "words": len(fresh)})
+            log(f"healed {a:.1f}-{b:.1f}s with {len(fresh)} words")
+    if healed:
+        result["segments"] = rebuild_segments(result["words"])
+    return healed
 
 
 def run_openai(wav: Path, lang: str, size: str, work: Path) -> dict:
@@ -431,14 +614,27 @@ def main(argv=None) -> int:
         prompt = " ".join(glossary["terms"])
         try:
             if backend == "faster":
-                result = run_faster(wav, args.lang, args.model, plan, prompt, args.profile)
-                if args.topic_pass:
+                long_file = wav_seconds(wav) > WINDOW_S * 1.5
+                if long_file:
+                    # a whole-file decode can drop a stretch of speech; windows cannot
+                    result = run_faster_windows(wav, args.lang, args.model, plan, prompt,
+                                                args.profile, work=work)
                     topic = topic_prompt(result)
                     if topic:
-                        log(f"second pass with topic words: {topic}")
-                        result = run_faster(wav, args.lang, args.model, plan,
-                                           " ".join(p for p in (prompt, topic) if p), args.profile)
+                        log(f"topic words for the record: {topic}")
                         result["topic_prompt"] = topic
+                else:
+                    result = run_faster(wav, args.lang, args.model, plan, prompt, args.profile)
+                    if args.topic_pass:
+                        topic = topic_prompt(result)
+                        if topic:
+                            log(f"second pass with topic words: {topic}")
+                            second = run_faster(wav, args.lang, args.model, plan,
+                                                " ".join(p for p in (prompt, topic) if p),
+                                                args.profile)
+                            result, chosen, cov = better(result, second)
+                            result["topic_prompt"] = topic
+                            log(f"kept the {chosen} pass: {cov}")
             elif backend == "openai":
                 result = run_openai(wav, args.lang, args.model, work)
             else:
@@ -453,6 +649,12 @@ def main(argv=None) -> int:
             else:
                 raise
 
+        if backend == "faster":
+            total_s = wav_seconds(wav)
+            healed = heal_holes(result, wav, args.lang, args.model, plan, prompt,
+                                args.profile, work, total_s)
+            if healed:
+                result["healed"] = healed
         apply_fixes(result, glossary["fixes"])
         # Snap only to content terms. A fix value such as "मुझे" is one letter from
         # "में", so using fix values as targets rewrites half the sentence.
@@ -476,8 +678,12 @@ def main(argv=None) -> int:
         state["device"] = plan["resolved"]
         record_stage(root, state, "asr", out_path, words=len(result["words"]), backend=backend,
                      model=args.model, profile=args.profile)
+        cov = coverage(result)
         run.add_check("transcript", "pass" if len(result["words"]) > 10 else "warn",
                       len(result["words"]), "> 10 words")
+        run.add_check("asr_no_holes", "pass" if cov["holes"] == 0 else "fail",
+                      {"holes": cov["holes"], "covered_s": cov["covered"]},
+                      "0 gaps over 2.5 s and 0 words over 3 s")
         run.add_check("asr_speech_only", "pass" if result["speech_ratio"] >= 0.3 else "warn",
                       result["speech_ratio"], ">= 0.30 of the timeline is speech")
         run.add_check("asr_low_confidence", "warn" if len(low) > len(result["words"]) * 0.3 else "pass",

@@ -1,0 +1,33 @@
+{
+  "name": "documentary",
+  "cut_rhythm": 1.8,
+  "shot_len": [
+    5.0,
+    7.0
+  ],
+  "push_in": [
+    1.0,
+    1.08
+  ],
+  "punch_in": {
+    "strength": 1.06,
+    "every": 12.0
+  },
+  "caption_preset": "minimal",
+  "caption_words_per_line": [
+    3,
+    4
+  ],
+  "colour_grade": "warm",
+  "graphic_cards": [
+    "lower-third",
+    "end-card"
+  ],
+  "sfx_db": -14.0,
+  "music_db": -22.0,
+  "hero_broll": 0,
+  "bw_beats": 0.0,
+  "silence_before_line": 0.0,
+  "transition": "slide",
+  "min_silence": 0.7
+}

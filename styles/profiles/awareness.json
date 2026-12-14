@@ -1,0 +1,33 @@
+{
+  "name": "awareness",
+  "cut_rhythm": 1.2,
+  "shot_len": [
+    6.0,
+    8.0
+  ],
+  "push_in": [
+    1.0,
+    1.16
+  ],
+  "punch_in": {
+    "strength": 1.1,
+    "every": 16.0
+  },
+  "caption_preset": "accuse",
+  "caption_words_per_line": [
+    1,
+    1
+  ],
+  "colour_grade": "bw-beats",
+  "graphic_cards": [
+    "key-claim",
+    "end-card"
+  ],
+  "sfx_db": -10.0,
+  "music_db": -24.0,
+  "hero_broll": 1,
+  "bw_beats": 0.35,
+  "silence_before_line": 0.5,
+  "transition": "slide",
+  "min_silence": 0.9
+}

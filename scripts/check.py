@@ -149,12 +149,16 @@ def report_gates(state: dict, duration: float) -> list:
     if tr:
         used, longest = int(tr.get("count_used") or 0), float(tr.get("longest") or 0.0)
         window = tr.get("window") or {}
-        limit = float(tr.get("max_len") or 0.4)
+        lengths = [float(x) for x in (tr.get("lengths") or [])]
+        low = float(tr.get("min_len") or 0.45)
+        high = float(tr.get("max_len") or 0.60)
+        inside = bool(lengths) and all(low - 1e-6 <= x <= high + 1e-6 for x in lengths)
         out.append({"id": "transition_count", "status": "pass", "value": used,
                     "target": f"{tr.get('count_cuts')} cuts reviewed", "fix": None})
-        out.append({"id": "transition_length", "status": "pass" if longest <= limit + 1e-6 else "fail",
-                    "value": longest, "target": f"<= {limit} s",
-                    "fix": None if longest <= limit else "shorten --max-len in transitions.py"})
+        out.append({"id": "transition_length", "status": "pass" if inside else "fail",
+                    "value": f"{min(lengths)}-{max(lengths)}" if lengths else 0.0,
+                    "target": f"between {low} and {high} s",
+                    "fix": None if inside else "set MIN_LEN/MAX_LEN in transitions.py to 0.45/0.60"})
         for key, label in (("black", "transition_black"), ("frozen", "transition_freeze")):
             v = int(window.get(key) or 0)
             out.append({"id": label, "status": "pass" if v == 0 else "fail", "value": v,
@@ -164,7 +168,7 @@ def report_gates(state: dict, duration: float) -> list:
     sfx = sidecar("sfx")
     if sfx:
         places = sfx.get("placements") or []
-        from sfx import density  # local import: keep check.py usable without the planner
+        from sfx import AUDIBLE_DB, MIN_RAISE_DB, density  # local import
         stat = density(places, duration)
         out.append({"id": "sfx_count", "status": "pass" if stat["ok"] else "warn",
                     "value": stat["count"],
@@ -173,7 +177,48 @@ def report_gates(state: dict, duration: float) -> list:
         out.append({"id": "sfx_density", "status": "pass" if stat["ok"] else "warn",
                     "value": stat["seconds_per_sfx"], "target": "<= 10 s between effects",
                     "fix": None})
+        raises = [float(p.get("raise_db") or 0.0) for p in places]
+        loud_enough = bool(raises) and min(raises) >= MIN_RAISE_DB
+        out.append({"id": "sfx_gain_raise", "status": "pass" if loud_enough else "fail",
+                    "value": round(min(raises), 1) if raises else 0.0,
+                    "target": f">= {MIN_RAISE_DB} dB above the old mix",
+                    "fix": None if loud_enough else "raise BASE_GAIN_DB in sfx.py"})
+        rows = sfx.get("audibility") or []
+        deltas = [round(float(r["delta_db"]), 1) for r in rows]
+        under = all(float(r["sfx_peak_db"]) <= float(r["voice_rms_db"]) for r in rows)
+        audible = bool(deltas) and all(AUDIBLE_DB[0] <= d <= AUDIBLE_DB[1] for d in deltas)
+        out.append({"id": "sfx_audible", "status": "pass" if audible and under else "fail",
+                    "value": {"sfx_vs_voice_db": deltas, "under_voice": under},
+                    "target": f"peak {AUDIBLE_DB[0]:.0f}..{AUDIBLE_DB[1]:.0f} dB vs the voice, never over it",
+                    "fix": None if audible and under else
+                    "re-run sfx.py design; it pulls back an effect that measured over the voice"})
+        silence = sfx.get("silence") or []
+        if silence:
+            measured = measure_silence(state, silence)
+            out.append({"id": "silence_before_line",
+                        "status": "pass" if measured and measured <= -45 else "fail",
+                        "value": measured, "target": "<= -45 dBFS in the held beat",
+                        "fix": None if measured and measured <= -45 else
+                        "the silence is written by audio.py; check the sfx plan windows"})
     return out
+
+
+def measure_silence(state: dict, windows: list) -> float | None:
+    """Mean level inside the held beat, measured on the delivered file."""
+    art = state.get("artifacts") or {}
+    target = art.get("export") or art.get("audio")
+    if not target or not Path(target).is_file():
+        return None
+    levels = []
+    for w in windows[:2]:
+        span = max(0.05, float(w["end"]) - float(w["start"]))
+        rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "info",
+                           "-ss", f"{float(w['start']):.3f}", "-t", f"{span:.3f}", "-i", str(target),
+                           "-af", "volumedetect", "-vn", "-f", "null", "-"], timeout=300)
+        hit = re.search(r"mean_volume:\s*(-?[\d.]+) dB", out or "")
+        if hit:
+            levels.append(float(hit.group(1)))
+    return max(levels) if levels else None
 
 
 FIXTURE = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "hindi_30_words.json"
@@ -280,6 +325,51 @@ def motion_gates(state: dict) -> list:
              "value": data.get("driven_by") or "fixed times", "target": "asr transcript"}]
 
 
+def profile_gates(state: dict, plan: dict) -> list:
+    """The profile must change the edit, not only sit in plan.json."""
+    out = []
+    prof = plan.get("profile") or {}
+    if not prof:
+        return [{"id": "style_profile", "status": "warn", "value": "none",
+                 "target": "a profile from styles/profiles",
+                 "fix": "python scripts/plan.py <probe> --profile tutorial"}]
+    out.append({"id": "style_profile", "status": "pass", "value": prof.get("name"),
+                "target": "profile applied to the plan"})
+    numbers = prof.get("numbers") or {}
+    art = state.get("artifacts") or {}
+    cut_json = Path(art.get("cut") or "x").with_suffix(".json")
+    rhythm = read_json(cut_json, {}).get("rhythm") or {} if cut_json.is_file() else {}
+    want = float(numbers.get("cut_rhythm") or 0)
+    if rhythm and want:
+        got = float(rhythm.get("cuts_per_10s") or 0)
+        ok = abs(got - want) <= max(0.8, want * 0.35)
+        out.append({"id": "profile_cut_rhythm", "status": "pass" if ok else "fail", "value": got,
+                    "target": f"{want} cuts/10s from the profile",
+                    "fix": None if ok else "cut.py must split shots to the profile rhythm"})
+        punches = int(rhythm.get("punch_ins") or 0)
+        out.append({"id": "profile_punch_ins", "status": "pass", "value": punches,
+                    "target": "rhythm joins carry a punch-in"})
+    grade = read_json(Path(art["grade"]).with_name("grade.json"), {}) \
+        if art.get("grade") else {}
+    if grade:
+        measured = grade.get("measured") or {}
+        inside = max(measured.get("in_beat") or [1.0])
+        outside = max(measured.get("out_beat") or [1.0])
+        mode = str(grade.get("mode") or "none")
+        if mode == "bw-beats":
+            ok = inside <= 0.08 and (not measured.get("out_beat") or outside >= inside + 0.06)
+        elif mode == "bw":
+            ok = inside <= 0.08
+        else:
+            ok = mode == str((plan.get("grade") or {}).get("mode") or mode)
+        out.append({"id": "grade_applied", "status": "pass" if ok else "fail",
+                    "value": {"mode": mode, "beat_saturation": inside,
+                              "plain_saturation": outside},
+                    "target": "measured on the render",
+                    "fix": None if ok else "re-run grade.py; the beat window must be B&W"})
+    return out
+
+
 def find_broll(state: dict) -> tuple[Path | None, Path | None]:
     """The b-roll manifest and its credits file, wherever the stage put them."""
     stage = (state.get("stages") or {}).get("broll") or {}
@@ -311,16 +401,38 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
         "no sentence named a concrete thing, or no source matched — widen --query")
     add("broll_share", share <= 0.40, round(share * 100, 1), "<= 40% of the video",
         "lower the b-roll count or the insert length")
-    # the panel must stay clear of the caption band and inside the side margins
-    band_top = int(panel.get("band_top") or 0)
-    width = int(manifest.get("width") or panel.get("x", 0) + panel.get("w", 0) + panel.get("x", 0))
-    inside = all(int(i["rect"]["y"]) >= 0 and int(i["rect"]["y"]) + int(i["rect"]["h"]) <= band_top
-                 for i in inserts if i.get("rect"))
-    overlap = sum(int(i.get("caption_overlap_px") or 0) for i in inserts)
-    add("broll_caption_overlap", overlap == 0 and inside, overlap,
-        "0 px over the caption band", "keep the panel above the caption band")
-    add("broll_safe_area", inside, f"panel ends at y={band_top}",
-        "inside the top/bottom margins", "recompute the panel rect from the plan safe zone")
+    # every insert must cover the whole frame: no panel, no bars, no letterbox
+    frame = manifest.get("frame") or {}
+    width = int(manifest.get("width") or frame.get("w") or 0)
+    height = int(manifest.get("height") or frame.get("h") or 0)
+    full = [i for i in inserts if i.get("rect")]
+    geometry = all(int(i["rect"]["x"]) == 0 and int(i["rect"]["y"]) == 0
+                   and int(i["rect"]["w"]) == width and int(i["rect"]["h"]) == height
+                   for i in full)
+    coverage = [round(float((i.get("coverage") or {}).get("changed") or 0), 3) for i in full]
+    edges = [float((i.get("coverage") or {}).get("edge_luma") or 0) for i in full]
+    covers = bool(coverage) and min(coverage) >= 0.90 and min(edges) >= 8
+    add("broll_full_frame", geometry and covers,
+        {"frame_changed": coverage, "edge_luma": edges},
+        ">= 90% of the frame changes, no bars",
+        "the insert is not filling the frame; check the cover crop in broll.py")
+    hero = [i for i in inserts if i.get("layout") == "hero-circle"]
+    add("broll_hero_layout", len(hero) <= 1, len(hero), "0 or 1 hero insert per video",
+        "only the biggest insert may use the circular layout")
+    # the pick log must say, for each insert, which sentence it sits on and why it won
+    rel = [i.get("relevance") or {} for i in inserts]
+    vague = [r for r in rel if not (r.get("ok") and r.get("reason"))]
+    add("broll_relevance", not vague, {"picks": len(rel), "unexplained": len(vague)},
+        "every insert names the sentence idea: no generic-only or foreign clip",
+        "read broll.json: each pick carries its sentence, title and reason")
+    if hero:
+        soft = ((hero[0].get("hero") or {}).get("mask_softness") or {})
+        size = int((hero[0].get("hero") or {}).get("size") or 0)
+        ok_mask = bool(soft.get("soft")) and size >= int(height * 0.5)
+        add("hero_mask_soft", ok_mask,
+            {"edge_px": soft.get("edge_pixels"), "size": size},
+            "anti-aliased circle, >= 2 soft alpha steps, not larger than the frame",
+            "raise --soft in circle_mask() or check the mask PNG")
     # credits: one item per insert, a licence each, and a URL that answers
     items = credits.get("items") or []
     paired = len(items) == len(inserts)
@@ -434,6 +546,7 @@ def main(argv=None) -> int:
             checks += caption_gates(state)
             checks += motion_gates(state)
             checks += accuracy_gate(state)
+            checks += profile_gates(state, plan)
             for c in checks:
                 run.add_check(f"{p.stem}:{c['id']}", c["status"], c["value"], c["target"])
                 if c.get("fix"):

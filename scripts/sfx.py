@@ -61,8 +61,15 @@ MIN_PER_SECONDS = 10.0   # density gate: at least one effect every 10 s
 MAX_PER_SECONDS = 8.0    # ...and never more than one every 8 s
 EMPHASIS_EVERY = 12.0    # one word accent per 12 s: more reads as a tic
 CUT_PAUSE = 0.75         # a whoosh only on a cut that also ends a phrase
-GAP_ON_VOICE_DB = -6.0   # extra cut when the effect lands on a spoken word
-BASE_GAIN_DB = -14.0
+GAP_ON_VOICE_DB = -3.0   # extra cut when the effect lands on a spoken word
+# The old mix sat effects at -14 / -20 dB and the user could not hear them. The new
+# mix is +4 dB: the effect is clearly there, still under the voice.
+BASE_GAIN_DB = -10.0
+LOW_GAIN_DB = -16.0
+BASELINE_DB = -14.0          # what the previous mix used, per level
+LOW_BASELINE_DB = -20.0
+MIN_RAISE_DB = 3.0           # the gate: at least 3 dB louder than the old mix
+AUDIBLE_DB = (-13.0, 0.5)    # effect peak vs the DELIVERED voice level at that moment
 PAUSE_MIN = 1.2          # a pause this long earns a riser
 OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
 
@@ -257,12 +264,121 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
     out = []
     for c in kept:
         w = on_voice(c["time"], words)
-        gain = (-20.0 if c.get("prio", 0) <= 10 else BASE_GAIN_DB) + (GAP_ON_VOICE_DB if w else 0.0)
+        quiet = c.get("prio", 0) <= 10
+        base = LOW_GAIN_DB if quiet else BASE_GAIN_DB
+        gain = base + (GAP_ON_VOICE_DB if w else 0.0)
+        # the old mix also ducked an on-voice effect by GAP_ON_VOICE_DB, so the
+        # baseline for a like-for-like comparison carries the same offset
+        baseline = (LOW_BASELINE_DB if quiet else BASELINE_DB) + (GAP_ON_VOICE_DB if w else 0.0)
         reason = c["reason"]
         if w:
             reason += f"; ducked to {gain:.0f} dB under the word '{w.get('w')}'"
         out.append({"time": round(c["time"], 3), "type": c["type"], "gain_db": round(gain, 1),
+                    "baseline_db": baseline, "raise_db": round(gain - baseline, 1),
                     "overlaps_voice": bool(w), "reason": reason})
+    return out
+
+
+def important_line(words: list, levels: list | None) -> float | None:
+    """Start of the sentence the speaker says loudest: the most important line."""
+    groups = sentence_groups(words)
+    if not groups:
+        return None
+    best, best_score = None, -1.0
+    for group in groups:
+        scores = [levels[words.index(w)] for w in group if levels and w in words]
+        score = (sum(scores) / len(scores)) if scores else len(group) / 10.0
+        if score > best_score:
+            best, best_score = group, score
+    if not best:
+        return None
+    return round(float(best[0].get("s", 0)), 3)
+
+
+def rms_at(wav: Path, t: float, window: float = 0.4, sr: int = 16000) -> float | None:
+    """Voice RMS right where an effect lands, in dBFS."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    if not Path(wav).is_file():
+        return None
+    data = np.fromfile(str(wav), dtype="<i2").astype("float32") / 32768.0
+    a = max(0, int((t - window / 2) * sr))
+    b = min(len(data), int((t + window / 2) * sr))
+    if b <= a:
+        return None
+    rms = float(np.sqrt(np.mean(data[a:b] ** 2)))
+    return round(20 * float(np.log10(max(rms, 1e-6))), 2)
+
+
+def measure_lufs(path: Path) -> float | None:
+    """Integrated loudness of a file: the offset between the raw and the delivery."""
+    import re as _re
+    proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-nostdin", "-i", str(path),
+                           "-af", "ebur128=peak=true", "-f", "null", "-"],
+                          capture_output=True, text=True, timeout=1800)
+    tail = (proc.stderr or "").rsplit("Summary", 1)[-1]
+    hit = _re.search(r"I:\s*(-?[\d.]+)\s*LUFS", tail)
+    return float(hit.group(1)) if hit else None
+
+
+def peak_db(wav: Path) -> float | None:
+    """Peak of one effect file, measured once."""
+    proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-nostdin", "-i", str(wav),
+                           "-af", "volumedetect", "-f", "null", "-"],
+                          capture_output=True, text=True, timeout=300)
+    import re as _re
+    hit = _re.search(r"max_volume:\s*(-?[\d.]+) dB", proc.stderr or "")
+    return float(hit.group(1)) if hit else None
+
+
+def voice_reference(voice_wav: Path, source_lufs: float | None, target_lufs: float) -> float | None:
+    """The voice level as DELIVERED, from the raw RMS plus the loudnorm offset.
+
+    sfx.py runs before audio.py, so the raw file is quieter than the delivery by
+    exactly the difference between its own loudness and the target.
+    """
+    raw = rms_at(voice_wav, 0.0)
+    probe = rms_at(voice_wav, 0.0, window=1.0)
+    if source_lufs is None or probe is None:
+        return None
+    return round(probe + (float(target_lufs) - float(source_lufs)), 2)
+
+
+def audibility(placements: list, lib: dict, voice_wav: Path,
+               voice_ref: float | None = None, offset: float | None = None) -> list:
+    """For each effect: its peak against the voice at the same moment.
+
+    The rule the user asked for: louder than the old mix, but still under the voice.
+    The voice level is read over a 2 s window so a gap between words still refers
+    to the speaker's level, and it is shifted by the loudnorm offset to the level
+    the viewer will hear.
+    """
+    cache: dict = {}
+    out = []
+    for p in placements:
+        wav = lib.get(p["type"])
+        if not wav or not Path(wav).is_file():
+            continue
+        if p["type"] not in cache:
+            cache[p["type"]] = peak_db(Path(wav))
+        peak = cache[p["type"]]
+        raw = rms_at(voice_wav, float(p["time"]), window=2.0)
+        if peak is None or raw is None:
+            continue
+        if offset is not None:
+            voice = round(raw + float(offset), 2)
+        elif voice_ref is not None:
+            voice = round(voice_ref, 2)
+        else:
+            voice = raw
+        sfx_peak = round(peak + float(p["gain_db"]), 2)
+        out.append({"time": p["time"], "type": p["type"], "gain_db": p["gain_db"],
+                    "raise_db": p.get("raise_db"), "sfx_peak_db": sfx_peak,
+                    "voice_rms_db": voice, "delta_db": round(sfx_peak - voice, 2),
+                    "under_voice": sfx_peak <= voice,
+                    "audible": AUDIBLE_DB[0] <= sfx_peak - voice <= AUDIBLE_DB[1]})
     return out
 
 
@@ -369,16 +485,58 @@ def main(argv=None) -> int:
         if args.command == "design":
             levels = [] if args.dry_run else word_levels(path, words, work)
             peaks = [] if args.dry_run else motion_peaks(path)
+            plan = read_json((state.get("artifacts") or {}).get("plan"), {}) or {}
             placements = place_plan(duration, words, info.get("cuts") or [], peaks, levels)
-            stat = density(placements, duration)
             # the mix reads these wavs; a plan without them is a silent plan
             lib = {} if args.dry_run else ensure_library(work)
+
+            # profile: a beat of silence before the most important line, then a low hit
+            silence = []
+            hold = float((plan.get("audio") or {}).get("silence_before_line") or 0.0)
+            if hold > 0:
+                at = important_line(words, levels)
+                if at and at - hold > 0.5:
+                    silence = [{"start": round(at - hold, 3), "end": round(at, 3), "before": at,
+                                "why": "the profile holds a beat of silence before the key line"}]
+                    placements.append({"time": at, "type": "impact", "gain_db": BASE_GAIN_DB,
+                                       "baseline_db": BASELINE_DB,
+                                       "raise_db": round(BASE_GAIN_DB - BASELINE_DB, 1),
+                                       "overlaps_voice": True,
+                                       "reason": "low impact as the key line starts, after the silence"})
+                    placements.sort(key=lambda p: p["time"])
+            stat = density(placements, duration)
             missing = sorted({p["type"] for p in placements} - set(lib))
+            voice_wav = work / "voice.wav"
+            target = float((plan.get("output") or {}).get("loudness", -14.0))
+            src_lufs = None if args.dry_run else measure_lufs(path)
+            ref = None if args.dry_run else voice_reference(voice_wav, src_lufs, target)
+            offset = None if (args.dry_run or src_lufs is None) else round(target - float(src_lufs), 2)
+            aud = [] if args.dry_run else audibility(placements, lib, voice_wav, ref, offset)
+            # trim each effect into the audible band: up if it is buried, down if it
+            # reaches the voice. Three passes are enough; the band is 13.5 dB wide.
+            for _ in range(3):
+                moves = [r for r in aud
+                         if r["delta_db"] > AUDIBLE_DB[1] or r["delta_db"] < AUDIBLE_DB[0]]
+                if not moves:
+                    break
+                for row in moves:
+                    p = next((q for q in placements
+                              if abs(float(q["time"]) - float(row["time"])) < 1e-6), None)
+                    if p is None:
+                        continue
+                    want = -6.0 if row["delta_db"] < AUDIBLE_DB[0] else -9.0
+                    gain = float(p["gain_db"]) + (want - float(row["delta_db"]))
+                    p["gain_db"] = round(min(0.0, gain), 1)
+                aud = audibility(placements, lib, voice_wav, ref, offset)
             out_path = work / "sfx-plan.json"
             if not args.dry_run:
                 write_json(out_path, {"schema": 1, "duration": round(duration, 3),
                                       "min_gap": MIN_GAP, "density": stat,
-                                      "motion_peaks": peaks, "placements": placements})
+                                      "baseline": {"base": BASELINE_DB, "loud": BASE_GAIN_DB},
+                                      "motion_peaks": peaks, "placements": placements,
+                                      "audibility": aud, "voice_ref_db": ref,
+                                      "source_lufs": src_lufs, "target_lufs": target,
+                                      "silence": silence})
                 state = ensure_edit(root)
                 record_stage(root, state, "sfx", out_path, count=stat["count"])
                 (work / "sfx.md").write_text(
@@ -392,6 +550,20 @@ def main(argv=None) -> int:
                           else f"missing: {', '.join(missing)}")
             run.add_check("sfx_on_voice", "pass",
                           sum(1 for p in placements if p["overlaps_voice"]), "ducked under the voice")
+            for p in placements:
+                p["raise_db"] = round(float(p["gain_db"]) - float(p.get("baseline_db") or BASELINE_DB), 1)
+            raises = [float(p.get("raise_db") or 0.0) for p in placements]
+            run.add_check("sfx_gain_raise", "pass" if raises and min(raises) >= MIN_RAISE_DB else "fail",
+                          round(min(raises), 1) if raises else None,
+                          f">= {MIN_RAISE_DB} dB above the old mix")
+            deltas = [float(a["delta_db"]) for a in aud]
+            under = all(float(a["sfx_peak_db"]) <= float(a["voice_rms_db"]) for a in aud)
+            audible = bool(deltas) and all(AUDIBLE_DB[0] <= d <= AUDIBLE_DB[1] for d in deltas)
+            run.add_check("sfx_audible", "pass" if audible and under else "fail",
+                          {"delta_db": [round(d, 1) for d in deltas], "under_voice": under},
+                          f"peak {AUDIBLE_DB[0]:.0f}..{AUDIBLE_DB[1]:.0f} dB against the voice, never above it")
+            if silence:
+                run.add_check("silence_planned", "pass", len(silence), "silence before the key line")
             run.ok(output=str(out_path), artifacts=[str(out_path)],
                    next_cmd=f'python scripts/audio.py "{path}" --json')
             if not args.json:

@@ -93,7 +93,17 @@ def main(argv=None) -> int:
             if not transcript.get("words"):
                 raise InvalidInput("no transcript for the motion cards",
                                    fix="run scripts/asr.py on the cut first")
-            cards = build_cards(transcript, duration, args.title)
+            plan = read_json((state.get("artifacts") or {}).get("plan"), {}) or {}
+            kinds = list((plan.get("graphics") or {}).get("cards") or []) or None
+            # a source card needs a real source: the credit of the b-roll on screen
+            source = None
+            broll_json = Path((state.get("artifacts") or {}).get("broll") or "").with_name("broll.json")
+            if broll_json.is_file():
+                first = (read_json(broll_json, {}).get("inserts") or [None])[0]
+                if first:
+                    source = (f"\u0938\u094d\u0930\u094b\u0924: {first.get('creator') or 'unknown'} / "
+                              f"{first.get('provider')} \u2014 {first.get('license')}")
+            cards = build_cards(transcript, duration, args.title, kinds=kinds, source=source)
             if not cards:
                 raise InvalidInput("the transcript named no beat for a card",
                                    fix="pass --title, or skip --from-transcript")

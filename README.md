@@ -44,6 +44,10 @@ to re-link the agent folders, then restart the agent so it reloads `SKILL.md`.
 
 - **Cut**: removes silences and Hindi/English fillers, lossless-first, 30 ms fades
 - **Captions**: word-level ASR → SRT + ASS, Devanagari shaping, 2–4 words/line, karaoke
+- **Video types as data**: `styles/profiles/*.json` (tutorial, documentary, awareness,
+  motivational, product, news) drive cut rhythm, punch-ins, captions, grade, cards and mix
+- **Full-frame b-roll** with one optional hero insert: the speaker in a moving circle
+  over full-frame b-roll, smoothstep eased in and out
 - **Audio**: RNNoise/afftdn denoise, dehum, deess, ducking, 2-pass loudnorm (−14/−16 LUFS)
 - **Chroma**: samples the real green, sweeps similarity × blend, despills, white/black QC
 - **Matte**: person cutout without green screen (rembg / BiRefNet / RVM / SAM2)

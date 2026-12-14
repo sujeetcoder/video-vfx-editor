@@ -16,21 +16,29 @@ def seg(s, e, text):
     return {"s": s, "e": e, "text": text}
 
 
-def test_panel_stops_above_the_caption_band():
-    rect = broll.panel_rect(1920, 1080, PLAN)
-    band = broll.caption_band(rect, 1920, 1080)
-    assert band["y"] == rect["band_top"]
-    assert rect["y"] + rect["h"] <= rect["band_top"]
-    assert broll.overlaps(rect, band) == 0
-    # inside the side and top margins too
-    assert rect["x"] >= 1920 * 0.06 - 1
-    assert rect["y"] >= 1080 * 0.04 - 1
+def test_every_insert_covers_the_whole_frame():
+    rect = broll.frame_rect(1920, 1080)
+    assert rect == {"x": 0, "y": 0, "w": 1920, "h": 1080}
+    chain = broll.cover_chain(1920, 1080, 30)
+    # cover, then crop: no letterbox and no squeeze, ever
+    assert "force_original_aspect_ratio=increase" in chain
+    assert "crop=1920:1080" in chain
 
 
-def test_panel_overlap_is_measured_in_pixels():
-    a = {"x": 0, "y": 0, "w": 100, "h": 50}
-    assert broll.overlaps(a, {"x": 90, "y": 40, "w": 100, "h": 50}) == 100
-    assert broll.overlaps(a, {"x": 200, "y": 0, "w": 10, "h": 10}) == 0
+def test_circle_mask_has_a_soft_edge(tmp_path):
+    mask = broll.circle_mask(tmp_path / "m.png", 400, soft_px=3)
+    soft = broll.mask_softness(mask)
+    assert mask.is_file()
+    assert soft["soft"] is True and soft["edge_pixels"] >= 2
+    assert soft["max_alpha"] == 255
+
+
+def test_hero_move_starts_centre_and_ends_centre():
+    expr = broll.hero_x_expr(1920, 1080, 2.8, ease=0.4)
+    centre = (1920 - 1080) // 2
+    left = int(1920 * 0.06)
+    assert expr.startswith(f"if(lt(t,0.400),lerp({centre},{left},")
+    assert f"lerp({left},{centre}," in expr           # and back again at the end
 
 
 def test_a_sentence_that_names_a_thing_earns_broll():
@@ -141,3 +149,46 @@ def test_credits_say_when_no_credit_is_needed():
     assert "no credit required" in text
     assert "https://example.org/a" in text
     assert all(i["author"] for i in items)
+
+
+def test_a_foreign_mourning_clip_cannot_explain_corruption():
+    # the exact clip that landed on the corruption line: right size, wrong event
+    text = "भारत में भ्रष्टाचार के खिलाफ लड़ाई सिर्फ नारेबाजी से नहीं जीती जा सकती"
+    concepts = broll.sentence_concepts(text)
+    navalny = {"title": "File:Crowds in Belgrade Mourn Alexey Navalny - VOA News.webm",
+               "categories": ["2024 in Serbia",
+                              "Demonstrations and protests after the murder of Alexey Navalny"]}
+    verdict = broll.fit_item(navalny, concepts, {"duration": 46.8})
+    rel = broll.relevance(navalny, verdict, text)
+    assert not rel["ok"], rel["reason"]
+    assert rel["reason"]
+
+
+def test_a_clip_from_another_country_is_rejected():
+    text = "भारत में भ्रष्टाचार के खिलाफ पारदर्शन जरूरी है"
+    concepts = broll.sentence_concepts(text)
+    clip = {"title": "Corruption protest with documents in Moscow", "categories": []}
+    verdict = broll.fit_item(clip, concepts)
+    rel = broll.relevance(clip, verdict, text)
+    assert not rel["ok"]
+    assert "russia" in rel["reason"] and "india" in rel["reason"]
+
+
+def test_a_generic_crowd_clip_is_rejected():
+    text = "जनता भ्रष्टाचार के खिलाफ खड़ी है"
+    concepts = broll.sentence_concepts(text)
+    clip = {"title": "People standing in a crowd", "categories": []}
+    verdict = broll.fit_item(clip, concepts)
+    rel = broll.relevance(clip, verdict, text)
+    assert not rel["ok"]
+    assert "generic" in rel["reason"]
+
+
+def test_an_indian_corruption_clip_still_passes():
+    text = "भारत में भ्रष्टाचार के खिलाफ पारदर्शन जरूरी है"
+    concepts = broll.sentence_concepts(text)
+    clip = {"title": "Transparency documents on a Delhi office desk", "categories": []}
+    verdict = broll.fit_item(clip, concepts)
+    rel = broll.relevance(clip, verdict, text)
+    assert rel["ok"], rel["reason"]
+    assert "documents" in rel["reason"] or "office" in rel["reason"]

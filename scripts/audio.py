@@ -121,7 +121,8 @@ def main(argv=None) -> int:
     parser.add_argument("input")
     parser.add_argument("--loudness", type=float, default=None, help="-14 reel, -16 podcast")
     parser.add_argument("--music", default=None, help="music bed file to duck under the voice")
-    parser.add_argument("--music-db", type=float, default=-18.0)
+    parser.add_argument("--music-db", type=float, default=None,
+                        help="music level under the voice (default: the plan / profile)")
     parser.add_argument("--duck-db", type=float, default=1.5)
     parser.add_argument("--no-denoise", action="store_true")
     parser.add_argument("--no-sfx", action="store_true", help="skip the planned sound effects")
@@ -161,10 +162,14 @@ def main(argv=None) -> int:
         # loudness and true-peak gates are measured on the real delivery
         lib_dir = work_dir(root, "sfx")
         sfx_plan = []
+        silences = []
         if not args.no_sfx:
             plan_file = Path((state.get("artifacts") or {}).get("sfx") or lib_dir / "sfx-plan.json")
             if plan_file.is_file():
-                planned = read_json(plan_file, {}).get("placements") or []
+                plan_data = read_json(plan_file, {})
+                planned = plan_data.get("placements") or []
+                # the profile can hold a beat of silence before the key line
+                silences = [s for s in (plan_data.get("silence") or []) if float(s["end"]) > float(s["start"])]
                 sfx_plan = [p for p in planned if (lib_dir / f"{p.get('type')}.wav").is_file()]
                 if planned and not sfx_plan:
                     raise InvalidInput(
@@ -173,12 +178,19 @@ def main(argv=None) -> int:
         tp_lin = min(0.99, 10 ** (float((plan.get("output") or {}).get("true_peak", -1.0)) / 20.0))
 
         music = args.music or (plan.get("audio") or {}).get("music")
-        bed_db = args.music_db
+        want_bed = float((plan.get("audio") or {}).get("music_db") or -18.0)
+        bed_db = args.music_db if args.music_db is not None else want_bed
         if music:
             bed = expand_inputs([music])[0]
             if not args.dry_run:
-                bed_db = bed_gain(bed, target, args.music_db)
-            log(f"bed gain {bed_db:+.1f} dB ({args.music_db:.0f} dB under the {target:.0f} LUFS voice)")
+                bed_db = bed_gain(bed, target, bed_db)
+            log(f"bed gain {bed_db:+.1f} dB ({want_bed:.0f} dB under the {target:.0f} LUFS voice)")
+        # a hard silence before the key line, written by the sfx planner
+        if silences:
+            rules = ",".join(f"volume=enable='between(t,{float(s['start']):.3f},{float(s['end']):.3f})':volume=0"
+                             for s in silences)
+            chain2 = chain2 + "," + rules
+            log(f"silence before the key line: {len(silences)} window(s)")
         if music or sfx_plan:
             graph = extras_graph(chain2, sfx_plan, tp_lin, bed_db, music=bool(music))
             extra = []
@@ -206,7 +218,7 @@ def main(argv=None) -> int:
                       f"{heard} LUFS" if heard is not None else "not measured",
                       f"{target}±1 LUFS")
         run.add_check("sfx_mixed", "pass" if (sfx_plan or args.no_sfx) else "warn",
-                      len(sfx_plan), f"effects in the mix, {args.music_db:.0f} dB bed")
+                      len(sfx_plan), f"effects in the mix, {want_bed:.0f} dB bed")
         run.ok(output=str(out_path), artifacts=[str(out_path)],
                next_cmd=f'python scripts/export.py "{out_path}" --json')
         if not args.json:

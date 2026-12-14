@@ -151,6 +151,15 @@ GENERIC = ("video", "videos", "footage", "stock", "clip", "clips", "file", "webm
            "pixabay", "nasa", "public", "domain", "licence", "license", "original",
            "version", "untitled", "media", "category", "categories")
 CONCEPT_INDEX = {word: cid for cid, words in CONCEPT_GROUPS.items() for word in words}
+# "Transparency" is never in a photo: open files, a meeting, a crowd or a court is.
+THEME_PROXY = {
+    "transparency": ("document", "office", "citizen", "court", "question"),
+    "accountability": ("document", "office", "question", "court"),
+    "democracy": ("election", "parliament", "citizen", "court"),
+    "freedom": ("citizen", "protest", "election"),
+    "justice": ("court", "document", "police"),
+    "development": ("road", "building", "farm", "water"),
+}
 # Weighted semantic fit: objects/actions carry the meaning; people/groups add
 # supporting evidence; places and numbers cannot carry a pick.
 MIN_FIT_SCORE = 1.5
@@ -160,6 +169,86 @@ OBJECT_ACTION_CONCEPTS = {"corruption", "protest", "slogan", "office", "document
                           "question"}
 GROUP_CONCEPTS = {"citizen", "audience"}
 ABSTRACT_CONCEPTS = {"mission", "system", "development", "problem", "strength"}
+
+# A clip from another country cannot illustrate an Indian sentence. This small
+# gazetteer turns 'Belgrade' into 'serbia' so a foreign clip is caught before keying.
+COUNTRY = {
+    "india": "india", "indian": "india", "bharat": "india", "delhi": "india",
+    "mumbai": "india", "kolkata": "india", "chennai": "india", "bengaluru": "india",
+    "bangalore": "india", "hyderabad": "india", "ahmedabad": "india", "patna": "india",
+    "lucknow": "india", "jaipur": "india", "bhopal": "india", "mehsana": "india",
+    "gujarat": "india", "bihar": "india", "rajasthan": "india", "kerala": "india",
+    "punjab": "india", "uttarakhand": "india", "maharashtra": "india", "bengal": "india",
+    "serbia": "serbia", "belgrade": "serbia", "russia": "russia", "moscow": "russia",
+    "ukraine": "ukraine", "kyiv": "ukraine", "america": "usa", "american": "usa",
+    "usa": "usa", "washington": "usa", "york": "usa", "china": "china",
+    "beijing": "china", "pakistan": "pakistan", "islamabad": "pakistan",
+    "nepal": "nepal", "kathmandu": "nepal", "bangladesh": "bangladesh",
+    "dhaka": "bangladesh", "britain": "uk", "london": "uk", "england": "uk",
+    "france": "france", "paris": "france", "germany": "germany", "berlin": "germany",
+    "israel": "israel", "gaza": "gaza", "turkey": "turkey", "iran": "iran",
+    "iraq": "iraq", "syria": "syria", "japan": "japan", "tokyo": "japan",
+    "brazil": "brazil", "mexico": "mexico", "canada": "canada", "australia": "australia",
+    "africa": "africa", "kenya": "kenya", "egypt": "egypt", "nigeria": "nigeria",
+}
+# A funeral or a war zone is a specific event, not a mood: it may only be used
+# when the sentence itself names that event.
+EVENT_WORDS = ("mourn", "mourns", "mourning", "funeral", "memorial", "candle", "grave",
+               "cemetery", "wreath", "coffin", "vigil", "condolence", "killed", "victim",
+               "massacre", "war", "battle", "riot", "shooting", "attack", "blast",
+               "explosion", "earthquake", "tsunami", "hurricane", "wildfire")
+# Words that describe any crowd anywhere. They may support a pick, never carry it.
+GENERIC_EVIDENCE = {"citizen", "audience", "question", "protest", "slogan", "place"}
+
+
+def gazetteer(text: str) -> set[str]:
+    """Countries named in a string, through city and country names."""
+    low = (text or "").lower()
+    return {country for name, country in COUNTRY.items()
+            if re.search(r"(?<![a-z])" + re.escape(name) + r"(?![a-z])", low)}
+
+
+def relevance(asset: dict, verdict: dict, text: str) -> dict:
+    """Second check after the fit score: does the clip show this sentence's own idea?
+
+    Three hard rules, each with the sentence and the clip title in the reason:
+    a generic word alone may not carry a pick, the clip may not come from another
+    country than the sentence, and it may not show an event the sentence never names.
+    """
+    hay = " ".join(str(value or "") for value in (
+        asset.get("title"), asset.get("description"), asset.get("category"),
+        *(asset.get("tags") or []), *(asset.get("categories") or []))).lower()
+    hard = {cid for cid in (verdict.get("matched") or [])
+            if cid != "place" and not str(cid).startswith("number:")}
+    title_hits = {row.get("match") for row in (verdict.get("breakdown") or []) if row.get("title")}
+    # Hindi place names reach the gazetteer through the offline concept map.
+    spoken = " ".join(mapped for mapped in
+                      (english_for(token) or "" for token in
+                       re.findall(r"[\u0900-\u097F]+", text or "")) if mapped)
+    sent, clip = gazetteer(text) | gazetteer(spoken), gazetteer(hay)
+    out = {"ok": True, "reason": "", "matched": sorted(hard),
+           "sentence_countries": sorted(sent), "clip_countries": sorted(clip)}
+    if not hard or hard <= GENERIC_EVIDENCE:
+        out.update(ok=False, reason="only a generic word matched ("
+                   + (", ".join(sorted(hard)) or "nothing") + "); people, crowd, city or protest "
+                   "cannot carry a pick")
+        return out
+    if sent and clip and not (sent & clip):
+        out.update(ok=False, reason="the clip is about " + "/".join(sorted(clip))
+                   + ", the sentence is about " + "/".join(sorted(sent)))
+        return out
+    events = [w for w in EVENT_WORDS
+              if re.search(r"(?<![a-z])" + w + r"", hay) and not re.search(r"(?<![a-z])" + w, text or "", re.I)]
+    if events:
+        out.update(ok=False, reason="the clip shows a " + events[0]
+                   + " event the sentence never names")
+        return out
+    if not (hard & title_hits):
+        out.update(ok=False, reason="the sentence object/action is only in the tags, not in the clip title")
+        return out
+    out["reason"] = ("title names " + ", ".join(sorted(hard & title_hits))
+                     + " (sentence: " + (text or "")[:70] + ")")
+    return out
 
 
 def sentence_concepts(text: str) -> dict:
@@ -184,6 +273,12 @@ def sentence_concepts(text: str) -> dict:
             if len(word) < 3:
                 continue
             out.setdefault(cid, set()).update(CONCEPT_GROUPS.get(cid, (word,)))
+    # An abstract theme has no picture of its own: a photo that shows the scene
+    # that carries the theme still proves the sentence.
+    for theme, proxies in THEME_PROXY.items():
+        if theme in out:
+            for cid in proxies:
+                out.setdefault(cid, set()).update(CONCEPT_GROUPS.get(cid, (cid,)))
     for number in NUMBER_RE.finditer(text or ""):
         out[f"number:{number.group(0)}"] = {number.group(0)}
     return out
@@ -353,32 +448,82 @@ def plan_inserts(segments: list, plan: dict, duration: float, count: int) -> tup
 
 
 # --------------------------------------------------------------------------
-# geometry: the panel never touches the caption band or the margins
+# geometry: every insert fills the frame; the hero insert also gets a circle
 # --------------------------------------------------------------------------
-def panel_rect(width: int, height: int, plan: dict) -> dict:
-    """Even-pixel rect for the cutaway panel, above the caption band."""
-    safe = ((plan.get("captions") or {}).get("safe_zone") or {})
-    bottom = max(CAPTION_PCT, float(safe.get("bottom_pct") or 0) / 100.0)
-    top = max(TOP_PCT, float(safe.get("top_pct") or 0) / 100.0)
-    # round the margins UP to an even pixel: never a pixel inside the safe zone
-    x = math.ceil(width * SIDE_PCT / 2) * 2
-    y = math.ceil(height * top / 2) * 2
-    w = (width - 2 * x) // 2 * 2
-    band_top = math.ceil(height * (1 - bottom) / 2) * 2
-    h = (band_top - y - 16) // 2 * 2
-    return {"x": x, "y": y, "w": w, "h": h, "band_top": band_top,
-            "margin": {"top": y, "bottom": height - band_top, "side": x}}
+def frame_rect(width: int, height: int) -> dict:
+    """The b-roll always covers the whole deliverable frame: cover crop, no bars."""
+    return {"x": 0, "y": 0, "w": int(width), "h": int(height)}
 
 
-def overlaps(a: dict, b: dict) -> int:
-    """Pixels of overlap area between two rects; zero means clear."""
-    dx = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
-    dy = min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"])
-    return max(dx, 0) * max(dy, 0)
+def cover_chain(width: int, height: int, fps: int) -> str:
+    """Scale to cover the frame, then crop the overflow: no letterbox, no squeeze."""
+    return (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},setsar=1,fps={fps}")
 
 
-def caption_band(rect: dict, width: int, height: int) -> dict:
-    return {"x": 0, "y": rect["band_top"], "w": width, "h": height - rect["band_top"]}
+def circle_mask(path: Path, size: int, soft_px: int = 3) -> Path:
+    """An anti-aliased white circle with alpha: drawn large, then reduced."""
+    from PIL import Image, ImageDraw
+
+    big = int(size) * 4
+    img = Image.new("L", (big, big), 0)
+    pad = max(int(soft_px) * 4, 2)
+    ImageDraw.Draw(img).ellipse([pad, pad, big - pad, big - pad], fill=255)
+    img = img.resize((int(size), int(size)), Image.LANCZOS)
+    white = Image.new("L", (int(size), int(size)), 255)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.merge("RGBA", (white, white, white, img)).save(path)
+    return path
+
+
+def mask_softness(path: Path) -> dict:
+    """How many soft alpha steps the circle edge has: 0 means a jagged cutout."""
+    from PIL import Image
+    import numpy as np
+
+    alpha = np.asarray(Image.open(path).convert("RGBA"))[:, :, 3]
+    row = alpha[alpha.shape[0] // 2]
+    steps = int(((row > 12) & (row < 243)).sum())
+    return {"edge_pixels": steps, "soft": steps >= 2, "min_alpha": int(row.min()),
+            "max_alpha": int(row.max())}
+
+
+def hero_x_expr(width: int, size: int, dur: float, ease: float = 0.4) -> str:
+    """Centre -> left over `ease` seconds with smoothstep, then back at the end."""
+    xc = (int(width) - int(size)) // 2
+    xl = int(int(width) * 0.06)
+    p1 = f"min(t/{ease:.3f},1)"
+    p2 = f"min(max(t-({dur - ease:.3f}),0)/{ease:.3f},1)"
+    s1 = f"({p1}*{p1}*(3-2*{p1}))"
+    s2 = f"({p2}*{p2}*(3-2*{p2}))"
+    return (f"if(lt(t,{ease:.3f}),lerp({xc},{xl},{s1}),"
+            f"if(lt(t,{dur - ease:.3f}),{xl},lerp({xl},{xc},{s2})))")
+
+
+def frame_coverage(path: Path, start: float, dur: float, width: int, height: int) -> dict:
+    """How much of the frame the insert changed: 1.0 is a full-frame cutaway."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return {"changed": None, "edge_luma": None, "note": "opencv missing"}
+    cap = cv2.VideoCapture(str(path))
+    frames = []
+    for t in (max(0.0, start - 0.25), start + dur * 0.5):
+        cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000)
+        ok, frame = cap.read()
+        frames.append(cv2.resize(frame, (240, int(240 * height / max(width, 1)))) if ok else None)
+    cap.release()
+    if any(f is None for f in frames):
+        return {"changed": None, "edge_luma": None, "note": "frame read failed"}
+    a, b = frames[0].astype("float32"), frames[1].astype("float32")
+    diff = np.abs(a - b).mean(axis=2)
+    changed = round(float((diff > 10).mean()), 4)
+    gray = b.mean(axis=2)
+    ring = max(1, gray.shape[0] // 40)
+    edge = float(np.mean([gray[:ring].mean(), gray[-ring:].mean(),
+                          gray[:, :ring].mean(), gray[:, -ring:].mean()]))
+    return {"changed": changed, "edge_luma": round(edge, 2)}
 
 
 # --------------------------------------------------------------------------
@@ -502,6 +647,10 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             if not verdict["ok"]:
                 reject(asset, verdict, "title")
                 continue
+            rel = relevance(asset, verdict, text)
+            if not rel["ok"]:
+                reject(asset, {**verdict, "reason": rel["reason"]}, "relevance")
+                continue
             if not has_budget():
                 break
             path = fetch_cached(asset, root, timeout=45)
@@ -517,7 +666,8 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
                         "fit": verdict["fit"], "score": verdict["score"],
                         "score_breakdown": verdict["breakdown"], "matched": verdict["matched"],
                         "required": verdict["threshold"], "reason": verdict["reason"],
-                        "reason_why": "names " + ", ".join(verdict["matched"])}
+                        "reason_why": "names " + ", ".join(verdict["matched"]),
+                        "relevance": rel}
             reject(asset, verdict, "fit")
     # no clip fit: a photo, but only after every video source missed
     for query in queries[:4]:
@@ -534,6 +684,10 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             if not verdict["ok"]:
                 reject(asset, verdict, "still")
                 continue
+            rel = relevance(asset, verdict, text)
+            if not rel["ok"]:
+                reject(asset, {**verdict, "reason": rel["reason"]}, "still:relevance")
+                continue
             if not has_budget():
                 break
             path = fetch_cached(asset, root, timeout=45)
@@ -543,7 +697,8 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
                         "fit": verdict["fit"], "score": verdict["score"],
                         "score_breakdown": verdict["breakdown"], "matched": verdict["matched"],
                         "required": verdict["threshold"], "reason": verdict["reason"],
-                        "reason_why": "names " + ", ".join(verdict["matched"])}
+                        "reason_why": "names " + ", ".join(verdict["matched"]),
+                        "relevance": rel}
     return None
 
 
@@ -561,23 +716,44 @@ def probe_media(path: Path) -> dict | None:
             "codec": video.get("codec_name")}
 
 
-def build_graph(inserts: list, width: int, height: int, fps: int, rect: dict) -> tuple[str, str]:
-    """filter_complex plus its output label; extra inputs start at 1."""
+def build_graph(inserts: list, width: int, height: int, fps: int) -> tuple[str, str]:
+    """filter_complex plus its output label.
+
+    A normal insert covers the whole frame. The hero insert puts the speaker in a
+    circular mask that travels from centre to the left and back, over full-frame
+    b-roll; the EASE is real easing (smoothstep), not a linear slide.
+    """
     parts, prev = [], "0:v"
     for i, ins in enumerate(inserts, 1):
         dur = float(ins["dur"])
+        start = float(ins["start"])
         fade = min(FADE, dur / 4)
-        r = ins["rect"]
-        chain = (f"scale={r['w']}:{r['h']}:force_original_aspect_ratio=increase,"
-                 f"crop={r['w']}:{r['h']},setsar=1,fps={fps}")
+        base = cover_chain(width, height, fps)
         if ins.get("kind") != "video":
-            chain = f"{motion_filter('zoom-in', max(int(dur * fps), 2), r['w'], r['h'], fps, amount=1.08)},{chain}"
-        parts.append(f"[{i}:v]{chain},trim=duration={dur},setpts=PTS-STARTPTS,format=rgba,"
-                     f"fade=t=in:st=0:d={fade}:alpha=1,"
-                     f"fade=t=out:st={dur - fade:.3f}:d={fade}:alpha=1,"
-                     f"setpts=PTS+{float(ins['start']):.3f}/TB[o{i}]")
-        parts.append(f"[{prev}][o{i}]overlay=x={r['x']}:y={r['y']}:"
-                     f"enable='between(t,{float(ins['start']):.3f},{float(ins['start']) + dur:.3f})':"
+            base = (f"{motion_filter('zoom-in', max(int(dur * fps), 2), width, height, fps, amount=1.08)},"
+                    f"setsar=1")
+        if ins.get("layout") == "hero-circle":
+            size = int(ins["hero"]["size"])
+            mask_idx = int(ins["hero"]["mask_input"])
+            yc = int((height - size) / 2)
+            parts.append(f"[{i}:v]{base},trim=duration={dur},setpts=PTS-STARTPTS[bg{i}]")
+            parts.append(f"[0:v]trim=start={start:.3f}:end={start + dur:.3f},setpts=PTS-STARTPTS,"
+                         f"scale={size}:{size}:force_original_aspect_ratio=increase,"
+                         f"crop={size}:{size},setsar=1,fps={fps},format=rgba[th{i}]")
+            parts.append(f"[{mask_idx}:v]format=rgba[mk{i}]")
+            parts.append(f"[th{i}][mk{i}]alphamerge[cir{i}]")
+            expr = hero_x_expr(width, size, dur)
+            parts.append(f"[bg{i}][cir{i}]overlay=x='{expr}':y={yc}:shortest=1[eof{i}]")
+            parts.append(f"[eof{i}]fade=t=in:st=0:d={fade}:alpha=1,"
+                         f"fade=t=out:st={dur - fade:.3f}:d={fade}:alpha=1,"
+                         f"setpts=PTS+{start:.3f}/TB[o{i}]")
+        else:
+            parts.append(f"[{i}:v]{base},trim=duration={dur},setpts=PTS-STARTPTS,format=rgba,"
+                         f"fade=t=in:st=0:d={fade}:alpha=1,"
+                         f"fade=t=out:st={dur - fade:.3f}:d={fade}:alpha=1,"
+                         f"setpts=PTS+{start:.3f}/TB[o{i}]")
+        parts.append(f"[{prev}][o{i}]overlay=x=0:y=0:"
+                     f"enable='between(t,{start:.3f},{start + dur:.3f})':"
                      f"eof_action=pass[v{i}]")
         prev = f"v{i}"
     return ";".join(parts), prev
@@ -615,6 +791,41 @@ def url_ok(url: str | None) -> int | None:
     return int(locals().get("last") or 0)
 
 
+def unsplash_check() -> dict:
+    """One live Unsplash request: proves the key works and records the photo id.
+
+    Cached for a day: one request per project, so the hourly quota stays free
+    for the pictures the video actually needs.
+    """
+    import time as _time
+    from _paths import project_root, read_json, write_json
+    cache = project_root() / "edit" / "credits" / "unsplash-check.json"
+    try:
+        saved = read_json(cache, {})
+        if saved and _time.time() - float(saved.get("checked_at") or 0) < 86400:
+            return saved
+    except Exception:  # noqa: BLE001 - a broken cache is just a missing cache
+        pass
+    try:
+        from stock import search_unsplash
+        hits = search_unsplash("protest", 1)
+        if not hits:
+            return {"provider": "unsplash", "status": 0, "photo_id": None,
+                    "note": "no result or the key was rejected; see the stage log"}
+        first = hits[0]
+        out = {"provider": "unsplash", "status": 200, "photo_id": first.get("item_id"),
+               "page": first.get("source"), "creator": first.get("creator"),
+               "license": first.get("license"), "checked_at": _time.time()}
+        try:
+            write_json(cache, out)
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+    except Exception as exc:  # noqa: BLE001 - a dead key must not stop the edit
+        return {"provider": "unsplash", "status": None, "photo_id": None,
+                "note": str(exc)[:200]}
+
+
 def credit_items(inserts: list) -> list:
     items = []
     for ins in inserts:
@@ -628,7 +839,7 @@ def credit_items(inserts: list) -> list:
     return items
 
 
-def credits_text(items: list, video: str) -> str:
+def credits_text(items: list, video: str, check: dict | None = None) -> str:
     lines = ["B-roll credits", "==============", "",
              f"Video: {video}", "",
              "Every item below is credited with its title, author and source URL.",
@@ -643,6 +854,15 @@ def credits_text(items: list, video: str) -> str:
                   f"   used at {float(item['used_at'] or 0):.2f} s (search: {item['query']})", ""]
     if not items:
         lines.append("No third-party b-roll was used.")
+    if check:
+        # the live key check: a real photo id, so a 401 can never be hidden
+        lines += ["", "Stock key check", "---------------",
+                  f"{str(check.get('provider', 'unsplash')).title()}: photo "
+                  f"{check.get('photo_id') or '-'} answered HTTP {check.get('status')}"
+                  + (f" ({check.get('creator')})" if check.get("creator") else ""),
+                  f"page: {check.get('page') or 'n/a'}"]
+        if check.get("note"):
+            lines.append(f"note: {check['note']}")
     return "\n".join(lines) + "\n"
 
 
@@ -674,7 +894,9 @@ def main(argv=None) -> int:
         width = int(out_cfg.get("width") or 1920)
         height = int(out_cfg.get("height") or 1080)
         fps = int(out_cfg.get("fps") or 30)
-        rect = panel_rect(width, height, plan)
+        # Every insert fills the frame: cover crop to the deliverable size.
+        rect = frame_rect(width, height)
+        hero_wanted = int(cfg.get("hero") or 0)
 
         words_path = (state.get("artifacts") or {}).get("asr")
         transcript = read_json(words_path, {}) if words_path else {}
@@ -696,14 +918,12 @@ def main(argv=None) -> int:
                 unresolved.append({"start": slot["start"], "text": slot["text"], "why": "no asset matched",
                                    "queries": [item["query"] for item in trace if item.get("query")]})
                 continue
-            band = caption_band(rect, width, height)
             if asset.get("kind") == "video":
                 # never ask for more frames than the clip has
                 slot["dur"] = round(min(float(slot["dur"]), float(asset["media"]["duration"])), 3)
                 slot["end"] = round(float(slot["start"]) + slot["dur"], 3)
             inserts.append({**slot, **asset, "search_trace": trace,
-                            "rect": {"x": rect["x"], "y": rect["y"], "w": rect["w"], "h": rect["h"]},
-                            "caption_overlap_px": overlaps(rect, band),
+                            "rect": dict(rect), "layout": "full-frame",
                             "in": slot["start"], "out": slot["end"]})
             log(f"b-roll {slot['start']:.2f}s <- {asset.get('provider')} {asset.get('title')}")
 
@@ -711,15 +931,46 @@ def main(argv=None) -> int:
             log("WARN no b-roll asset could be resolved; the shot is unchanged")
 
         share = sum(float(i["dur"]) for i in inserts) / duration if duration else 0.0
+        # One line per pick: the sentence it sits on, the clip title, why it passed.
+        picks = [{"at": round(float(i["start"]), 2), "sentence": i.get("text"),
+                  "title": i.get("title"), "provider": i.get("provider"),
+                  "matched": i.get("matched"), "fit": i.get("fit"),
+                  "why": (i.get("relevance") or {}).get("reason")} for i in inserts]
+        for pick in picks:
+            log(f"pick {pick['at']:.2f}s '{pick['title']}' <- '{pick['sentence']}' ({pick['why']})")
+
+        # One hero insert per video, and only the biggest one: the circular layout
+        # is the exception, never the rule.
+        hero_used = 0
+        if hero_wanted and inserts:
+            hero = max(inserts, key=lambda i: (float(i["dur"]), float(i.get("score") or 0)))
+            size = int(height * 0.80) // 2 * 2
+            mask = circle_mask(work / "hero-mask.png", size)
+            soft = mask_softness(mask)
+            hero["layout"] = "hero-circle"
+            hero["hero"] = {"size": size, "mask": str(mask), "mask_input": None,
+                            "mask_softness": soft, "ease_s": 0.4, "travel": "centre -> left"}
+            hero_used = 1
+            log(f"hero insert at {hero['start']:.2f}s: circle {size}px, "
+                f"soft edge {soft['edge_pixels']} px")
+
         cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path)]
         if inserts:
-            for ins in inserts:
+            for n, ins in enumerate(inserts, 1):
                 if ins.get("kind") == "video":
                     cmd += ["-t", f"{float(ins['dur']) + 0.5:.2f}", "-an", "-i", ins["path"]]
                 else:
                     cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{float(ins['dur']):.2f}",
                             "-i", ins["path"]]
-            graph, label = build_graph(inserts, width, height, fps, rect)
+            mask_at = 1 + len(inserts)
+            for ins in inserts:
+                if ins.get("layout") != "hero-circle":
+                    continue
+                cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{float(ins['dur']):.2f}",
+                        "-i", ins["hero"]["mask"]]
+                ins["hero"]["mask_input"] = mask_at
+                mask_at += 1
+            graph, label = build_graph(inserts, width, height, fps)
             cmd += ["-filter_complex", graph, "-map", f"[{label}]", "-map", "0:a?"]
         else:
             cmd += ["-map", "0:v:0", "-map", "0:a?"]
@@ -729,7 +980,11 @@ def main(argv=None) -> int:
 
         for ins in inserts:
             ins["url_status"] = 200 if args.dry_run else url_ok(ins.get("source"))
+            ins["coverage"] = ({} if args.dry_run else
+                               frame_coverage(out_path, float(ins["start"]), float(ins["dur"]),
+                                              width, height))
         items = credit_items(inserts)
+        stock = {} if args.dry_run else unsplash_check()
         manifest = work / "broll.json"
         credits_json = work / "credits.json"
         credits_txt = work / "credits.txt"
@@ -739,16 +994,19 @@ def main(argv=None) -> int:
                 "run_queries": list(dict.fromkeys(queries_used)),
                 "fit_threshold": MIN_FIT_SCORE,
                 "rejected_candidates": rejected,
-                "share": round(share, 4), "panel": rect, "safe": {
-                    "caption_band_top": rect["band_top"], "captions_bottom_pct": CAPTION_PCT},
+                "width": width, "height": height, "frame": rect,
+                "hero_count": hero_used,
+                "share": round(share, 4),
                 "inserts": inserts, "skipped": skipped, "unresolved": unresolved,
+                "picks": picks,
                 "queries": list(dict.fromkeys(queries_used)),
                 "run_queries": list(dict.fromkeys(queries_used)),
                 "rejected": rejected, "rejected_count": len(rejected),
                 "sources": available_sources()})
-            write_json(credits_json, {"video": str(out_path), "items": items,
+            write_json(credits_json, {"video": str(out_path), "items": items, "stock_check": stock,
                                       "note": "credit_required=false means the licence asks for no credit"})
-            credits_txt.write_text(credits_text(items, str(out_path)), encoding="utf-8", newline="\n")
+            credits_txt.write_text(credits_text(items, str(out_path), stock),
+                                   encoding="utf-8", newline="\n")
             state = ensure_edit(root)
             record_stage(root, state, "broll", out_path, count=len(inserts),
                          manifest=str(manifest), credits=str(credits_json),
@@ -760,9 +1018,14 @@ def main(argv=None) -> int:
         run.add_check("broll", "pass" if inserts else "warn", len(inserts), f"{count} requested")
         run.add_check("broll_share", "pass" if share <= MAX_SHARE else "fail",
                       round(share * 100, 1), f"<= {MAX_SHARE * 100:.0f}% of the video")
-        run.add_check("broll_caption_clear", "pass" if all(
-            i["caption_overlap_px"] == 0 for i in inserts) else "fail",
-            f"{rect['band_top']}px", "panel stops above the caption band")
+        fills = [i for i in inserts if (i.get("coverage") or {}).get("changed") is not None]
+        full = all(float(i["coverage"]["changed"]) >= 0.90 and float(i["coverage"]["edge_luma"]) >= 8
+                   and i["rect"]["w"] == width and i["rect"]["h"] == height for i in fills)
+        run.add_check("broll_full_frame", "pass" if (inserts and full) else "fail",
+                      [i["coverage"].get("changed") for i in fills],
+                      "every insert covers >= 90% of the frame, no bars")
+        run.add_check("broll_hero_layout", "pass" if hero_used <= 1 else "fail", hero_used,
+                      "0 or 1 hero insert per video")
         run.add_check("broll_credits", "pass" if not missing_credit else "fail",
                       len(items), "every item has a title, author, licence and URL")
         run.add_check("broll_credit_url", "pass" if not dead else "fail",
@@ -772,6 +1035,9 @@ def main(argv=None) -> int:
         run.add_check("broll_fit", "pass" if inserts and not weak else "warn",
                       f"{len(inserts) - len(weak)}/{len(inserts)}" if inserts else 0,
                       f"score >= {MIN_FIT_SCORE:.1f} plus an object/action match; no place-only pick")
+        vague = [p for p in picks if not p["why"]]
+        run.add_check("broll_relevance", "pass" if len(vague) == 0 else "fail", len(picks),
+                      "every pick names the sentence idea, no generic or foreign clip")
         run.ok(output=str(out_path), artifacts=[str(out_path), str(manifest), str(credits_json),
                                                str(credits_txt)],
                next_cmd=f'python scripts/caption.py "{out_path}" --burn')

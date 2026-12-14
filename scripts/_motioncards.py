@@ -46,13 +46,30 @@ def spoken_number(transcript: dict) -> dict | None:
     return None
 
 
-def build_cards(transcript: dict, duration: float, title: str | None = None) -> list:
-    """Up to three cards, each tied to a spoken moment."""
+def key_claim(transcript: dict, max_chars: int = 60) -> str:
+    """The sentence that carries the point: the longest one the speaker says."""
+    segments = transcript.get("segments") or []
+    best = ""
+    for seg in segments:
+        text = clean(seg.get("text") or "")
+        if len(text) > len(best):
+            best = text
+    if not best:
+        best = clean(" ".join(str(w.get("w", "")) for w in (transcript.get("words") or [])))
+    if len(best) > max_chars:
+        best = best[:max_chars].rsplit(" ", 1)[0]
+    return best
+
+
+def build_cards(transcript: dict, duration: float, title: str | None = None,
+                kinds: list | None = None, source: str | None = None) -> list:
+    """Up to three cards, each tied to a spoken moment, filtered by the profile."""
+    allowed = list(kinds) if kinds else ["lower-third", "stat-callout", "end-card"]
     words = transcript.get("words") or []
     segments = transcript.get("segments") or []
     title = clean(title) or title_from_transcript(transcript)
     cards = []
-    if title:
+    if title and "lower-third" in allowed:
         start = 0.35
         if words:
             start = max(0.2, float(words[0].get("s", 0)) + 0.25)
@@ -61,14 +78,30 @@ def build_cards(transcript: dict, duration: float, title: str | None = None) -> 
                       "text": title, "kicker": "वीडियो", "why": "the opening line is spoken"})
 
     number = spoken_number(transcript)
-    if number and duration > 12:
+    if number and duration > 12 and "stat-callout" in allowed:
         start = round(min(max(number["start"], 0.5), max(0.5, duration - 4.5)), 2)
         cards.append({"type": "stat-callout", "start": start,
                       "end": round(min(start + 2.2, duration - 0.6), 2),
                       "text": number["value"], "kicker": clean(number["text"])[:34],
                       "why": f"the speaker says {number['value']}"})
 
-    if title and duration > 8:
+    if "key-claim" in allowed and duration > 14:
+        claim = key_claim(transcript)
+        if claim:
+            start = round(max(0.5, duration * 0.42), 2)
+            cards.append({"type": "key-claim", "start": start,
+                          "end": round(min(duration - 1.2, start + 2.6), 2),
+                          "text": claim, "kicker": "",
+                          "why": "the longest sentence: the key claim, held on screen"})
+
+    if "source-card" in allowed and source and duration > 12:
+        start = round(max(0.5, duration * 0.62), 2)
+        cards.append({"type": "source-card", "start": start,
+                      "end": round(min(duration - 0.8, start + 2.0), 2),
+                      "text": source, "kicker": "",
+                      "why": "the credit of the b-roll on screen is a source"})
+
+    if title and duration > 8 and "end-card" in allowed:
         start = round(max(0.0, duration - 3.1), 2)
         end = round(min(duration - 0.25, start + 2.7), 2)
         cards.append({"type": "end-card", "start": start, "end": end,
@@ -123,6 +156,10 @@ def cards_ass(cards: list, width: int, height: int, font: str) -> str:
         f"1,2,1,5,{margin},{margin},{int(height * 0.12)},1",
         f"Style: NUM,{font},{number_size},&H0000D7FF,&H0000D7FF,&H00101010,&H4D000000,-1,0,0,0,100,100,0,0,"
         f"1,4,2,1,{margin},{margin},{int(height * 0.42)},1",
+        f"Style: KC,{font},{int(height * 0.14)},&H00FFFFFF,&H00FFFFFF,&H00101010,&H73000000,-1,0,0,0,"
+        f"100,100,0,0,4,16,0,5,{margin},{margin},0,1",
+        f"Style: SC,{font},{int(height * 0.030)},&H00E0E0E0,&H00E0E0E0,&H00101010,&H66000000,0,0,0,0,"
+        f"100,100,0,0,4,10,0,1,{margin},{margin},{int(height * 0.10)},1",
         "", "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
@@ -143,6 +180,11 @@ def cards_ass(cards: list, width: int, height: int, font: str) -> str:
             events.append(f"Dialogue: 1,{a},{b},NUM,,0,0,0,,{pop}{text}")
             if kicker:
                 events.append(f"Dialogue: 1,{a},{b},LK,,0,0,0,,{{{bs}fad(200,200)}}{kicker}")
+        elif card["type"] in ("key-claim", "source-card"):
+            style = "KC" if card["type"] == "key-claim" else "SC"
+            grow = (f"{{{bs}fad(160,240){bs}fscx76{bs}fscy76"
+                    f"{bs}t(0,240,{bs}fscx100{bs}fscy100)}}")
+            events.append(f"Dialogue: 1,{a},{b},{style},,0,0,0,,{grow}{text}")
         else:
             grow = f"{{{bs}fad(220,260){bs}fscx92{bs}fscy92{bs}t(0,280,{bs}fscx100{bs}fscy100)}}"
             events.append(f"Dialogue: 1,{a},{b},EC,,0,0,0,,{grow}{text}")

@@ -31,6 +31,21 @@ QUESTIONS = [
         "default": "edit",
     },
     {
+        "id": "video_type",
+        "header": "Type",
+        "question": "Which type of video is this? The type picks a style profile (cut rhythm, captions, grade, mix).",
+        "options": [
+            {"label": "tutorial", "description": "explain and teach: long holds, calm captions"},
+            {"label": "documentary", "description": "observe and report: slow, warm, few cuts"},
+            {"label": "awareness", "description": "name a problem: slow push, hard cuts, B&W beats, one-word captions"},
+            {"label": "motivational", "description": "push the viewer: tight cuts, bold captions"},
+            {"label": "product", "description": "sell a thing: fast, clean, stat cards"},
+            {"label": "news", "description": "report facts: steady pace, source cards"},
+            {"label": "auto", "description": "pick from the format (playbook)", "recommended": True},
+        ],
+        "default": "auto",
+    },
+    {
         "id": "playbook",
         "header": "Format",
         "question": "Which format should the edit follow?",
@@ -139,6 +154,9 @@ PRESETS = {
                 "energy": "cinematic", "audio": "music-bed", "effects": "none"},
     "vlog": {"job": "edit", "playbook": "vlog", "aspect": "9:16", "lang": "hi", "caption_style": "bold-pop",
              "energy": "natural", "audio": "clean", "effects": "none"},
+    "awareness": {"job": "edit", "playbook": "presenter", "aspect": "16:9", "lang": "hi",
+                  "caption_style": "bold-pop", "energy": "tight", "audio": "clean",
+                  "effects": "auto", "video_type": "awareness"},
 }
 
 DEFAULTS_FROM_PROBE = {
@@ -180,6 +198,8 @@ def detected_defaults(probe: dict) -> dict:
         reasons["lang"] = "whisper tiny on the first 30 s"
     if out["job"] == "clip":
         out["playbook"] = "clip-podcast"
+    out.setdefault("video_type", "auto")
+    reasons["video_type"] = "answered by the user, or picked from the playbook"
     return {"answers": out, "reasons": reasons}
 
 

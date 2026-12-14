@@ -1,0 +1,22 @@
+{
+  "name": "accuse",
+  "description": "One word per line, big white word, the spoken word in red: the accusation look",
+  "font": "Inter",
+  "size_pct": 0.075,
+  "bold": -1,
+  "upper": false,
+  "primary": "&H00F0F0F0",
+  "highlight": "&H000000FF",
+  "inactive_alpha": "&H70",
+  "outline": 4,
+  "shadow": 2,
+  "backing": {
+    "colour": "&H66000000",
+    "padding": 10
+  },
+  "pop_ms": 120,
+  "pop_scale": 82,
+  "max_chars": 24,
+  "max_words": 1,
+  "margin_bottom_pct": 0.18
+}

@@ -25,6 +25,8 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, projec
 # start/end zoom, and the pan direction for x/y ("center" stays put).
 PRESETS = {
     "zoom-in": {"start": 1.0, "end": 1.14, "x": "center", "y": "center"},
+    # long-form default: a restrained push, used when a profile asks for a small move
+    "subtle": {"start": 1.0, "end": 1.06, "x": "center", "y": "center"},
     "zoom-out": {"start": 1.14, "end": 1.0, "x": "center", "y": "center"},
     "pan-left": {"start": 1.16, "end": 1.16, "x": "rtl", "y": "center"},
     "pan-right": {"start": 1.16, "end": 1.16, "x": "ltr", "y": "center"},
@@ -147,6 +149,12 @@ def main(argv=None) -> int:
         height = int(out_cfg.get("height") or 1920)
         fps = int(out_cfg.get("fps") or 30)
         preset = args.preset or default_preset(plan)
+        push = (plan.get("motion") or {}).get("push") or []
+        if push and len(push) == 2 and not args.preset and preset != "none":
+            # the profile names the exact push-in; run those numbers, not a lookalike
+            PRESETS["profile-push"] = {"start": float(push[0]), "end": float(push[1]),
+                                       "x": "center", "y": "center"}
+            preset = "profile-push"
         work = work_dir(root, f"p-{path.stem}")
         out_path = Path(args.out) if args.out else work / "camera.mp4"
 

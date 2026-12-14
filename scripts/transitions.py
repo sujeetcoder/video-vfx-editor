@@ -26,18 +26,20 @@ from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffprobe_json, ffmpeg_bin, project_root,  # noqa: E402
                     read_json, record_stage, run_cmd, work_dir, write_json)
 
-# --- the palette: four built-in looks, each picked by what changed at the cut ---
+# --- the palette: every used look MOVES the outgoing shot; no subtle dissolves ---
 TRANSITIONS = {
-    "dissolve": {"xfade": "dissolve", "label": "cross dissolve"},
-    "slide": {"xfade": "slideleft", "label": "smooth slide"},
-    "zoom": {"xfade": "zoomin", "label": "subtle zoom-in"},
-    "light-leak": {"xfade": "fadewhite", "label": "soft light leak"},
+    "slide": {"xfade": "slideleft", "label": "slide: the outgoing shot travels left"},
+    "zoom": {"xfade": "zoomin", "label": "zoom: the outgoing shot pushes in"},
+    "slide-up": {"xfade": "slideup", "label": "slide up: the outgoing shot travels up"},
+    "light-leak": {"xfade": "fadewhite", "label": "soft light flash"},
 }
 
-MIN_LEN, MAX_LEN = 0.20, 0.40      # the gate: 0.2 s .. 0.4 s
+# The gate: a transition must be seen. 0.45-0.6 s, 0.5 s by default.
+MIN_LEN, MAX_LEN = 0.45, 0.60
+TARGET_LEN = 0.50
 SENTENCE_MIN_GAP = 2.5             # never two transitions closer than this
 PHRASE_PAUSE = 0.75                # a silence this long is a phrase break, not a trim
-HANDLE_MIN = 0.20                  # each side needs this much source to blend
+HANDLE_MIN = 0.25                  # each side needs this much source to blend
 LUMA_JUMP = 18.0                   # mean luma change that reads as a light change
 COLOUR_JUMP = 30.0                 # mean RGB distance that reads as a colour change
 FRAMING_CORR = 0.55                # structure correlation below this = framing jump
@@ -48,8 +50,9 @@ SENTENCE_END = ("।", ".", "?", "!", "॥")
 # pure helpers (unit tested)
 # --------------------------------------------------------------------------
 def duration_for(strength: float) -> float:
-    """0.2 s for a small change, up to 0.4 s for a big one, always inside the gate."""
-    length = MIN_LEN + (MAX_LEN - MIN_LEN) * max(0.0, min(1.0, float(strength)))
+    """0.5 s for a topic change, a little more for a big one, always inside the gate."""
+    # 0.5 s by default; a big change may reach 0.6 s; never under 0.45 s
+    length = TARGET_LEN + (MAX_LEN - TARGET_LEN) * 2 * max(0.0, min(0.5, float(strength)))
     return round(min(MAX_LEN, max(MIN_LEN, length)), 3)
 
 
@@ -66,32 +69,28 @@ def choose(kind: str, strength: float, since_previous: float | None) -> dict:
 
 
 REASONS = {
-    "dissolve": "sentence or topic ends here on a steady frame",
-    "slide": "framing jumps: the subject moved across the cut",
+    "slide": "the framing moves across the cut: a slide makes that move visible",
+    "slide-up": "the framing moves across the cut: a slide makes that move visible",
+    "zoom": "a topic ends here: the outgoing shot pushes in through the join",
     "light-leak": "background or light changes across the cut",
-    "zoom": "sentence ends and the framing drifts: a soft zoom carries it",
 }
 
 
 def classify(marks: dict, sentence_break: bool) -> tuple:
     """Return (kind, strength) from the measured difference, or (None, 0).
 
-    Priority follows what a viewer notices first: a light change, then a framing
-    jump, then the sentence. Strength scales the length inside 0.2-0.4 s.
+    Only moving looks are returned: a cross dissolve is too quiet to be seen at
+    this length, so a light or framing change slides and a topic end zooms.
     """
     luma = abs(float(marks.get("luma_delta", 0.0)))
     colour = float(marks.get("colour_delta", 0.0))
     corr = float(marks.get("structure", 1.0))
-    if luma >= LUMA_JUMP or colour >= COLOUR_JUMP:
-        strength = max(luma / (LUMA_JUMP * 2), colour / (COLOUR_JUMP * 2))
-        return "light-leak", strength
     if corr <= FRAMING_CORR:
-        return "slide", (FRAMING_CORR - corr) / FRAMING_CORR
-    if sentence_break and corr > 0.90:
-        return "dissolve", 0.45
+        return "slide", min(1.0, (FRAMING_CORR - corr) / FRAMING_CORR + 0.2)
+    if luma >= LUMA_JUMP or colour >= COLOUR_JUMP:
+        return "slide", max(luma / (LUMA_JUMP * 2), colour / (COLOUR_JUMP * 2))
     if sentence_break:
-        # sentence ends but the frame drifts a little: a soft zoom holds the eye
-        return "zoom", 0.30 + (0.90 - corr) / 0.90
+        return "zoom", 0.5 + max(0.0, 0.90 - corr) / 2
     return None, 0.0
 
 
@@ -302,6 +301,10 @@ def main(argv=None) -> int:
             # a transcript, when one is already on disk, confirms it with punctuation
             brk = pause >= PHRASE_PAUSE or sentence_end_at(words, t)
             kind, strength = classify(marks, brk)
+            # the profile names the look; the measurement only says which cut earns one
+            wanted = str((plan.get("transition") or {}).get("type") or "")
+            if kind and wanted in TRANSITIONS:
+                kind = wanted
             since = (t - prev_at) if prev_at is not None else None
             decision = choose(kind, strength, since)
             reason = decision["reason"]
@@ -346,12 +349,15 @@ def main(argv=None) -> int:
         window = {"black": 0, "frozen": 0, "sampled": 0}
         if not args.dry_run:
             window = probe_transition_windows(out_path, cuts, timeline)
+        used_lengths = [round(float(c["length"]), 3) for c in cuts if c["used"]]
 
         report = {"schema": 1, "source": str(path), "output": str(out_path),
                   "fps": fps, "size": [width, height], "duration_out": round(total, 3),
                   "min_len": MIN_LEN, "max_len": float(args.max_len),
                   "count_used": sum(1 for c in cuts if c["used"]),
                   "count_cuts": len(cuts),
+                  "lengths": used_lengths,
+                  "shortest": round(min(used_lengths), 3) if used_lengths else 0.0,
                   "longest": round(max((c["length"] for c in cuts if c["used"]), default=0.0), 3),
                   "window": window, "cuts": cuts}
         sidecar = work / "transitions.json"
@@ -367,8 +373,11 @@ def main(argv=None) -> int:
                 encoding="utf-8", newline="\n")
 
         run.add_check("transition_count", "pass", report["count_used"], f"{report['count_cuts']} cuts planned")
-        run.add_check("transition_length", "pass" if report["longest"] <= args.max_len else "fail",
-                      report["longest"], f"<= {args.max_len} s")
+        in_band = bool(used_lengths) and all(MIN_LEN - 1e-6 <= x <= args.max_len + 1e-6
+                                             for x in used_lengths)
+        run.add_check("transition_length", "pass" if in_band else "fail",
+                      report["shortest"] if used_lengths else 0.0,
+                      f"every used transition {MIN_LEN}-{args.max_len} s")
         run.add_check("transition_black", "pass" if window["black"] == 0 else "fail",
                       window["black"], "0 black frames in transitions")
         run.add_check("transition_freeze", "pass" if window["frozen"] == 0 else "fail",

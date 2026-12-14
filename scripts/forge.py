@@ -21,16 +21,18 @@ from _paths import (Lock, append_decision, edit_dir, ensure_edit, pid_alive,  # 
                     project_root, read_json, record_stage, save_state, stage_done, write_json)
 
 EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "camera",
-               "broll", "sfx", "caption", "graphics", "audio", "export", "check"]
+               "chroma", "broll", "grade", "sfx", "caption", "graphics", "audio", "export",
+               "check"]
 CLIP_STAGES = ["ingest", "probe", "intake", "asr", "plan", "approve", "clips", "check"]
 
 STAGE_SCRIPT = {
     "ingest": "ingest.py", "probe": "probe.py", "intake": "intake.py", "plan": "plan.py",
     "cut": "cut.py", "transitions": "transitions.py", "scenes": "scenes.py", "asr": "asr.py",
     "sfx": "sfx.py", "caption": "caption.py",
-    "camera": "camera.py", "broll": "broll.py", "assets": "assets.py",
+    "camera": "camera.py", "chroma": "chroma.py", "broll": "broll.py", "assets": "assets.py",
     "audio": "audio.py", "export": "export.py", "check": "check.py", "clips": "clips.py",
     "clipfind": "clipfind.py", "style": "style.py", "graphics": "graphics.py",
+    "grade": "grade.py",
 }
 
 
@@ -58,7 +60,9 @@ def stage_command(state: dict, name: str) -> str:
     if name == "intake":
         return f'{base} --json'
     if name == "plan":
-        return f'{base} "{art.get("probe", "")}"'
+        profile = (state.get("params") or {}).get("profile")
+        extra = f' --profile {profile}' if profile else ""
+        return f'{base} "{art.get("probe", "")}"{extra}'
     if name == "cut":
         return f'{base} "{art.get("ingest", src)}"'
     if name == "transitions":
@@ -68,18 +72,28 @@ def stage_command(state: dict, name: str) -> str:
                 f' --lang {state.get("params", {}).get("lang", "hi")}')
     if name == "camera":
         return f'{base} "{art.get("transitions") or art.get("cut") or art.get("ingest", src)}"'
-    if name == "broll":
+    if name == "chroma":
+        # key the presenter onto the plan's backdrop before any insert covers the shot
         target = (art.get("camera") or art.get("transitions") or art.get("cut")
                   or art.get("ingest", src))
+        return f'{base} "{target}" --from-plan'
+    if name == "broll":
+        target = (art.get("chroma") or art.get("camera") or art.get("transitions")
+                  or art.get("cut") or art.get("ingest", src))
+        return f'{base} "{target}"'
+    if name == "grade":
+        # the grade sits on the picture, under the captions and the graphics
+        target = (art.get("broll") or art.get("chroma") or art.get("camera")
+                  or art.get("transitions") or art.get("cut") or art.get("ingest", src))
         return f'{base} "{target}"'
     if name in ("sfx", "caption"):
         # sfx plans against the newest picture; caption burns into the same file
-        target = (art.get("broll") or art.get("camera") or art.get("transitions")
-                  or art.get("cut") or art.get("ingest", src))
+        target = (art.get("grade") or art.get("broll") or art.get("camera")
+                  or art.get("transitions") or art.get("cut") or art.get("ingest", src))
         return f'{base} design "{target}"' if name == "sfx" else f'{base} "{target}" --burn'
     if name == "graphics":
         # motion cards ride on the captioned picture and come from the transcript
-        target = (art.get("caption") or art.get("broll") or art.get("camera")
+        target = (art.get("caption") or art.get("grade") or art.get("broll") or art.get("camera")
                   or art.get("ingest", src))
         return f'{base} "{target}" --from-transcript'
     if name == "audio":
@@ -245,11 +259,15 @@ def main(argv=None) -> int:
     p_init.add_argument("source")
     p_init.add_argument("--job", default="edit", choices=["edit", "clip"])
     p_init.add_argument("--preset", default=None)
+    p_init.add_argument("--profile", default=None,
+                        help="video type from styles/profiles (tutorial, awareness, ...)")
 
     sub.add_parser("next")
     p_run = sub.add_parser("run")
     p_run.add_argument("--until", default=None)
     p_run.add_argument("--yes", action="store_true")
+    p_run.add_argument("--profile", default=None,
+                       help="video type from styles/profiles, applied by the plan stage")
     sub.add_parser("resume")
     sub.add_parser("status")
     sub.add_parser("handoff")
@@ -275,6 +293,7 @@ def main(argv=None) -> int:
             state["job"] = args.job
             state["source"] = args.source
             state["params"]["preset"] = args.preset
+            state["params"]["profile"] = getattr(args, "profile", None)
             state["stages"] = {}
             state["artifacts"] = {"ingest": args.source}
             save_state(root, state)
@@ -293,6 +312,9 @@ def main(argv=None) -> int:
                     print(cmd_line)
 
         elif cmd == "run":
+            if getattr(args, "profile", None):
+                state.setdefault("params", {})["profile"] = args.profile
+                save_state(root, state)
             final, failure = do_run(state, root, args)
             nxt = next_stage(final)
             rendered = final_output(final)

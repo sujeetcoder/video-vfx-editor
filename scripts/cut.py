@@ -103,12 +103,55 @@ def subtract_cuts(keep, cuts) -> list:
     return out
 
 
-def build_filtergraph(segments, has_audio: bool = True, fade_ms: int = 30, fps: int = 30) -> str:
-    """Deterministic trim/concat graph with 30 ms audio fades at internal joins."""
+def fit_rhythm(segments: list, target: float, punch: dict | None = None) -> tuple:
+    """Split long segments until the shot length matches the profile.
+
+    Returns (segments, punch_indices). A shot split for rhythm (not by silence)
+    gets a punch-in on its second half, so the rhythm is heard as well as seen.
+    This is how a profile's cut_rhythm changes the number of cuts and punch-ins.
+    """
+    if not target or target <= 0:
+        return list(segments), []
+    strength = float((punch or {}).get("strength") or 1.0)
+    every = float((punch or {}).get("every") or 8.0)
+    out, marks, clock = [], [], 0.0
+    for (a, b) in segments:
+        length = b - a
+        if length <= target * 1.6:
+            out.append((round(a, 3), round(b, 3)))
+            clock += length
+            continue
+        pieces = max(2, int(round(length / target)))
+        step = length / pieces
+        for k in range(pieces):
+            s, e = round(a + k * step, 3), round(a + (k + 1) * step, 3)
+            out.append((s, e))
+            if k > 0 and strength > 1.0 and clock - (0 if not marks else 0) >= 0:
+                # a punch on each rhythm join, spaced by the profile's `every`
+                if not marks or (clock - marks[-1][0]) >= every:
+                    marks.append((clock, len(out) - 1, strength))
+            clock += step
+    return out, [m[1] for m in marks]
+
+
+def build_filtergraph(segments, has_audio: bool = True, fade_ms: int = 30, fps: int = 30,
+                      size: tuple | None = None, punch: list | None = None,
+                      punch_strength: float = 1.0) -> str:
+    """Deterministic trim/concat graph with 30 ms audio fades at internal joins.
+
+    A segment listed in `punch` is scaled up and cropped back to the frame: a real
+    punch-in on the rhythm join, not a cut to the same framing.
+    """
     fade = max(fade_ms, 1) / 1000.0
+    punch = set(punch or [])
     parts, pairs = [], []
     for i, (a, b) in enumerate(segments):
-        parts.append(f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,fps={fps}[v{i}]")
+        chain = f"[0:v]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS,fps={fps}"
+        if i in punch and size and punch_strength > 1.0:
+            w, h = int(size[0]), int(size[1])
+            sw, sh = int(w * punch_strength) // 2 * 2, int(h * punch_strength) // 2 * 2
+            chain += (f",scale={sw}:{sh}:flags=bicubic,crop={w}:{h},setsar=1")
+        parts.append(chain + f"[v{i}]")
         if has_audio:
             dur = max(b - a, 0.05)
             chain = f"[0:a]atrim=start={a:.3f}:end={b:.3f},asetpts=PTS-STARTPTS"
@@ -238,21 +281,43 @@ def main(argv=None) -> int:
             segments = sorted(segments, key=lambda s: s[1] - s[0], reverse=True)[: args.max_shots]
             segments = sorted(segments)
 
+        # The profile's cut rhythm decides the shot length, so it changes the cut count.
+        target = float(((cut_cfg.get("rhythm") or 0) and 0) or 0) or 0.0
+        if cut_cfg.get("rhythm"):
+            low, high = [float(x) for x in (cut_cfg.get("target_shot_len") or [2.0, 4.0])[:2]]
+            target = round(min(max(10.0 / float(cut_cfg["rhythm"]), low), high), 3)
+        punch_cfg = cut_cfg.get("punch") or None
+        punch_idx: list = []
+        rhythm_marks: list = []
+        if target and not args.dry_run:
+            before = len(segments)
+            segments, punch_idx = fit_rhythm(segments, target, punch_cfg)
+            rhythm_marks = [{"start": round(a, 3), "end": round(b, 3),
+                             "punch": i in punch_idx} for i, (a, b) in enumerate(segments)]
+            log(f"rhythm {cut_cfg.get('rhythm')} cuts/10s -> shot {target}s: "
+                f"{before} -> {len(segments)} shots, {len(punch_idx)} punch-ins")
+
         out_path = Path(args.out) if args.out else work / "cut.mp4"
         removed = duration - sum(b - a for a, b in segments)
 
-        if len(segments) == 1 and abs(segments[0][1] - duration) < 0.01:
+        size = (int((plan.get("output") or {}).get("width") or 1920),
+                int((plan.get("output") or {}).get("height") or 1080))
+        punch_len = float((punch_cfg or {}).get("strength") or 1.0)
+
+        if len(segments) == 1 and abs(segments[0][1] - duration) < 0.01 and not punch_idx:
             # nothing to cut: still normalise to a clean, faststart mp4
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                    *encoder_args(dev["encoder"], 20), "-c:a", "aac", "-b:a", "192k",
                    "-movflags", "+faststart", str(out_path)]
             run_cmd(cmd, dry_run=args.dry_run, timeout=7200)
-        elif try_lossless(path, segments, out_path, dry_run=args.dry_run):
+        elif not punch_idx and try_lossless(path, segments, out_path, dry_run=args.dry_run):
             log("lossless cut (stream copy)")
-        elif try_lossless_segments(path, segments, out_path, work, dry_run=args.dry_run):
+        elif not punch_idx and try_lossless_segments(path, segments, out_path, work, dry_run=args.dry_run):
             log("lossless multi-segment cut (stream copy)")
         else:
-            graph = build_filtergraph(segments, has_audio, int(cut_cfg.get("fade_ms", 30)), fps)
+            # a punch-in needs new pixels, so this path always re-encodes
+            graph = build_filtergraph(segments, has_audio, int(cut_cfg.get("fade_ms", 30)), fps,
+                                      size=size, punch=punch_idx, punch_strength=punch_len)
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                    "-filter_complex", graph, "-map", "[v]", "-map", "[a]" if has_audio else "[v]",
                    *encoder_args(dev["encoder"], 20), "-c:a", "aac", "-b:a", "192k",
@@ -262,8 +327,14 @@ def main(argv=None) -> int:
             rc, out = run_cmd(cmd, dry_run=args.dry_run, timeout=7200)
 
         sidecar = work / "cut.json"
+        out_dur = sum(b - a for a, b in segments)
+        cuts = max(len(segments) - 1, 0)
         info = {"segments": segments, "removed": round(removed, 2), "duration": round(duration, 3),
-                "output_duration": round(sum(b - a for a, b in segments), 3), "device": dev["resolved"]}
+                "output_duration": round(out_dur, 3), "device": dev["resolved"],
+                "rhythm": {"target_shot_len": target, "shots": len(segments),
+                           "cuts": cuts, "cuts_per_10s": round(cuts / (out_dur / 10.0), 2) if out_dur else 0,
+                           "punch_ins": len(punch_idx), "punch_strength": punch_len,
+                           "marks": rhythm_marks}}
         if not args.dry_run:
             write_json(sidecar, info)
             state = ensure_edit(root)
@@ -271,6 +342,13 @@ def main(argv=None) -> int:
             record_stage(root, state, "cut", out_path, removed_s=info["removed"], segments=len(segments))
         run.add_check("cut_removed", "pass" if removed < duration * 0.9 else "warn",
                       round(removed, 1), "less than 90% of the source")
+        if target:
+            want = float(cut_cfg.get("rhythm"))
+            got = info["rhythm"]["cuts_per_10s"]
+            run.add_check("cut_rhythm", "pass" if abs(got - want) <= max(0.8, want * 0.35) else "warn",
+                          got, f"{want} cuts/10s from the profile")
+        if punch_idx:
+            run.add_check("punch_ins", "pass", len(punch_idx), "rhythm joins with a punch-in")
         run.ok(output=str(out_path), artifacts=[str(out_path), str(sidecar)],
                next_cmd=f'python scripts/asr.py "{out_path}" --lang {plan.get("captions", {}).get("lang", "hi")}')
         if args.dry_run:

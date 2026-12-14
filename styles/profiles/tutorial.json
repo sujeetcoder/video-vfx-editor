@@ -1,0 +1,33 @@
+{
+  "name": "tutorial",
+  "cut_rhythm": 2.2,
+  "shot_len": [
+    4.0,
+    6.5
+  ],
+  "push_in": [
+    1.0,
+    1.04
+  ],
+  "punch_in": {
+    "strength": 1.04,
+    "every": 10.0
+  },
+  "caption_preset": "minimal",
+  "caption_words_per_line": [
+    3,
+    4
+  ],
+  "colour_grade": "none",
+  "graphic_cards": [
+    "lower-third",
+    "end-card"
+  ],
+  "sfx_db": -16.0,
+  "music_db": -20.0,
+  "hero_broll": 0,
+  "bw_beats": 0.0,
+  "silence_before_line": 0.0,
+  "transition": "slide",
+  "min_silence": 0.45
+}

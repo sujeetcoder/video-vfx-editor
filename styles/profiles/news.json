@@ -1,0 +1,34 @@
+{
+  "name": "news",
+  "cut_rhythm": 3.0,
+  "shot_len": [
+    2.5,
+    4.5
+  ],
+  "push_in": [
+    1.0,
+    1.06
+  ],
+  "punch_in": {
+    "strength": 1.05,
+    "every": 7.0
+  },
+  "caption_preset": "shorts-pop",
+  "caption_words_per_line": [
+    2,
+    4
+  ],
+  "colour_grade": "none",
+  "graphic_cards": [
+    "lower-third",
+    "source-card",
+    "end-card"
+  ],
+  "sfx_db": -14.0,
+  "music_db": -22.0,
+  "hero_broll": 0,
+  "bw_beats": 0.0,
+  "silence_before_line": 0.0,
+  "transition": "slide",
+  "min_silence": 0.5
+}

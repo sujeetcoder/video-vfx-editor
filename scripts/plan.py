@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan  # noqa: E402
-from _contract import InvalidInput, add_common, stage  # noqa: E402
+from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (append_decision, ensure_edit, expand_inputs, project_root,  # noqa: E402
                     read_json, record_stage, work_dir, write_json)
 
@@ -55,6 +55,12 @@ MOTION_BY_PLAYBOOK = {
 }
 # Long-form earns fewer, spaced inserts rather than none: 3 is a starting point, not a ceiling.
 BROLL_BY_PLAYBOOK = {"reel": 2, "ad": 2, "vlog": 2, "presenter": 2, "youtube": 3, "tutorial": 3}
+# When nobody names a video type, the playbook is the closest answer.
+PLAYBOOK_PROFILE = {"reel": "motivational", "ad": "product", "vlog": "motivational",
+                    "presenter": "awareness", "youtube": "tutorial", "tutorial": "tutorial",
+                    "podcast": "documentary", "wedding": "documentary", "music": "product",
+                    "clip-stream": "motivational", "clip-podcast": "documentary",
+                    "clip-lecture": "tutorial"}
 
 ASPECT_SIZE = {
     "9:16": (1080, 1920),
@@ -230,6 +236,8 @@ def main(argv=None) -> int:
     parser.add_argument("--job", default=None, choices=["edit", "clip"])
     parser.add_argument("--preset", default=None)
     parser.add_argument("--style", default=None, help="style profile name from styles/")
+    parser.add_argument("--profile", default=None,
+                        help="video type from styles/profiles: tutorial, documentary, awareness, ...")
     parser.add_argument("--set", action="append", default=[])
     args = parser.parse_args(argv)
     root = project_root(args.project)
@@ -277,6 +285,18 @@ def main(argv=None) -> int:
         if args.style:
             plan = apply_style(plan, load_style(root, args.style))
 
+        # The video type comes from --profile, from intake (video_type), or from the
+        # playbook when nobody answered. The profile writes its numbers into the plan.
+        from _profile import apply_profile, load_profile
+
+        profile_name = args.profile or str(answers.get("video_type") or "auto")
+        if profile_name in ("", "auto", "none"):
+            profile_name = PLAYBOOK_PROFILE.get(playbook, "tutorial")
+        plan = apply_profile(plan, load_profile(profile_name))
+        log(f"profile {profile_name}: {plan['cut']['rhythm']} cuts/10s, shot "
+            f"{plan['cut']['target_shot_len']}, captions {plan['captions']['style']}, "
+            f"grade {plan['grade']['mode']}")
+
         key = Path(probe.get("path") or "plan").stem
         work = work_dir(root, f"p-{key}")
         plan_path = work / "plan.json"
@@ -313,9 +333,12 @@ def main(argv=None) -> int:
             write_json(plan_path, plan)
             state = ensure_edit(root)
             state["job"] = plan["job"]
-            state.setdefault("params", {}).update({"job": plan["job"], "playbook": playbook})
-            record_stage(root, state, "plan", plan_path, playbook=playbook)
-            append_decision(root, f"plan edit playbook={playbook} aspect={plan['output']['aspect']} "
+            state.setdefault("params", {}).update({"job": plan["job"], "playbook": playbook,
+                                                   "video_type": profile_name})
+            record_stage(root, state, "plan", plan_path, playbook=playbook,
+                         video_type=profile_name)
+            append_decision(root, f"plan edit playbook={playbook} video_type={profile_name} "
+                                  f"aspect={plan['output']['aspect']} "
                                   f"lang={plan['captions']['lang']}")
         run.ok(output=str(plan_path), artifacts=[str(plan_path)],
                next_cmd=f'python scripts/cut.py "{probe.get("path")}"')

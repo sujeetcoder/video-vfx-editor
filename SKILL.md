@@ -160,12 +160,25 @@ decoder and a word one letter away from a term is repaired after ASR.
 4. caption safe zone, ≤32 chars/line, words per line per style (2–4, or 1 for `kinetic`)
 5. contact sheet generated (`sheet.py`) and actually looked at
 6. platform spec PASS/WARN/FAIL with a fix per FAIL
-7. chroma: matte coverage 65–85 %, white **and** black previews
+7. chroma: matte coverage 65–85 %, white **and** black previews, and **≤2 % of the
+   wall pixels stay green** on the keyed render (a full-size frame grab is kept)
 8. clip gates: hook ≤1.5 s, sentence-aligned start/end, subject inside crop
 9. motion gates: frame-diff energy, no text overflow
 10. style deviation report when a profile is active
-11. transitions: 0.2–0.4 s, count reported, no black and no freeze inside a blend
-12. sound design: at least one effect per 10 s, voice level measured before/after
+11. transitions: **0.45–0.6 s** (0.5 s default), only at topic changes, a moving
+    look (slide / zoom), count reported, no black and no freeze inside a blend
+12. sound design: at least one effect per 10 s, every effect **3 dB or more
+    louder than the old mix and still under the voice** (peak measured against
+    the voice RMS at the same moment), plus the held silence before the key line
+13. b-roll: every insert covers the **whole frame** (≥90 % of the pixels change,
+    no bars), and at most **one hero insert** may use the circular layout
+14. hero layout: the circle mask has a soft, anti-aliased edge
+15. profile: the cut rhythm was applied (cuts/10s within tolerance) and the
+    rhythm joins carry punch-ins; the grade was measured on the render
+16. b-roll relevance: every insert logs the sentence it sits on, the clip title
+    and why it passed; a generic word (people, crowd, city, protest) alone, a clip
+    from another country, or a clip about an event the sentence never names fails
+    the pick. No clip that clears the bar means **no b-roll**, never a wrong one
 
 `check.py` returns FAIL + a fix; **do not** report success when a gate fails.
 
@@ -245,6 +258,26 @@ with `motion=none`, bottom captions, 3 spaced inserts (0 for `podcast`), no
 backdrop unless the source aspect differs, and `--fit contain` still available
 for a talking head that must not be cropped. Nothing in the folder path assumes
 vertical, and `broll`/`camera` are skipped as `none` without shrinking the video.
+
+## 11b. Style profiles (video type as data)
+
+`styles/profiles/<type>.json` holds the numbers for one video type:
+`cut_rhythm`, `shot_len`, `push_in`, `punch_in`, `caption_preset`,
+`caption_words_per_line`, `colour_grade`, `graphic_cards`, `sfx_db`, `music_db`,
+`hero_broll`, `bw_beats`, `silence_before_line`, `transition`, `min_silence`.
+See `styles/profiles/README.md` for every field.
+
+```bash
+python scripts/plan.py probe.json --profile awareness --json
+python scripts/forge.py run --json --profile awareness     # unattended: the key holds the type
+python scripts/intake.py --set video_type=awareness --json # the intake answer
+```
+
+Ask the video type in the question flow (tutorial, documentary, awareness,
+motivational, product, news). One value may be overridden with `--set`.
+The profile is not a label: it changes the shot splitting and punch-ins in
+`cut.py`, the push-in in `camera.py`, the caption preset, the `grade` stage, the
+cards in `graphics.py` and the mix levels in `sfx.py` / `audio.py`.
 
 ## 12. Transitions and sound design
 

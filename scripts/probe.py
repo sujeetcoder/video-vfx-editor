@@ -135,7 +135,9 @@ def quick_detect(path: Path, duration: float, dry_run: bool = False, lang_guess:
                 for x in range(w):
                     if x < 6 or x >= w - 6 or y < 6 or y >= h - 6:
                         border.append(px[y * w + x])
-            greens = [1 for r, g, b in border if g > 90 and g > r * 1.35 and g > b * 1.25]
+            # A painted wall is paler than a cloth screen: a loose ratio still
+            # separates a green wall from a blue hoodie or skin.
+            greens = [1 for r, g, b in border if g > 80 and g > r * 1.12 and g > b * 1.30]
             frac = len(greens) / max(len(border), 1)
             out["green_fraction"] = round(frac, 3)
             out["green_screen"] = frac >= GREEN_HINT
