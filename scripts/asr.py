@@ -57,6 +57,18 @@ HOLE_WORD = 3.0        # a single word this long means the decode lost the audio
 HOLE_GAP = 2.5         # no word for this long inside the file means the same
 WINDOW_S = 20.0        # long files are decoded in windows of this length
 WINDOW_PAD = 1.0       # ...with this much overlap, trimmed at the stitch
+SHORT_GAP = 0.8        # a dropped word often leaves a gap shorter than HOLE_GAP
+SHORT_PROMPT = "ये हिंदी में बोला गया है, शब्द साफ़ हैं।"
+# Pairs the decoder genuinely mixes on this kind of speech: the left form is
+# never a real Hindi word in this context, so the repair is safe.
+CONFUSIONS = {
+    "सिर्क": "सिर्फ", "लाड़ाई": "लड़ाई", "अपसरसाही": "अवसर", "डेषों": "देशों",
+    "खिलाप": "खिलाफ", "सिस्थम": "सिस्टम", "सिस्ठम": "सिस्टम", "सिश्डम": "सिस्टम",
+    "सिस्डम": "सिस्टम", "सिश्ठम": "सिस्टम", "सिष्टम": "सिस्टम", "सिस्टिम": "सिस्टम",
+    "भ्रुषटतंत्र": "भ्रष्ट तंत्र", "पोरे": "पूरे", "जगुरुकता": "जागरूकता",
+    "सातियों": "साथियों", "क्योंकी": "क्योंकि", "पारदर्शन": "पारदर्शन",
+    "वीभाग": "विभाग", "लोकतांत्रिक": "लोकतांत्रिक",
+}
 
 # Audio preparation: cut the room rumble under 80 Hz, then normalise the speech
 # level to the broadcast target. Both are cheap and neither moves a timestamp.
@@ -461,6 +473,84 @@ def holes_in(words: list, total: float) -> list:
     return spans
 
 
+def speech_in(wav: Path, a: float, b: float) -> bool:
+    """True when a span carries speech energy, so a short gap is worth decoding."""
+    if b - a <= 0.05:
+        return False
+    rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-ss", f"{a:.3f}",
+                       "-t", f"{b - a:.3f}", "-i", str(wav), "-af", "volumedetect",
+                       "-f", "null", "-"], timeout=180)
+    found = re.search(r"mean_volume: (-?[\d.]+) dB", out or "")
+    return bool(found) and float(found.group(1)) > -42.0
+
+
+def short_gaps(words: list, total: float, gap: float = SHORT_GAP,
+               longest: float = HOLE_GAP) -> list:
+    """Gaps too short for holes_in but long enough to hide a word or three."""
+    spans, prev = [], 0.0
+    for w in words:
+        s = float(w["s"])
+        if gap <= s - prev < longest:
+            spans.append([prev, s])
+        prev = max(prev, float(w["e"]))
+    return spans
+
+
+def splice_words(result: dict, wav: Path, a: float, b: float, part: dict) -> int:
+    """Put a freshly decoded span back into the transcript, in time order."""
+    fresh = [{**w, "s": round(float(w["s"]) + a, 3), "e": round(float(w["e"]) + a, 3)}
+             for w in part.get("words") or []]
+    if not fresh:
+        return 0
+    keep = [w for w in result["words"]
+            if not (float(w["s"]) >= a - 0.3 and float(w["e"]) <= b + 0.3)]
+    result["words"] = sorted(keep + fresh, key=lambda w: float(w["s"]))
+    return len(fresh)
+
+
+def decode_span(wav: Path, a: float, b: float, lang: str, size: str, plan: dict,
+                prompt: str, profile: str, work: Path) -> dict:
+    """Decode one short span, primed with the vocabulary the speaker actually uses."""
+    from _paths import run_cmd as _run_cmd  # keep the helper list in one place
+    clip = Path(work) / f"span-{int(a * 1000)}.wav"
+    _run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", f"{a:.3f}",
+              "-t", f"{b - a:.3f}", "-i", str(wav), "-ac", "1", "-c:a", "pcm_s16le",
+              str(clip)], timeout=600, check=True)
+    model = load_model(size, plan)
+    settings = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
+    try:
+        return decode(model, clip, lang, prompt, settings)
+    finally:
+        clip.unlink(missing_ok=True)
+
+
+def heal_small_gaps(result: dict, wav: Path, lang: str, size: str, plan: dict,
+                    prompt: str, profile: str, work: Path, total: float) -> list:
+    """Recover words in short gaps and at the very start of the file.
+
+    holes_in only looks at gaps of 2.5 s or more, so a dropped greeting between two
+    words is invisible to it. Each candidate gap is energy-checked first, then
+    decoded on its own with a short Hindi prompt and the speaker's own words.
+    """
+    healed = []
+    spans = short_gaps(result["words"], total)
+    first = float(result["words"][0]["s"]) if result.get("words") else 0.0
+    if first > 0.5:
+        spans.insert(0, [0.0, min(first, 4.0)])
+    for a, b in spans:
+        if b - a < 0.25 or not speech_in(wav, a, b):
+            continue
+        part = decode_span(wav, max(0.0, a - 0.15), min(total, b + 0.15), lang, size, plan,
+                           " ".join(p for p in (SHORT_PROMPT, prompt) if p), profile, work)
+        added = splice_words(result, wav, max(0.0, a - 0.15), min(total, b + 0.15), part)
+        if added:
+            healed.append({"s": round(a, 2), "e": round(b, 2), "words": added})
+            log(f"recovered {added} words at {a:.2f}-{b:.2f}s (short gap)")
+    if healed:
+        result["segments"] = rebuild_segments(result["words"])
+    return healed
+
+
 def heal_holes(result: dict, wav: Path, lang: str, size: str, plan: dict, prompt: str,
                profile: str, work: Path, total: float, rounds: int = 2) -> list:
     """Decode each hole on its own and splice the missing words back in.
@@ -655,7 +745,16 @@ def main(argv=None) -> int:
                                 args.profile, work, total_s)
             if healed:
                 result["healed"] = healed
-        apply_fixes(result, glossary["fixes"])
+            # Second pass vocabulary: the speaker's own frequent words plus the
+            # glossary, used to recover the short gaps and the opening line.
+            vocab = " ".join(p for p in (prompt, result.get("topic_prompt")
+                                        or topic_prompt(result)) if p)
+            small = heal_small_gaps(result, wav, args.lang, args.model, plan, vocab,
+                                    args.profile, work, total_s)
+            if small:
+                result.setdefault("healed", []).extend(small)
+        # The speaker's own fixed spelling wins over the built-in confusion table.
+        apply_fixes(result, {**CONFUSIONS, **(glossary["fixes"] or {})})
         # Snap only to content terms. A fix value such as "मुझे" is one letter from
         # "में", so using fix values as targets rewrites half the sentence.
         result, snapped = correct_terms(result, glossary["terms"])

@@ -95,6 +95,9 @@ def main(argv=None) -> int:
                                    fix="run scripts/asr.py on the cut first")
             plan = read_json((state.get("artifacts") or {}).get("plan"), {}) or {}
             kinds = list((plan.get("graphics") or {}).get("cards") or []) or None
+            if kinds and (state.get("artifacts") or {}).get("textbehind"):
+                # the key claim is already a big text plate behind the presenter
+                kinds = [k for k in kinds if k != "key-claim"] or None
             # a source card needs a real source: the credit of the b-roll on screen
             source = None
             broll_json = Path((state.get("artifacts") or {}).get("broll") or "").with_name("broll.json")

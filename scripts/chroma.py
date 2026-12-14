@@ -293,6 +293,14 @@ def main(argv=None) -> int:
                    "-movflags", "+faststart", str(out_path)]
         rc, out = run_cmd(cmd, timeout=7200)
 
+        # Save the matte itself: textbehind.py puts big text behind the presenter
+        # with this alpha, so no second model is needed.
+        mask_path = work / "presenter-mask.mp4"
+        run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                 "-vf", f"{graph},alphaextract,format=gray", "-an",
+                 *encoder_args(dev["encoder"], 20), "-movflags", "+faststart", str(mask_path)],
+                timeout=3600)
+
         # A full-size frame proves how the edges (hair, shoulder) came out.
         grab = work / "chroma-frame.png"
         run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", "2", "-i", str(out_path),
@@ -312,7 +320,7 @@ def main(argv=None) -> int:
             previews.append(str(prev))
         state = ensure_edit(root)
         record_stage(root, state, "chroma", out_path, similarity=sim, blend=blend)
-        run.ok(output=str(out_path), artifacts=[str(out_path), str(grab), *previews],
+        run.ok(output=str(out_path), artifacts=[str(out_path), str(grab), str(mask_path), *previews],
                next_cmd=f'python scripts/check.py "{out_path}" --json')
         if not args.json:
             print(f"key {key['hex']} sim={sim} blend={blend} coverage={coverage:.0%} -> {out_path}")

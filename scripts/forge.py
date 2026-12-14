@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -21,8 +22,8 @@ from _paths import (Lock, append_decision, edit_dir, ensure_edit, pid_alive,  # 
                     project_root, read_json, record_stage, save_state, stage_done, write_json)
 
 EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "camera",
-               "chroma", "broll", "grade", "sfx", "caption", "graphics", "audio", "export",
-               "check"]
+               "chroma", "broll", "grade", "textbehind", "sfx", "caption", "graphics",
+               "audio", "export", "check"]
 CLIP_STAGES = ["ingest", "probe", "intake", "asr", "plan", "approve", "clips", "check"]
 
 STAGE_SCRIPT = {
@@ -30,10 +31,17 @@ STAGE_SCRIPT = {
     "cut": "cut.py", "transitions": "transitions.py", "scenes": "scenes.py", "asr": "asr.py",
     "sfx": "sfx.py", "caption": "caption.py",
     "camera": "camera.py", "chroma": "chroma.py", "broll": "broll.py", "assets": "assets.py",
+    "textbehind": "textbehind.py",
     "audio": "audio.py", "export": "export.py", "check": "check.py", "clips": "clips.py",
     "clipfind": "clipfind.py", "style": "style.py", "graphics": "graphics.py",
     "grade": "grade.py",
 }
+
+
+def run_stamp(profile: str | None) -> str:
+    """A run id carries the time and the video type, so two profiles never share a folder."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    return f"{stamp}-{profile}" if profile else stamp
 
 
 def stages_for(state: dict) -> list:
@@ -86,19 +94,25 @@ def stage_command(state: dict, name: str) -> str:
         target = (art.get("broll") or art.get("chroma") or art.get("camera")
                   or art.get("transitions") or art.get("cut") or art.get("ingest", src))
         return f'{base} "{target}"'
+    if name == "textbehind":
+        # the big claim text sits on the graded beat, over the keyed presenter
+        target = (art.get("grade") or art.get("broll") or art.get("chroma")
+                  or art.get("camera") or art.get("ingest", src))
+        return f'{base} "{target}" --from-plan'
     if name in ("sfx", "caption"):
         # sfx plans against the newest picture; caption burns into the same file
-        target = (art.get("grade") or art.get("broll") or art.get("camera")
-                  or art.get("transitions") or art.get("cut") or art.get("ingest", src))
+        target = (art.get("textbehind") or art.get("grade") or art.get("broll")
+                  or art.get("camera") or art.get("transitions") or art.get("cut")
+                  or art.get("ingest", src))
         return f'{base} design "{target}"' if name == "sfx" else f'{base} "{target}" --burn'
     if name == "graphics":
         # motion cards ride on the captioned picture and come from the transcript
-        target = (art.get("caption") or art.get("grade") or art.get("broll") or art.get("camera")
-                  or art.get("ingest", src))
+        target = (art.get("caption") or art.get("textbehind") or art.get("grade")
+                  or art.get("broll") or art.get("camera") or art.get("ingest", src))
         return f'{base} "{target}" --from-transcript'
     if name == "audio":
-        target = (art.get("graphics") or art.get("caption") or art.get("transitions")
-                  or art.get("cut") or art.get("ingest", src))
+        target = (art.get("graphics") or art.get("caption") or art.get("textbehind")
+                  or art.get("transitions") or art.get("cut") or art.get("ingest", src))
         return f'{base} "{target}"'
     if name == "export":
         target = (art.get("audio") or art.get("graphics") or art.get("cut")
@@ -296,6 +310,8 @@ def main(argv=None) -> int:
             state["params"]["profile"] = getattr(args, "profile", None)
             state["stages"] = {}
             state["artifacts"] = {"ingest": args.source}
+            state["run_id"] = run_stamp(args.profile)
+            state["errors"] = []
             save_state(root, state)
             append_decision(root, f"init job={args.job} source={args.source} preset={args.preset or '-'}")
             run.ok(output=str(edit_dir(root) / "state.json"),
@@ -312,8 +328,15 @@ def main(argv=None) -> int:
                     print(cmd_line)
 
         elif cmd == "run":
-            if getattr(args, "profile", None):
-                state.setdefault("params", {})["profile"] = args.profile
+            profile_arg = getattr(args, "profile", None)
+            if profile_arg and profile_arg != (state.get("params") or {}).get("profile"):
+                # A new video type is a new run with its own output folder, so the
+                # previous profile's render is never overwritten.
+                state.setdefault("params", {})["profile"] = profile_arg
+                state["run_id"] = run_stamp(profile_arg)
+                state["stages"] = {}
+                state["errors"] = []
+                state["stage"] = "ingest"
                 save_state(root, state)
             final, failure = do_run(state, root, args)
             nxt = next_stage(final)

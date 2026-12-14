@@ -179,6 +179,11 @@ decoder and a word one letter away from a term is repaired after ASR.
     and why it passed; a generic word (people, crowd, city, protest) alone, a clip
     from another country, or a clip about an event the sentence never names fails
     the pick. No clip that clears the bar means **no b-roll**, never a wrong one
+17. b-roll uniqueness: one clip is used once per video; a second sentence with no
+    unique clip keeps the speaker on screen
+18. text behind the presenter: the big claim line sits on the graded beat, under
+    the person's alpha, and a band across the silhouette proves the text shows
+    outside the body and is hidden behind it (a full-size frame is kept)
 
 `check.py` returns FAIL + a fix; **do not** report success when a gate fails.
 

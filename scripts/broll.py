@@ -909,6 +909,7 @@ def main(argv=None) -> int:
 
         inserts, unresolved, rejected = [], [], []
         queries_used = []
+        used_ids: set = set()
         for slot in slots:
             trace: list = []
             asset = resolve({**slot, "hits": [topic] if topic else slot["hits"]},
@@ -918,6 +919,15 @@ def main(argv=None) -> int:
                 unresolved.append({"start": slot["start"], "text": slot["text"], "why": "no asset matched",
                                    "queries": [item["query"] for item in trace if item.get("query")]})
                 continue
+            # One clip once per video: the same desk shot twice reads as a mistake.
+            asset_id = str(asset.get("source") or asset.get("path") or asset.get("title") or "")
+            if asset_id in used_ids:
+                unresolved.append({"start": slot["start"], "text": slot["text"],
+                                   "why": "the only match is a clip this video already uses",
+                                   "clip": asset.get("title")})
+                log(f"skip duplicate clip at {slot['start']:.2f}s: {asset.get('title')}")
+                continue
+            used_ids.add(asset_id)
             if asset.get("kind") == "video":
                 # never ask for more frames than the clip has
                 slot["dur"] = round(min(float(slot["dur"]), float(asset["media"]["duration"])), 3)
@@ -998,7 +1008,7 @@ def main(argv=None) -> int:
                 "hero_count": hero_used,
                 "share": round(share, 4),
                 "inserts": inserts, "skipped": skipped, "unresolved": unresolved,
-                "picks": picks,
+                "picks": picks, "used_ids": sorted(used_ids),
                 "queries": list(dict.fromkeys(queries_used)),
                 "run_queries": list(dict.fromkeys(queries_used)),
                 "rejected": rejected, "rejected_count": len(rejected),
@@ -1038,6 +1048,10 @@ def main(argv=None) -> int:
         vague = [p for p in picks if not p["why"]]
         run.add_check("broll_relevance", "pass" if len(vague) == 0 else "fail", len(picks),
                       "every pick names the sentence idea, no generic or foreign clip")
+        ids = [str(i.get("source") or i.get("path") or i.get("title") or "") for i in inserts]
+        run.add_check("broll_unique", "pass" if len(ids) == len(set(ids)) else "fail",
+                      {"inserts": len(ids), "unique": len(set(ids))},
+                      "no clip used twice in one video")
         run.ok(output=str(out_path), artifacts=[str(out_path), str(manifest), str(credits_json),
                                                str(credits_txt)],
                next_cmd=f'python scripts/caption.py "{out_path}" --burn')
