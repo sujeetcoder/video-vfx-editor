@@ -305,6 +305,23 @@ def caption_gates(state: dict) -> list:
     return checks
 
 
+def textbehind_gates(state: dict) -> list:
+    """The big claim line must sit behind the presenter, proved on the render."""
+    stage = (state.get("stages") or {}).get("textbehind") or {}
+    manifest = stage.get("manifest")
+    if not manifest or not Path(manifest).is_file():
+        return [{"id": "text_behind", "status": "pass", "value": "not planned",
+                 "target": "text behind the presenter when a key-claim card is scheduled"}]
+    data = read_json(manifest, {})
+    proof = data.get("proof") or {}
+    ok = bool(proof.get("ok"))
+    return [{"id": "text_behind", "status": "pass" if ok else "fail",
+             "value": {k: proof.get(k) for k in ("outside_silhouette", "hidden_behind_person",
+                                                 "text_over_person", "over_person_share")},
+             "target": "text pixels show outside the silhouette and not over the person",
+             "fix": None if ok else "check the matte and the text plate in textbehind.json"}]
+
+
 def motion_gates(state: dict) -> list:
     """Motion graphics: at most three, 1.5-3 s each, driven by the transcript."""
     stage = (state.get("stages") or {}).get("graphics") or {}
@@ -425,6 +442,11 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
     add("broll_relevance", not vague, {"picks": len(rel), "unexplained": len(vague)},
         "every insert names the sentence idea: no generic-only or foreign clip",
         "read broll.json: each pick carries its sentence, title and reason")
+    # one clip once per run: the same desk shot twice reads as a mistake
+    ids = [str(i.get("source") or i.get("path") or i.get("title") or "") for i in inserts]
+    add("broll_unique", len(ids) == len(set(ids)), {"inserts": len(ids), "unique": len(set(ids))},
+        "no clip used twice in one video",
+        "read used_ids in broll.json; a repeated clip must be dropped")
     if hero:
         soft = ((hero[0].get("hero") or {}).get("mask_softness") or {})
         size = int((hero[0].get("hero") or {}).get("size") or 0)
@@ -544,6 +566,7 @@ def main(argv=None) -> int:
                                       duration)
             checks += report_gates(state, duration)
             checks += caption_gates(state)
+            checks += textbehind_gates(state)
             checks += motion_gates(state)
             checks += accuracy_gate(state)
             checks += profile_gates(state, plan)
@@ -554,9 +577,11 @@ def main(argv=None) -> int:
             result["checks"] = checks
             reports.append(result)
             if not args.dry_run:
-                report_path = work_dir(root, f"p-{p.stem}") / "check.json"
-                report_path.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n",
-                                       encoding="utf-8")
+                text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+                (work_dir(root, f"p-{p.stem}") / "check.json").write_text(text, encoding="utf-8")
+                # also next to the render: two runs share the same stem and would
+                # otherwise overwrite each other's report
+                Path(p).with_name("check.json").write_text(text, encoding="utf-8")
         if not args.dry_run:
             state = ensure_edit(root)
             record_stage(root, state, "check", reports[0]["path"] if reports else None,
