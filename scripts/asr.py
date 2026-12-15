@@ -59,6 +59,7 @@ WINDOW_S = 20.0        # long files are decoded in windows of this length
 WINDOW_PAD = 1.0       # ...with this much overlap, trimmed at the stitch
 SHORT_GAP = 0.8        # a dropped word often leaves a gap shorter than HOLE_GAP
 LONG_WORD = 1.0        # a single word this slow usually hides a dropped phrase
+HEAL_VERSION = 2       # bump when the healing rules change: the cache then re-decodes
 SHORT_PROMPT = "ये हिंदी में बोला गया है, शब्द साफ़ हैं।"
 # Pairs the decoder genuinely mixes on this kind of speech: the left form is
 # never a real Hindi word in this context, so the repair is safe.
@@ -752,7 +753,8 @@ def main(argv=None) -> int:
             if (cached.get("audio_hash") == digest and cached.get("lang") == args.lang
                     and cached.get("model") == args.model
                     and cached.get("profile", DEFAULT_PROFILE) == args.profile
-                    and cached.get("glossary") == gloss_hash):
+                    and cached.get("glossary") == gloss_hash
+                    and cached.get("heal_version") == HEAL_VERSION):
                 log("using cached transcript")
                 record_stage(root, state, "asr", out_path,
                              words=len(cached.get("words") or []), backend=cached.get("backend", "cache"))
@@ -829,7 +831,8 @@ def main(argv=None) -> int:
         # "में", so using fix values as targets rewrites half the sentence.
         result, snapped = correct_terms(result, glossary["terms"])
         low = [{"w": w["w"], "p": w["p"]} for w in result["words"] if w.get("low")]
-        result.update({"audio_hash": digest, "lang": args.lang, "backend": backend,
+        result.update({"heal_version": HEAL_VERSION,
+                       "audio_hash": digest, "lang": args.lang, "backend": backend,
                        "model": args.model, "profile": args.profile,
                        "device": plan["resolved"], "glossary": gloss_hash,
                        "glossary_terms": len(glossary["terms"]),
