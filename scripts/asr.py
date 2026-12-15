@@ -58,6 +58,7 @@ HOLE_GAP = 2.5         # no word for this long inside the file means the same
 WINDOW_S = 20.0        # long files are decoded in windows of this length
 WINDOW_PAD = 1.0       # ...with this much overlap, trimmed at the stitch
 SHORT_GAP = 0.8        # a dropped word often leaves a gap shorter than HOLE_GAP
+LONG_WORD = 1.0        # a single word this slow usually hides a dropped phrase
 SHORT_PROMPT = "ये हिंदी में बोला गया है, शब्द साफ़ हैं।"
 # Pairs the decoder genuinely mixes on this kind of speech: the left form is
 # never a real Hindi word in this context, so the repair is safe.
@@ -67,7 +68,7 @@ CONFUSIONS = {
     "सिस्डम": "सिस्टम", "सिश्ठम": "सिस्टम", "सिष्टम": "सिस्टम", "सिस्टिम": "सिस्टम",
     "भ्रुषटतंत्र": "भ्रष्ट तंत्र", "पोरे": "पूरे", "जगुरुकता": "जागरूकता",
     "सातियों": "साथियों", "क्योंकी": "क्योंकि", "पारदर्शन": "पारदर्शन",
-    "वीभाग": "विभाग", "लोकतांत्रिक": "लोकतांत्रिक",
+    "वीभाग": "विभाग", "लोकतांत्रिक": "लोकतांत्रिक", "साथियो": "साथियों",
 }
 
 # Audio preparation: cut the room rumble under 80 Hz, then normalise the speech
@@ -131,12 +132,40 @@ def fix_word(word: str, fixes: dict) -> str:
     return f"{lead}{replacement}{trail}" if replacement else core
 
 
+# Two short words the decoder sometimes fuses into one token: 'आ चुका' comes
+# back as 'आचुका'. KEEPING the two words apart is what the confusion pass is for.
+SPLIT_WORDS = {"आचुका": ["आ", "चुका"], "आचाहता": ["आ", "चाहता"],
+               "नहींहै": ["नहीं", "है"], "क्योंकि": ["क्योंकि"]}
+
+
+def split_fused(result: dict) -> list:
+    """Break a fused token into its words, sharing the time span between them."""
+    out, changed = [], []
+    for word in result.get("words") or []:
+        body = str(word.get("w", "")).strip(WORD_EDGE)
+        parts = SPLIT_WORDS.get(body)
+        if not parts or len(parts) < 2:
+            out.append(word)
+            continue
+        s, e = float(word["s"]), float(word["e"])
+        step = (e - s) / len(parts)
+        for i, piece in enumerate(parts):
+            out.append({**word, "w": piece, "s": round(s + i * step, 3),
+                        "e": round(s + (i + 1) * step, 3)})
+        changed.append({"from": word.get("w"), "to": " ".join(parts)})
+    if changed:
+        result["words"] = out
+        result["segments"] = rebuild_segments(result["words"])
+    return changed
+
+
 def apply_fixes(result: dict, fixes: dict) -> dict:
     """Apply the glossary to words and segment text without moving timings."""
-    if not fixes:
-        return result
     for word in result.get("words") or []:
         word["w"] = fix_word(word.get("w", ""), fixes)
+    split_fused(result)
+    if not fixes:
+        return result
     for seg in result.get("segments") or []:
         text = seg.get("text") or ""
         for wrong, right in sorted(fixes.items(), key=lambda kv: -len(kv[0])):
@@ -551,6 +580,43 @@ def heal_small_gaps(result: dict, wav: Path, lang: str, size: str, plan: dict,
     return healed
 
 
+def heal_long_words(result: dict, wav: Path, lang: str, size: str, plan: dict,
+                    prompt: str, profile: str, work: Path, total: float,
+                    longest: float = LONG_WORD) -> list:
+    """Re-decode a word that took far too long to say: it usually hides a lost phrase.
+
+    The speaker says 'वक्त आ चुका नमस्कार साथियों', and one pass hears a single
+    1.4 s 'चाहता'. The span is small enough to decode on its own with the
+    vocabulary prompt, and it comes back as the words that were actually said.
+    """
+    healed = []
+    suspects = [w for w in result.get("words") or []
+                if float(w["e"]) - float(w["s"]) >= longest]
+    for word in suspects:
+        s, e = float(word["s"]), float(word["e"])
+        # A word alone is too little context: decode a few seconds around it and
+        # keep only what lands inside the slow word's own time range.
+        a, b = max(0.0, s - 2.5), min(total, e + 2.5)
+        if b - a < 0.8:
+            continue
+        part = decode_span(wav, a, b, lang, size, plan,
+                           " ".join(p for p in (SHORT_PROMPT, prompt) if p), profile, work)
+        fresh = [{**w, "s": round(float(w["s"]) + a, 3), "e": round(float(w["e"]) + a, 3)}
+                 for w in part.get("words") or []]
+        inside = [w for w in fresh if s - 0.30 <= (w["s"] + w["e"]) / 2 <= e + 0.30]
+        if len(inside) <= 1:
+            continue
+        keep = [w for w in result["words"]
+                if not (abs(float(w["s"]) - s) < 1e-6 and abs(float(w["e"]) - e) < 1e-6)]
+        result["words"] = sorted(keep + inside, key=lambda w: float(w["s"]))
+        healed.append({"s": round(s, 2), "e": round(e, 2), "words": len(inside),
+                       "was": word.get("w")})
+        log(f"split a {e - s:.2f}s word '{word.get('w')}' into {len(inside)} words at {s:.2f}s")
+    if healed:
+        result["segments"] = rebuild_segments(result["words"])
+    return healed
+
+
 def heal_holes(result: dict, wav: Path, lang: str, size: str, plan: dict, prompt: str,
                profile: str, work: Path, total: float, rounds: int = 2) -> list:
     """Decode each hole on its own and splice the missing words back in.
@@ -753,6 +819,10 @@ def main(argv=None) -> int:
                                     args.profile, work, total_s)
             if small:
                 result.setdefault("healed", []).extend(small)
+            slow = heal_long_words(result, wav, args.lang, args.model, plan, vocab,
+                                   args.profile, work, total_s)
+            if slow:
+                result.setdefault("healed", []).extend(slow)
         # The speaker's own fixed spelling wins over the built-in confusion table.
         apply_fixes(result, {**CONFUSIONS, **(glossary["fixes"] or {})})
         # Snap only to content terms. A fix value such as "मुझे" is one letter from
