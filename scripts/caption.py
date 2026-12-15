@@ -241,7 +241,9 @@ def face_boxes(path: Path, times: list, width: int, height: int) -> list:
                 continue
             fh, fw = frame.shape[:2]
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            for (x, y, w, h) in cascade.detectMultiScale(gray, 1.15, 5, minSize=(40, 40)):
+            # 6 neighbours: at 5 the cascade also fires on a hoodie print at the
+            # bottom of the frame, which reads as a face under the captions
+            for (x, y, w, h) in cascade.detectMultiScale(gray, 1.15, 6, minSize=(40, 40)):
                 out.append({"t": round(float(t), 2),
                             "x": int(x * width / fw), "y": int(y * height / fh),
                             "w": int(w * width / fw), "h": int(h * height / fh)})
