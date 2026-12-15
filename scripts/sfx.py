@@ -69,7 +69,10 @@ LOW_GAIN_DB = -16.0
 BASELINE_DB = -14.0          # what the previous mix used, per level
 LOW_BASELINE_DB = -20.0
 MIN_RAISE_DB = 3.0           # the gate: at least 3 dB louder than the old mix
-AUDIBLE_DB = (-13.0, 0.5)    # effect peak vs the DELIVERED voice level at that moment
+# Effect peak vs the DELIVERED voice level at that moment. The top of the band
+# is 0 dB, not +0.5: the same rule says the effect never rises above the voice,
+# so the trim and the gate must agree on where the ceiling is.
+AUDIBLE_DB = (-13.0, 0.0)
 PAUSE_MIN = 1.2          # a pause this long earns a riser
 OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
 
@@ -346,6 +349,32 @@ def voice_reference(voice_wav: Path, source_lufs: float | None, target_lufs: flo
     return round(probe + (float(target_lufs) - float(source_lufs)), 2)
 
 
+def quieter_slot(p: dict, lib: dict, voice_wav: Path, ref, offset, floor_gain: float):
+    """A nearby moment where the voice is low enough for this effect at its floor gain.
+
+    The floor keeps the effect at least MIN_RAISE_DB louder than the old mix, so a
+    loud word may not simply push the gain down: the effect moves a little instead.
+    """
+    wav = lib.get(p["type"])
+    peak = peak_db(Path(wav)) if wav else None
+    if peak is None:
+        return None
+    for step in (0.3, 0.6, 0.9, 1.2, 1.6, 2.0):
+        for sign in (-1, 1):
+            t = round(float(p["time"]) + sign * step, 3)
+            if t < 0.2:
+                continue
+            raw = rms_at(voice_wav, t, window=2.0)
+            if raw is None:
+                continue
+            voice = raw + float(offset) if offset is not None else (ref if ref is not None else raw)
+            for extra in (0.0, 1.0, 2.0, 3.0, 4.0):
+                gain = round(min(0.0, float(floor_gain) + extra), 1)
+                if round(peak + gain, 2) <= round(float(voice), 2):
+                    return t, gain
+    return None
+
+
 def audibility(placements: list, lib: dict, voice_wav: Path,
                voice_ref: float | None = None, offset: float | None = None) -> list:
     """For each effect: its peak against the voice at the same moment.
@@ -524,10 +553,22 @@ def main(argv=None) -> int:
                               if abs(float(q["time"]) - float(row["time"])) < 1e-6), None)
                     if p is None:
                         continue
+                    floor = float(p.get("baseline_db") or BASELINE_DB) + MIN_RAISE_DB
                     want = -6.0 if row["delta_db"] < AUDIBLE_DB[0] else -9.0
                     gain = float(p["gain_db"]) + (want - float(row["delta_db"]))
-                    p["gain_db"] = round(min(0.0, gain), 1)
+                    if gain >= floor:
+                        p["gain_db"] = round(min(0.0, gain), 1)
+                    else:
+                        # going down would fall under the old mix: move the effect
+                        moved = quieter_slot(p, lib, voice_wav, ref, offset, floor)
+                        if moved:
+                            p["time"], p["gain_db"] = moved
+                            log(f"moved {p['type']} to {moved[0]:.2f}s: the voice was too loud at "
+                                f"{row['time']:.2f}s for {MIN_RAISE_DB:.0f} dB above the old mix")
+                        else:
+                            p["gain_db"] = round(min(0.0, max(gain, floor)), 1)
                 aud = audibility(placements, lib, voice_wav, ref, offset)
+            placements.sort(key=lambda p: p["time"])
             out_path = work / "sfx-plan.json"
             if not args.dry_run:
                 write_json(out_path, {"schema": 1, "duration": round(duration, 3),
