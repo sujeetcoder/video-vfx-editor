@@ -47,9 +47,10 @@ def test_skill_under_400_lines():
 
 
 def test_repo_size_and_file_limits():
-    # edit/ is generated output and gitignored; it is not part of the shipped repo
+    # edit/ and node_modules/ are generated output and gitignored; neither is
+    # part of the shipped repo
     files = [p for p in ROOT.rglob("*") if p.is_file() and ".git" not in p.parts
-             and "edit" not in p.parts]
+             and "edit" not in p.parts and "node_modules" not in p.parts]
     assert len(files) < 1000
     total = sum(p.stat().st_size for p in files)
     assert total < 25 * 1024 * 1024
@@ -59,7 +60,7 @@ def test_no_committed_media_or_weights():
     bad = {".mp4", ".mov", ".mkv", ".wav", ".ttf", ".otf", ".onnx", ".pt", ".bin"}
     offenders = [str(p) for p in ROOT.rglob("*")
                  if p.is_file() and p.suffix.lower() in bad and ".git" not in p.parts
-                 and "edit" not in p.parts]
+                 and "edit" not in p.parts and "node_modules" not in p.parts]
     assert offenders == []
 
 
