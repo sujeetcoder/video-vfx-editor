@@ -378,6 +378,64 @@ def motion3d_gate(data: dict) -> dict:
             "fix": None if ok else "re-render the 3D card; check the frames and motion3d/render.mjs"}
 
 
+def bleep_gates(state: dict, path: Path) -> list:
+    """Social-media safe mode: hits, whole-word rule, caption mask, mute proof."""
+    from _bleep import find_hits, load_words, normalize  # noqa: E402 - local helpers
+    from bleep import caption_audit, caption_files_for, measure_bleep  # noqa: E402
+    stage_info = (state.get("stages") or {}).get("bleep") or {}
+    manifest = stage_info.get("manifest")
+    if not manifest or not Path(manifest).is_file():
+        return [{"id": "bleep_hits", "status": "warn", "value": "bleep stage did not run",
+                 "target": "hits on the ASR word timings", "fix": "run scripts/bleep.py"}]
+    data = read_json(Path(manifest), {})
+    wl_file = Path(data.get("wordlist") or "")
+    wl = load_words(wl_file)
+    words_path = data.get("transcript")
+    words = read_json(Path(words_path), {}).get("words", []) if words_path and Path(words_path).is_file() else []
+    fresh_hits, fresh_compounds = find_hits(words, wl)
+    hits = data.get("hits") or []
+    key = lambda h: (int(h.get("index", -1)), normalize(h.get("word", "")),
+                     round(float(h.get("s", 0)), 3), round(float(h.get("e", 0)), 3))
+    equal = sorted(map(key, hits)) == sorted(map(key, fresh_hits))
+    hit_brief = [{"word": h["word"], "masked": h["masked"], "s": h["s"], "e": h["e"],
+                  "mute": h["mute"]} for h in hits]
+    checks = [{"id": "bleep_hits", "status": "pass" if equal else "fail",
+               "value": {"wordlist": data.get("wordlist"), "words_in_list": len(wl),
+                         "count": len(hits), "hits": hit_brief},
+               "target": "bleep hits equal the list words found on the ASR timings",
+               "fix": None if equal else "re-run scripts/bleep.py"}]
+    hit_words = {normalize(h["word"]) for h in hits}
+    leaky = [c for c in (data.get("compounds") or []) if normalize(c["word"]) in hit_words]
+    checks.append({"id": "bleep_inside_word", "status": "pass" if not leaky else "fail",
+                   "value": {"left_alone": [c["word"] for c in (data.get("compounds") or [])],
+                             "wrongly_hit": len(leaky)},
+                   "target": "a list word inside a longer word is never hit",
+                   "fix": None if not leaky else "match whole words only"})
+    files = caption_files_for(state)
+    audit = caption_audit(files, wl, hits)
+    cap_ok = bool(files) and audit["offender_count"] == 0 and len(audit["masked_seen"]) == len(hits)
+    checks.append({"id": "bleep_caption", "status": "pass" if cap_ok else "fail",
+                   "value": {"files": len(files), "offenders": audit["offender_count"],
+                             "masked_seen": audit["masked_seen"],
+                             "examples": [h["masked"] for h in hits]},
+                   "target": "no list word in any caption file; masked form present",
+                   "fix": None if cap_ok else "re-run caption.py with the word list"})
+    if not hits:
+        checks.append({"id": "bleep_muted", "status": "pass", "value": "no hits, nothing muted",
+                       "target": "muted span carries the beep, not the word"})
+        return checks
+    source = data.get("source")
+    if not source or not Path(source).is_file():
+        source = (state.get("artifacts") or {}).get("graphics")
+    measures = measure_bleep(path, source, hits) if source and Path(source).is_file() else []
+    audio_ok = bool(measures) and all(m["ok"] for m in measures)
+    checks.append({"id": "bleep_muted", "status": "pass" if audio_ok else "fail",
+                   "value": measures,
+                   "target": "in the render each muted span holds the beep and not the word",
+                   "fix": None if audio_ok else "check the mute rule and the tin beep in audio.py"})
+    return checks
+
+
 def profile_gates(state: dict, plan: dict) -> list:
     """The profile must change the edit, not only sit in plan.json."""
     out = []
@@ -604,6 +662,7 @@ def main(argv=None) -> int:
             checks += caption_gates(state)
             checks += textbehind_gates(state)
             checks += motion_gates(state)
+            checks += bleep_gates(state, p)
             checks += accuracy_gate(state)
             checks += profile_gates(state, plan)
             for c in checks:

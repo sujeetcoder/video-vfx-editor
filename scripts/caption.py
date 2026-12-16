@@ -376,6 +376,21 @@ def main(argv=None) -> int:
         max_words = int(style.get("max_words") or 4)
         max_chars = min(args.max_chars, int(style.get("max_chars") or 30),
                         chars_per_line(width, font_px))
+        # social-media safe mode: the same word list that bleeps the audio masks
+        # the burned caption (first letter + asterisks); timing is untouched
+        masked_words = 0
+        try:
+            from _bleep import load_words, mask_token, wordlist_path
+            wl = load_words(wordlist_path(root))
+            for w in transcript.get("words", []):
+                shown = mask_token(w.get("w", ""), wl) if wl else None
+                if shown:
+                    w["w"] = shown
+                    masked_words += 1
+        except Exception as exc:  # noqa: BLE001 - a bad word list must not stop the burn
+            log(f"WARN word list not applied to captions: {exc}")
+        if masked_words:
+            log(f"captions: masked {masked_words} list word(s) from the word list")
         words_cfg = cap_cfg.get("words_per_line", [2, max_words])
         lines = chunk_words(transcript.get("words", []), max_chars,
                             min(int(words_cfg[0]), 2), min(int(words_cfg[1]), max_words))
@@ -434,6 +449,7 @@ def main(argv=None) -> int:
                 "font_px": font_px, "max_chars": max_chars, "max_words": max_words,
                 "safe": safe, "face_boxes": faces,
                 "face_overlap_px": overlap_px, "outside_safe": len(outside),
+                "masked_words": masked_words,
                 "animated_lines": animated, "pop_ms": int(style.get("pop_ms") or 150),
                 "highlight": style["highlight"], "primary": style["primary"],
                 "lines": [{"start": float(line[0].get("s", 0)),

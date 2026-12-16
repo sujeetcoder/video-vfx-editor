@@ -22,14 +22,14 @@ from _paths import (Lock, append_decision, edit_dir, ensure_edit, pid_alive,  # 
                     project_root, read_json, record_stage, save_state, stage_done, write_json)
 
 EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "camera",
-               "chroma", "broll", "grade", "textbehind", "sfx", "caption", "graphics",
+               "chroma", "broll", "grade", "textbehind", "sfx", "bleep", "caption", "graphics",
                "audio", "export", "check"]
 CLIP_STAGES = ["ingest", "probe", "intake", "asr", "plan", "approve", "clips", "check"]
 
 STAGE_SCRIPT = {
     "ingest": "ingest.py", "probe": "probe.py", "intake": "intake.py", "plan": "plan.py",
     "cut": "cut.py", "transitions": "transitions.py", "scenes": "scenes.py", "asr": "asr.py",
-    "sfx": "sfx.py", "caption": "caption.py",
+    "sfx": "sfx.py", "caption": "caption.py", "bleep": "bleep.py",
     "camera": "camera.py", "chroma": "chroma.py", "broll": "broll.py", "assets": "assets.py",
     "textbehind": "textbehind.py",
     "audio": "audio.py", "export": "export.py", "check": "check.py", "clips": "clips.py",
@@ -99,12 +99,15 @@ def stage_command(state: dict, name: str) -> str:
         target = (art.get("grade") or art.get("broll") or art.get("chroma")
                   or art.get("camera") or art.get("ingest", src))
         return f'{base} "{target}" --from-plan'
-    if name in ("sfx", "caption"):
-        # sfx plans against the newest picture; caption burns into the same file
+    if name in ("sfx", "caption", "bleep"):
+        # sfx plans against the newest picture; bleep plans on the ASR words;
+        # caption burns into the same file and masks the list words
         target = (art.get("textbehind") or art.get("grade") or art.get("broll")
                   or art.get("camera") or art.get("transitions") or art.get("cut")
                   or art.get("ingest", src))
-        return f'{base} design "{target}"' if name == "sfx" else f'{base} "{target}" --burn'
+        if name == "sfx":
+            return f'{base} design "{target}"'
+        return f'{base} "{target}" --burn' if name == "caption" else f'{base} "{target}"'
     if name == "graphics":
         # motion cards ride on the captioned picture and come from the transcript
         target = (art.get("caption") or art.get("textbehind") or art.get("grade")

@@ -1,0 +1,76 @@
+# Social-media safe mode: words that get bleeped in the audio and masked in captions.
+#
+# One word per line. A line that starts with # is a comment, blank lines are ignored.
+# Add a word: put it on its own line. Remove a word: delete its line (or add # in front).
+# Inflected forms (murdered, rapist, fucking) must be listed on their own line:
+# "murderer" and "sexism" stay clean because "murder" and "sex" are whole words only.
+# Matching is WHOLE WORD only, after punctuation is stripped and the letters are
+# lowercased, so "मर्डरवादी" or "sexism" never matches "मर्डर" or "sex".
+# The same list is used for the audio bleep and for the caption mask.
+# Edit this file, then run the edit again. No code change is needed.
+
+# --- Hindi (Devanagari) ---
+बलात्कार
+अबलात्कार
+हत्या
+मर्डर
+सेक्स
+अश्लील
+पोर्न
+गाली
+गालियां
+भोसड़ी
+भोसडी
+चूतिया
+लौड़ा
+लंड
+रंडी
+कुतिया
+हरामी
+कमीना
+साला
+वेश्या
+छिनाल
+
+# --- Roman Hindi ---
+balatkar
+hatya
+murder
+sex
+porn
+gaali
+gaaliyan
+bhosdi
+bhosdike
+chutiya
+chutya
+lauda
+lawda
+lund
+randi
+kutiya
+harami
+kameena
+saala
+veshya
+chhinal
+
+# --- English ---
+rape
+raped
+rapist
+sex
+porn
+fuck
+motherfucker
+shit
+bitch
+bastard
+asshole
+whore
+slut
+dick
+cock
+pussy
+nigger
+cunt

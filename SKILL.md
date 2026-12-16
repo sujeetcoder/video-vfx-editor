@@ -191,6 +191,12 @@ decoder and a word one letter away from a term is repaired after ASR.
     FFmpeg; a flat ASS card never shows at the same time. No renderer on the
     machine means one log line and the old flat cards still run
 
+20. social-media safe mode: the word list (`styles/wordlist/badwords.txt`, plain
+    text the user edits) is matched whole-word only on the ASR timings; each hit
+    is muted for its span plus 0.05 s slack with a soft tin beep at voice level,
+    the same word is masked in the caption file and on screen, and no list word
+    stays in any caption file. No hit means nothing is muted and the gates pass
+
 `check.py` returns FAIL + a fix; **do not** report success when a gate fails.
 
 ## 8. Style learning

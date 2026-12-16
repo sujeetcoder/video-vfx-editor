@@ -102,6 +102,24 @@ The command is `node motion3d/test_scene.mjs [outdir]`; the frames and
 `marker.json` land in `edit/work/motion3d/test`. Without the packages the
 graphics stage logs one line and keeps the old flat ASS cards.
 
+## Social-media safe mode (bleep + caption mask)
+
+The word list is plain text: **`styles/wordlist/badwords.txt`**. One word per
+line; a line that starts with `#` is a comment. It ships with Hindi
+(Devanagari), Roman Hindi and English words. Add a word on its own line or
+delete a line, then run the edit again: no code change is needed.
+
+The `bleep` stage matches whole words only on the word-level ASR timings, so a
+word that merely contains a list word (`sexism`, `मर्डरवादी`) is never touched.
+Each hit is muted for the word's own span plus 0.05 s on each side in the audio
+mix, with a soft tin tone at about the voice level in the same place. The same
+word is masked in the burned caption as first letter plus asterisks
+(`m*****`, `ब*******`); caption timing and animation stay as they were.
+`python scripts/bleep.py --self-test --json` builds a throwaway TTS clip and
+proves the whole chain on it. The hits and the word list path are printed in
+the run report (`bleep_hits`, `bleep_inside_word`, `bleep_caption`,
+`bleep_muted`).
+
 ## Honesty notes
 
 - Clip scores measure hook, pace and self-containedness — **not virality**.

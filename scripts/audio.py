@@ -185,19 +185,36 @@ def main(argv=None) -> int:
             if not args.dry_run:
                 bed_db = bed_gain(bed, target, bed_db)
             log(f"bed gain {bed_db:+.1f} dB ({want_bed:.0f} dB under the {target:.0f} LUFS voice)")
-        # a hard silence before the key line, written by the sfx planner
+        # social-media safe mode: mute each list word's span on the voice and
+        # mix a soft tin beep there at about the voice level (plan: bleep.json)
+        bleep_plan = Path((state.get("artifacts") or {}).get("bleep") or work_dir(root, "bleep") / "bleep.json")
+        bleep_data = read_json(bleep_plan, {}) if bleep_plan.is_file() else {}
+        bleep_items = []
+        for hit in bleep_data.get("hits") or []:
+            b = hit.get("beep") or {}
+            if b.get("file") and Path(b["file"]).is_file():
+                bleep_items.append({"type": "tin", "time": float(b["at"]),
+                                    "gain_db": float(b["gain_db"]), "path": b["file"],
+                                    "reason": f"bleep word {hit.get('masked')}"})
+        mutes = [h for h in (bleep_data.get("hits") or []) if h.get("mute")]
+        rules = [f"volume=enable='between(t,{float(s['start']):.3f},{float(s['end']):.3f})':volume=0"
+                 for s in silences]
+        rules += [f"volume=enable='between(t,{float(h['mute'][0]):.3f},{float(h['mute'][1]):.3f})':volume=0"
+                  for h in mutes]
+        if rules:
+            chain2 = chain2 + "," + ",".join(rules)
         if silences:
-            rules = ",".join(f"volume=enable='between(t,{float(s['start']):.3f},{float(s['end']):.3f})':volume=0"
-                             for s in silences)
-            chain2 = chain2 + "," + rules
             log(f"silence before the key line: {len(silences)} window(s)")
-        if music or sfx_plan:
-            graph = extras_graph(chain2, sfx_plan, tp_lin, bed_db, music=bool(music))
+        if mutes:
+            log(f"bleep: muted {len(mutes)} word span(s), {len(bleep_items)} tin beep(s) mixed")
+        mix_items = sfx_plan + bleep_items
+        if music or mix_items:
+            graph = extras_graph(chain2, mix_items, tp_lin, bed_db, music=bool(music))
             extra = []
             if music:
                 extra += ["-stream_loop", "-1", "-i", str(bed)]
-            for p in sfx_plan:
-                extra += ["-i", str(lib_dir / f"{p['type']}.wav")]
+            for p in mix_items:
+                extra += ["-i", str(p.get("path") or (lib_dir / f"{p['type']}.wav"))]
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path), *extra,
                    "-filter_complex", graph, "-map", "0:v?", "-map", "[a]",
                    "-c:v", "copy", "-c:a", "pcm_s24le", "-ar", "48000",
@@ -211,7 +228,8 @@ def main(argv=None) -> int:
 
         if not args.dry_run:
             state = ensure_edit(root)
-            record_stage(root, state, "audio", out_path, target_lufs=target, sfx=len(sfx_plan))
+            record_stage(root, state, "audio", out_path, target_lufs=target, sfx=len(sfx_plan),
+                         bleeps=len(bleep_items))
         heard = None if args.dry_run else measure_lufs(out_path)
         on_target = heard is not None and abs(heard - target) <= 1.0
         run.add_check("loudness_target", "pass" if on_target else "warn",
