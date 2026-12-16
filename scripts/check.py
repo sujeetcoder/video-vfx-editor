@@ -339,7 +339,43 @@ def motion_gates(state: dict) -> list:
             {"id": "motion_length", "status": "pass" if inside else "fail", "value": durations,
              "target": "each 1.5-3 s", "fix": None if inside else "clamp the card length"},
             {"id": "motion_from_transcript", "status": "pass" if data.get("driven_by") else "warn",
-             "value": data.get("driven_by") or "fixed times", "target": "asr transcript"}]
+             "value": data.get("driven_by") or "fixed times", "target": "asr transcript"},
+            motion3d_gate(data)]
+
+
+def motion3d_gate(data: dict) -> dict:
+    """Every 3D card must prove a real local three.js render, visible and safe."""
+    from _motion3d import frame_path, frame_stats  # noqa: E402 - only the gate needs cv2
+    cards = data.get("cards_3d") or []
+    renderer_state = data.get("renderer") or "unavailable"
+    target = ("each 3D card has a three.js marker, a visible frame with alpha, "
+              "inside the safe area")
+    if not cards:
+        return {"id": "motion_3d", "status": "warn",
+                "value": ("skipped: renderer not available, flat cards used"
+                          if renderer_state == "unavailable" else "no 3D card scheduled"),
+                "target": target}
+    items, ok = [], True
+    for card in cards:
+        marker = card.get("marker")
+        marker_path = Path(marker) if marker else None
+        info = read_json(marker_path, {}) if marker_path and marker_path.is_file() else {}
+        rendered = bool(info) and str(info.get("engine", "")).startswith("three.js")             and info.get("scene") == card.get("scene") and int(info.get("frames") or 0) > 0
+        w, h = int(info.get("width") or 1920), int(info.get("height") or 1080)
+        safe = {"top": int(h * 0.08), "bottom": int(h * 0.08), "side": int(w * 0.06)}
+        png = frame_path(Path(card.get("frames_dir") or ""), info) if rendered else None
+        stats = frame_stats(png, safe) if png else {"ok": False, "reason": "no frame"}
+        good = bool(rendered and stats.get("ok"))
+        ok = ok and good
+        items.append({"type": card.get("type"), "scene": info.get("scene") if info else None,
+                      "frames": info.get("frames"), "render_ms": info.get("render_ms"),
+                      "alpha_px": stats.get("alpha_px"), "coverage": stats.get("coverage"),
+                      "visible": stats.get("visible"), "inside_safe": stats.get("inside_safe"),
+                      "reason": stats.get("reason"), "ok": good})
+    return {"id": "motion_3d", "status": "pass" if ok else "fail",
+            "value": {"count": len(cards), "renderer": renderer_state, "cards": items},
+            "target": target,
+            "fix": None if ok else "re-render the 3D card; check the frames and motion3d/render.mjs"}
 
 
 def profile_gates(state: dict, plan: dict) -> list:

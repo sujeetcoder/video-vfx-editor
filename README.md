@@ -80,11 +80,27 @@ CUDA and Apple MPS are used when present, CPU otherwise.
 SKILL.md          the agent-facing core loop
 INSTALL.md        install instructions written for an agent
 scripts/          one script per stage, every one speaks --json
+motion3d/         local three.js renderer for 3D motion graphics (Node)
 references/       deep notes + 11 playbooks
 install/          check-first installer, doctor, updater, paste file
 evals/            task suite and recovery tests
 tests/            pytest for pure logic and golden filtergraphs
 ```
+
+## 3D motion graphics
+
+Cards are drawn in 3D with three.js on a local headless WebGL context
+(`webgl-raub` + `glfw-raub`, an invisible window) and composited with FFmpeg.
+Install the Node packages once with `npm ci` (Node 22+). Rerun the 3 s test
+scene alone; it exits non-zero if a frame is missing, has no alpha or is blank:
+
+```
+npm run test-scene
+```
+
+The command is `node motion3d/test_scene.mjs [outdir]`; the frames and
+`marker.json` land in `edit/work/motion3d/test`. Without the packages the
+graphics stage logs one line and keeps the old flat ASS cards.
 
 ## Honesty notes
 

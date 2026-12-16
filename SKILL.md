@@ -185,6 +185,12 @@ decoder and a word one letter away from a term is repaired after ASR.
     the person's alpha, and a band across the silhouette proves the text shows
     outside the body and is hidden behind it (a full-size frame is kept)
 
+19. 3D motion graphics: every card that is not a lower third is rendered locally
+    with three.js (`motion3d/render.mjs`), proved by its `marker.json`, a
+    non-blank RGBA frame inside the safe area, and laid over the picture with
+    FFmpeg; a flat ASS card never shows at the same time. No renderer on the
+    machine means one log line and the old flat cards still run
+
 `check.py` returns FAIL + a fix; **do not** report success when a gate fails.
 
 ## 8. Style learning

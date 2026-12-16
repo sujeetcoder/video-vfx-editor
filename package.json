@@ -1,0 +1,30 @@
+{
+  "name": "video-vfx-editor",
+  "version": "1.0.0",
+  "description": "Local video editing and clipping with FFmpeg, Python and Node: silence cuts, Hindi captions, chroma key, 9:16 reframe, style profiles, and 3D motion graphics drawn with three.js on a headless WebGL context.",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test-scene": "node motion3d/test_scene.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sujeetcoder/video-vfx-editor.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/sujeetcoder/video-vfx-editor/issues"
+  },
+  "homepage": "https://github.com/sujeetcoder/video-vfx-editor#readme",
+  "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "glfw-raub": "^6.4.0",
+    "three": "^0.162.0",
+    "webgl-raub": "^5.3.0"
+  }
+}

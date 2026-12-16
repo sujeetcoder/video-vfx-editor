@@ -13,7 +13,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan, encoder_args, fonts_dir  # noqa: E402
-from _contract import InvalidInput, add_common, stage  # noqa: E402
+from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, filter_path,  # noqa: E402
                     project_root, read_json, record_stage, run_cmd, work_dir, write_json)
 
@@ -113,18 +113,63 @@ def main(argv=None) -> int:
             font = ("Noto Sans Devanagari"
                     if any("\u0900" <= ch <= "\u097f" for ch in "".join(c["text"] for c in cards))
                     else "Inter")
+            from _motion3d import pick_3d, render_card, renderer, overlay_chain  # noqa: E402
+            flat, big = pick_3d(cards)
+            three_d = []
+            if big and not args.dry_run and renderer(root):
+                frames_root = work / "motion3d"
+                for i, card in enumerate(big):
+                    card_dir = frames_root / f"{i + 1}-{card['type']}"
+                    try:
+                        marker = render_card(root, card, card_dir, fonts=fonts_dir(root),
+                                             width=width, height=height, fps=30)
+                        three_d.append({"card": card, "frames_dir": str(card_dir), "marker": marker})
+                        log(f"motion3d: rendered {card['type']} in {marker.get('render_ms')} ms, "
+                            f"{marker.get('frames')} frames")
+                    except Exception as exc:  # noqa: BLE001 - a failed render keeps the flat card
+                        log(f"WARN motion3d: {card['type']} fell back to a flat card: {exc}")
+                        flat.append(card)
+                flat.sort(key=lambda c: c["start"])
+            elif big:
+                # no node, no renderer script or no local packages: the run keeps going
+                log("motion3d: renderer not available (node, motion3d/render.mjs or node_modules "
+                    "missing) - skipped, flat cards only")
+                flat = list(cards)
+                big = []
             card_ass = work / "motion-cards.ass"
-            card_ass.write_text(cards_ass(cards, width, height, font), encoding="utf-8", newline="\n")
+            card_ass.write_text(cards_ass(flat, width, height, font) if flat else "",
+                                encoding="utf-8", newline="\n")
             manifest = work / "graphics.json"
-            write_json(manifest, {"cards": cards, "count": len(cards), "font": font,
-                                  "width": width, "height": height, "duration": duration,
-                                  "ass": str(card_ass), "source": str(path),
-                                  "driven_by": "asr transcript"})
+            write_json(manifest, {
+                "cards": cards, "count": len(cards), "font": font,
+                "width": width, "height": height, "duration": duration,
+                "ass": str(card_ass) if flat else None, "source": str(path),
+                "driven_by": "asr transcript",
+                "flat_cards": [c["type"] for c in flat],
+                "cards_3d": [{"type": d["card"]["type"], "scene": d["card"]["type"],
+                              "start": d["card"]["start"], "end": d["card"]["end"],
+                              "marker": d["marker"].get("marker"),
+                              "frames_dir": d["frames_dir"], "frames": d["marker"].get("frames"),
+                              "fps": d["marker"].get("fps"),
+                              "width": d["marker"].get("width"), "height": d["marker"].get("height"),
+                              "engine": d["marker"].get("engine"),
+                              "revision": d["marker"].get("revision"),
+                              "render_ms": d["marker"].get("render_ms")} for d in three_d],
+                "renderer": (f"three.js {three_d[0]['marker'].get('revision')}" if three_d
+                             else "unavailable"),
+            })
             out_path = Path(args.out) if args.out else work / "graphics.mp4"
-            vf = f"subtitles={filter_path(card_ass)}:fontsdir={filter_path(fonts_dir(root))}"
-            cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
-                   "-vf", vf, *encoder_args(dev["encoder"], 20),
-                   "-c:a", "copy", "-movflags", "+faststart", str(out_path)]
+            subs = f"subtitles={filter_path(card_ass)}:fontsdir={filter_path(fonts_dir(root))}"
+            cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path)]
+            if three_d:
+                inputs, graph, label = overlay_chain(three_d, base=("v0" if flat else "0:v"))
+                parts = ([f"[0:v]{subs}[v0]"] if flat else []) + [graph]
+                cmd += inputs + ["-filter_complex", ";".join(parts), "-map", f"[{label}]", "-map", "0:a?",
+                                 *encoder_args(dev["encoder"], 20), "-c:a", "copy",
+                                 "-movflags", "+faststart", str(out_path)]
+            else:
+                cmd += ["-vf", subs, *encoder_args(dev["encoder"], 20),
+                        "-c:a", "copy", "-movflags", "+faststart", str(out_path)]
             run_cmd(cmd, dry_run=args.dry_run, timeout=7200, check=not args.dry_run)
             if not args.dry_run:
                 record_stage(root, state, "graphics", out_path, cards=len(cards),
@@ -134,10 +179,15 @@ def main(argv=None) -> int:
                           "1 to 3 cards")
             run.add_check("motion_length", "pass" if all(1.4 <= d <= 3.1 for d in durations)
                           else "fail", durations, "each 1.5-3 s")
+            run.add_check("motion_3d", "pass" if three_d else "warn",
+                          [f"{d['card']['type']} {d['marker'].get('render_ms')}ms" for d in three_d]
+                          or "renderer not available, flat cards only",
+                          "each 3D card rendered locally with three.js")
             run.ok(output=str(out_path), artifacts=[str(out_path), str(card_ass), str(manifest)],
                    next_cmd=f'python scripts/audio.py "{out_path}" --json')
             if not args.json:
-                print(f"motion cards: {[(c['type'], c['start']) for c in cards]} -> {out_path}")
+                print(f"motion cards: {[(c['type'], c['start']) for c in cards]} "
+                      f"3D: {[d['card']['type'] for d in three_d]} -> {out_path}")
             return 0
 
         if args.lower_third:
