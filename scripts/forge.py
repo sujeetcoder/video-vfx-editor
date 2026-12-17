@@ -22,14 +22,15 @@ from _paths import (Lock, append_decision, edit_dir, ensure_edit, pid_alive,  # 
                     project_root, read_json, record_stage, save_state, stage_done, write_json)
 
 EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "camera",
-               "chroma", "broll", "grade", "textbehind", "sfx", "bleep", "caption", "graphics",
-               "audio", "export", "check"]
+               "chroma", "broll", "grade", "textbehind", "sfx", "captions", "review", "bleep",
+               "caption", "graphics", "audio", "export", "check"]
 CLIP_STAGES = ["ingest", "probe", "intake", "asr", "plan", "approve", "clips", "check"]
 
 STAGE_SCRIPT = {
     "ingest": "ingest.py", "probe": "probe.py", "intake": "intake.py", "plan": "plan.py",
     "cut": "cut.py", "transitions": "transitions.py", "scenes": "scenes.py", "asr": "asr.py",
     "sfx": "sfx.py", "caption": "caption.py", "bleep": "bleep.py",
+    "captions": "review.py", "review": "review.py",
     "camera": "camera.py", "chroma": "chroma.py", "broll": "broll.py", "assets": "assets.py",
     "textbehind": "textbehind.py",
     "audio": "audio.py", "export": "export.py", "check": "check.py", "clips": "clips.py",
@@ -99,6 +100,12 @@ def stage_command(state: dict, name: str) -> str:
         target = (art.get("grade") or art.get("broll") or art.get("chroma")
                   or art.get("camera") or art.get("ingest", src))
         return f'{base} "{target}" --from-plan'
+    if name == "captions":
+        # the caption review file he edits before anything is burned
+        return f"{base} --build"
+    if name == "review":
+        # apply his edited review text and rebuild the word timings
+        return f"{base} --apply"
     if name in ("sfx", "caption", "bleep"):
         # sfx plans against the newest picture; bleep plans on the ASR words;
         # caption burns into the same file and masks the list words
@@ -285,6 +292,9 @@ def main(argv=None) -> int:
     p_run.add_argument("--yes", action="store_true")
     p_run.add_argument("--profile", default=None,
                        help="video type from styles/profiles, applied by the plan stage")
+    p_caps = sub.add_parser("captions", help="run up to the caption review file, then stop")
+    p_caps.add_argument("--profile", default=None, help="video type from styles/profiles")
+    sub.add_parser("render", help="continue from the reviewed captions to the final video")
     sub.add_parser("resume")
     sub.add_parser("status")
     sub.add_parser("handoff")
@@ -365,6 +375,48 @@ def main(argv=None) -> int:
                 for s in stages_for(state):
                     mark = "x" if stage_done(state, s) else " "
                     print(f"  [{mark}] {s}")
+
+        elif cmd == "captions":
+            profile_arg = getattr(args, "profile", None)
+            if profile_arg and profile_arg != (state.get("params") or {}).get("profile"):
+                state.setdefault("params", {})["profile"] = profile_arg
+                state["run_id"] = run_stamp(profile_arg)
+                state["stages"] = {}
+                state["errors"] = []
+                state["stage"] = "ingest"
+                save_state(root, state)
+            step = argparse.Namespace(until="captions", dry_run=getattr(args, "dry_run", False),
+                                      device=getattr(args, "device", None))
+            final, failure = do_run(state, root, step)
+            review_path = (final.get("artifacts") or {}).get("captions")
+            run.ok(output=review_path or str(edit_dir(root) / "state.json"),
+                   artifacts=[review_path] if review_path else [],
+                   next_cmd="python scripts/forge.py render --json")
+            if not args.json:
+                print(f"caption review file: {review_path}")
+                print("edit it in Notepad, save, then run: python scripts/forge.py render --json")
+            if failure:
+                exc_cls = KIND_MAP.get(failure.get("kind", ""), SkillError)
+                run.fail(exc_cls(f"{failure.get('stage')}: {failure.get('detail')}",
+                                 fix=failure.get("fix"), doc=failure.get("doc")))
+
+        elif cmd == "render":
+            review_path = (state.get("artifacts") or {}).get("captions")
+            if not review_path or not Path(review_path).is_file():
+                raise InvalidInput("no caption review file yet",
+                                   fix="run: python scripts/forge.py captions --json")
+            step = argparse.Namespace(until=None, dry_run=getattr(args, "dry_run", False),
+                                      device=getattr(args, "device", None))
+            final, failure = do_run(state, root, step)
+            rendered = final_output(final)
+            nxt = next_stage(final)
+            run.ok(output=str(edit_dir(root) / "state.json"),
+                   artifacts=[rendered] if rendered else [],
+                   next_cmd=stage_command(final, nxt) if nxt else None)
+            if failure:
+                exc_cls = KIND_MAP.get(failure.get("kind", ""), SkillError)
+                run.fail(exc_cls(f"{failure.get('stage')}: {failure.get('detail')}",
+                                 fix=failure.get("fix"), doc=failure.get("doc")))
 
         elif cmd in ("resume", "handoff"):
             text = brief(state, root)

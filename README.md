@@ -102,6 +102,34 @@ The command is `node motion3d/test_scene.mjs [outdir]`; the frames and
 `marker.json` land in `edit/work/motion3d/test`. Without the packages the
 graphics stage logs one line and keeps the old flat ASS cards.
 
+## Caption review before render
+
+The run can stop after the captions exist, so the text can be fixed by hand
+before anything is burned or rendered:
+
+```
+python scripts/forge.py captions --json    # run up to the caption review file, then stop
+python scripts/forge.py render --json      # continue from the edited review to the final video
+```
+
+The review file is plain UTF-8 text he edits in Notepad:
+`edit/work/review/captions.txt`. One caption line per row, times in
+`HH:MM:SS,mmm`:
+
+```
+00:00:00,000 --> 00:00:00,520 | MACHINE
+```
+
+Type over a word to fix it, change a time to retime the line, or clear the
+text after the `|` to drop the line. Lines that start with `#` are comments.
+Devanagari stays readable. A bad or malformed time stops `render` with the
+line number and the fix; a changed word count spreads the words evenly over
+that line's own start and end (a spelling fix keeps the word times), and every
+change or dropped line is listed in the run output. `render` rebuilds
+`edit/work/review/words.json` and continues without running ASR again; the
+bleep stage checks these edited words too, so a word typed in by hand is
+masked and beeped the same way.
+
 ## Social-media safe mode (bleep + caption mask)
 
 The word list is plain text: **`styles/wordlist/badwords.txt`**. One word per

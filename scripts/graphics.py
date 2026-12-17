@@ -88,7 +88,8 @@ def main(argv=None) -> int:
 
         if args.from_transcript:
             from _motioncards import build_cards, cards_ass  # noqa: E402 - small, local
-            asr_path = (state.get("artifacts") or {}).get("asr")
+            art = state.get("artifacts") or {}
+            asr_path = art.get("review") or art.get("asr")
             transcript = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
             if not transcript.get("words"):
                 raise InvalidInput("no transcript for the motion cards",

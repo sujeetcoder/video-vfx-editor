@@ -262,7 +262,9 @@ def main(argv=None) -> int:
             wl = {}
         else:
             wl = load_words(wordlist_file)
-        words_path = (state.get("artifacts") or {}).get("asr")
+        art = state.get("artifacts") or {}
+        # the reviewed words file wins: a word he typed in is checked the same way
+        words_path = art.get("review") or art.get("asr")
         words = read_json(words_path, {}).get("words", []) if words_path and Path(words_path).is_file() else []
         if not words:
             raise InvalidInput("no transcript for the bleep stage",

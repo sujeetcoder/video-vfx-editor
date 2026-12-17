@@ -167,6 +167,32 @@ def chars_per_line(width: int, font_px: int) -> int:
     return max(12, int(width * 0.88 / max(font_px * 0.55, 1)))
 
 
+def line_budget(plan: dict, style: dict, max_chars: int = 30, words_per_line=None) -> dict:
+    """Chars and words per caption line: shared by caption.py and the review build."""
+    cap_cfg = plan.get("captions", {}) or {}
+    width = int((plan.get("output") or {}).get("width", 1080))
+    height = int((plan.get("output") or {}).get("height", 1920))
+    font_px = caption_font_px(width, height, style["size_pct"])
+    max_words = int(style.get("max_words") or 4)
+    limit = min(int(max_chars), int(style.get("max_chars") or 30), chars_per_line(width, font_px))
+    cfg = words_per_line if words_per_line is not None else cap_cfg.get("words_per_line", [2, max_words])
+    return {"width": width, "height": height, "font_px": font_px, "max_chars": limit,
+            "max_words": max_words, "min_words": min(int(cfg[0]), 2),
+            "line_words": min(int(cfg[1]), max_words)}
+
+
+def lines_from_review(words) -> list:
+    """Group reviewed words by their caption row ('line'), keeping his line breaks."""
+    groups, order = {}, []
+    for w in words:
+        key = w.get("line")
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(w)
+    return [groups[k] for k in order]
+
+
 def credits_ass(items: list, width: int, height: int, start: float, end: float,
                 font: str) -> str:
     """One small credit block for the last seconds: no card, no music, no logo."""
@@ -360,7 +386,15 @@ def main(argv=None) -> int:
         width = int((plan.get("output") or {}).get("width", 1080))
         height = int((plan.get("output") or {}).get("height", 1920))
 
-        words_path = Path(args.words) if args.words else work / "words.json"
+        # The reviewed words file (edit/work/review/words.json) wins when the run
+        # has one: its line breaks and word timings follow the caption review file.
+        words_path = Path(args.words) if args.words else None
+        if words_path is None:
+            reviewed = (state.get("artifacts") or {}).get("review")
+            if reviewed and Path(reviewed).is_file():
+                words_path = Path(reviewed)
+        if words_path is None:
+            words_path = work / "words.json"
         if not words_path.is_file():
             asr_artifact = (state.get("artifacts") or {}).get("asr")
             if asr_artifact and Path(asr_artifact).is_file():
@@ -372,10 +406,8 @@ def main(argv=None) -> int:
                 doc="references/troubleshooting.md#asr",
             )
         transcript = read_json(words_path, {})
-        font_px = caption_font_px(width, height, style["size_pct"])
-        max_words = int(style.get("max_words") or 4)
-        max_chars = min(args.max_chars, int(style.get("max_chars") or 30),
-                        chars_per_line(width, font_px))
+        budget = line_budget(plan, style, args.max_chars, cap_cfg.get("words_per_line"))
+        font_px, max_words, max_chars = budget["font_px"], budget["max_words"], budget["max_chars"]
         # social-media safe mode: the same word list that bleeps the audio masks
         # the burned caption (first letter + asterisks); timing is untouched
         masked_words = 0
@@ -391,9 +423,12 @@ def main(argv=None) -> int:
             log(f"WARN word list not applied to captions: {exc}")
         if masked_words:
             log(f"captions: masked {masked_words} list word(s) from the word list")
-        words_cfg = cap_cfg.get("words_per_line", [2, max_words])
-        lines = chunk_words(transcript.get("words", []), max_chars,
-                            min(int(words_cfg[0]), 2), min(int(words_cfg[1]), max_words))
+        if transcript.get("reviewed"):
+            # his reviewed lines keep their own breaks; only the masking above changed
+            lines = lines_from_review(transcript.get("words", []))
+        else:
+            lines = chunk_words(transcript.get("words", []), max_chars,
+                                budget["min_words"], budget["line_words"])
         if not lines:
             raise InvalidInput("no caption lines produced", fix="check words.json has timings")
 
