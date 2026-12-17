@@ -273,22 +273,24 @@ def main(argv=None) -> int:
         plan = build_plan(root, path, words, wordlist_file, work)
         plan["source"] = str(path)
         plan["transcript"] = str(words_path)
-        if not args.dry_run:
-            write_json(plan_path, plan)
-            state = ensure_edit(root)
-            record_stage(root, state, "bleep", plan_path, hits=len(plan["hits"]),
-                         manifest=str(plan_path))
         try:
             shown = wordlist_file.relative_to(root).as_posix()
         except ValueError:
             shown = str(wordlist_file)
         hits = plan["hits"]
         if hits:
-            log(f"bleep: {len(hits)} hit(s) against {len(wl)} words in {shown}: " +
-                ", ".join(f"{h['word']} @ {h['s']:.2f}s (mute {h['mute'][0]:.2f}-{h['mute'][1]:.2f}s, "
-                          f"beep {h['beep']['gain_db']:+.1f} dB)" for h in hits))
+            line = (f"bleep: {len(hits)} hit(s) against {len(wl)} words in {shown}: " +
+                    ", ".join(f"{h['word']} @ {h['s']:.2f}s (mute {h['mute'][0]:.2f}-{h['mute'][1]:.2f}s, "
+                              f"beep {h['beep']['gain_db']:+.1f} dB)" for h in hits))
         else:
-            log(f"bleep: 0 hits against {len(wl)} words in {shown} - nothing muted, captions unchanged")
+            line = f"bleep: 0 hits against {len(wl)} words in {shown} - nothing muted, captions unchanged"
+        plan["log_line"] = line
+        if not args.dry_run:
+            write_json(plan_path, plan)
+            state = ensure_edit(root)
+            record_stage(root, state, "bleep", plan_path, hits=len(plan["hits"]),
+                         manifest=str(plan_path))
+        log(line)
         run.add_check("bleep_hits", "pass", [{"word": h["word"], "s": h["s"], "e": h["e"]}
                                              for h in hits], "hits equal the list words found")
         run.ok(output=str(plan_path), artifacts=[str(plan_path)],

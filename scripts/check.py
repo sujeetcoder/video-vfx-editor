@@ -401,7 +401,9 @@ def bleep_gates(state: dict, path: Path) -> list:
                   "mute": h["mute"]} for h in hits]
     checks = [{"id": "bleep_hits", "status": "pass" if equal else "fail",
                "value": {"wordlist": data.get("wordlist"), "words_in_list": len(wl),
-                         "count": len(hits), "hits": hit_brief},
+                         "count": len(hits), "hits": hit_brief,
+                         "log": data.get("log_line") or (
+                             f"bleep: {len(hits)} hit(s) against {len(wl)} words")},
                "target": "bleep hits equal the list words found on the ASR timings",
                "fix": None if equal else "re-run scripts/bleep.py"}]
     hit_words = {normalize(h["word"]) for h in hits}
