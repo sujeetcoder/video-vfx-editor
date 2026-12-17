@@ -130,6 +130,30 @@ line and row name. It uses the saved b-roll assets (no stock search again) and
 the saved word timings (no ASR again). With nothing edited the storyboard
 renders the same edit as before.
 
+## Edit panel and the Render button
+
+One local page shows the storyboard and the caption review file, and has a
+Render button:
+
+```
+python scripts/panel.py --project .          # opens http://127.0.0.1:<free port>/ in the browser
+python scripts/panel.py --project . --no-browser
+```
+
+Local only: the server listens on 127.0.0.1 on a free port, stdlib
+`http.server`, no login, no cloud. The page shows the storyboard rows with
+keep switches (b-roll, motion cards, 3D, SFX, music) and editable card text
+and times; Save writes the same `edit/work/storyboard/storyboard.txt` the
+render reads. It shows the caption lines from `edit/work/review/captions.txt`
+(start, end, text); Save writes that same file. If the review file is missing,
+a Make captions button runs the captions step. Render final video saves
+unsaved edits first, then runs the same `forge.py render` command in the
+background; the page shows the running step, the last log lines, the result,
+failed gates, and a player with a download link for the final mp4. Only one
+job runs at a time: while it runs the button is disabled. Bad edits get the
+same error text as the command line (same parsers as Phase 4 and 5) and no
+render starts. Closing the page does not stop a running render.
+
 ## Caption review before render
 
 The run can stop after the captions exist, so the text can be fixed by hand

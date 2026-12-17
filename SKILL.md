@@ -52,6 +52,7 @@ python scripts/forge.py next --json          # exact next command
 python scripts/forge.py run --json           # run to the end (stops on failure)
 python scripts/forge.py plan --json          # analysis only: edit edit/work/storyboard/storyboard.txt
 python scripts/forge.py captions --json      # stop after captions exist: edit edit/work/review/captions.txt
+python scripts/panel.py --project .          # local browser page: edit storyboard + captions, press Render, watch it
 python scripts/forge.py render --json        # continue from the edited review (no ASR again)
 python scripts/forge.py resume --json        # ≤1.5k-token brief for a fresh model
 python scripts/forge.py status --json

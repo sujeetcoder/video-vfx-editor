@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit panel</title>
+<style>
+  :root { --bg:#14161a; --card:#1d2128; --line:#2e343d; --text:#e8eaee; --dim:#9aa3b0; --ok:#3fb950; --bad:#f85149; --warn:#d29922; --btn:#2f6feb; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 system-ui, "Segoe UI", Arial, sans-serif; }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:5; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:17px; margin:0; }
+  header .meta { color:var(--dim); font-size:12px; word-break:break-all; }
+  main { max-width:1180px; margin:0 auto; padding:18px 16px 60px; display:flex; flex-direction:column; gap:18px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; }
+  h2 { margin:0 0 8px; font-size:15px; }
+  .path { color:var(--dim); font-size:12px; margin-bottom:8px; word-break:break-all; }
+  button { background:var(--btn); color:#fff; border:0; border-radius:6px; padding:8px 14px; font-size:14px; cursor:pointer; }
+  button.sec { background:#3a414c; }
+  button:disabled { opacity:.55; cursor:not-allowed; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+  .err { background:#3b1d1f; border:1px solid var(--bad); color:#ffd7d5; padding:8px 10px; border-radius:6px; margin:8px 0; white-space:pre-wrap; }
+  .err b { display:block; }
+  .okmsg { color:var(--ok); font-size:13px; margin-left:8px; }
+  table { width:100%; border-collapse:collapse; }
+  td, th { padding:4px 6px; border-bottom:1px solid var(--line); vertical-align:middle; text-align:left; }
+  th { color:var(--dim); font-weight:600; font-size:12px; }
+  td.time { width:210px; white-space:nowrap; }
+  td.kind { width:105px; color:var(--dim); white-space:nowrap; }
+  td.keep { width:64px; text-align:center; }
+  input[type=text] { background:#12151a; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:4px 6px; font:inherit; }
+  input.time { width:98px; }
+  input.wide { width:100%; }
+  .ro { color:var(--dim); }
+  h3 { margin:14px 0 4px; font-size:13px; color:#b9c2d0; text-transform:none; }
+  pre#tail { background:#0d1014; border:1px solid var(--line); border-radius:6px; padding:8px; max-height:190px; overflow:auto; font:12px/1.4 Consolas, monospace; white-space:pre-wrap; word-break:break-word; margin:8px 0 0; }
+  .status { font-weight:600; }
+  .status.ok { color:var(--ok); } .status.failed { color:var(--bad); } .status.running { color:var(--warn); }
+  video { max-width:100%; max-height:380px; border-radius:6px; background:#000; display:block; margin-top:8px; }
+  .gates { margin:6px 0; padding-left:18px; color:#ffd7d5; }
+  .gates.warn { color:#f0d58c; }
+  a.dl { color:#8ab4ff; }
+  #joberr { margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Edit panel</h1>
+  <div class="meta" id="meta">loading…</div>
+</header>
+<main>
+  <section id="render-sec">
+    <h2>Render</h2>
+    <div class="row">
+      <button id="btn-render" type="button">Render final video</button>
+      <span id="render-status" class="status"></span>
+    </div>
+    <div id="render-msg"></div>
+    <div id="failed-gates"></div>
+    <pre id="tail"></pre>
+    <div id="video-box"></div>
+  </section>
+
+  <section id="sb-sec">
+    <h2>Storyboard</h2>
+    <div class="path" id="sb-path"></div>
+    <div id="sb-msg"></div>
+    <div id="sb-table"></div>
+    <div class="row"><button id="btn-save-sb" type="button">Save storyboard</button><span id="sb-saved" class="okmsg"></span></div>
+  </section>
+
+  <section id="cap-sec">
+    <h2>Captions</h2>
+    <div class="path" id="cap-path"></div>
+    <div id="cap-msg"></div>
+    <div id="cap-make" class="row" style="display:none">
+      <button id="btn-make-cap" type="button">Make captions</button>
+      <span class="ro">No caption review file yet. Make captions after the storyboard is ready.</span>
+    </div>
+    <div id="cap-table"></div>
+    <div class="row" id="cap-save-row"><button id="btn-save-cap" type="button">Save captions</button><span id="cap-saved" class="okmsg"></span></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let st = null;
+let dirtySb = {};      // row id -> {field: value}
+let dirtyCap = {};     // row index -> field object
+let sbSig = "", capSig = "";
+let sbForce = false, capForce = false;
+
+async function getState() {
+  try {
+    const r = await fetch("/api/state", {cache: "no-store"});
+    st = await r.json();
+    render();
+  } catch (e) {
+    $("meta").textContent = "panel not answering: " + e;
+  }
+}
+
+function showError(boxId, error) {
+  const box = $(boxId);
+  if (!error) { box.innerHTML = ""; return; }
+  box.innerHTML = '<div class="err"><b>' + esc(error.detail || "error") + "</b>" + (error.fix ? esc(error.fix) : "") + "</div>";
+}
+
+async function send(method, url, body) {
+  const r = await fetch(url, {method: method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body || {})});
+  let data = {};
+  try { data = await r.json(); } catch (e) { data = {error: {detail: "bad answer from panel (" + r.status + ")"}}; }
+  if (!r.ok || data.error) return {ok: false, error: data.error || {detail: "request failed (" + r.status + ")"}};
+  return {ok: true, data: data};
+}
+
+// ---------------- storyboard ----------------
+function renderStoryboard() {
+  const sb = st.storyboard;
+  $("sb-path").textContent = sb.path ? ("File: " + sb.path + "   (the render reads this same file)") : "No storyboard file yet. Run: python scripts/forge.py plan --json";
+  if (sb.error) {
+    $("sb-table").innerHTML = "";
+    showError("sb-msg", sb.error);
+    $("btn-save-sb").disabled = true;
+    return;
+  }
+  showError("sb-msg", null);
+  $("btn-save-sb").disabled = !sb.exists || Object.keys(dirtySb).length === 0;
+  const host = $("sb-table");
+  if (!sb.exists) { $("btn-save-sb").disabled = true; host.innerHTML = ""; return; }
+  const active = host.contains(document.activeElement);
+  const sig = JSON.stringify(sb.rows.map((r) => [r.id, r.start, r.end, r.keep, r.kind, r.text]));
+  if (!sbForce && sig === sbSig && (Object.keys(dirtySb).length > 0 || active)) return;
+  sbSig = sig; sbForce = false;
+  const groups = {};
+  for (const r of sb.rows) { (groups[r.group] = groups[r.group] || []).push(r); }
+  let html = "";
+  for (const g of Object.keys(groups)) {
+    html += "<h3>" + esc(g) + "</h3><table><tbody>";
+    for (const r of groups[g]) {
+      const d = dirtySb[r.id] || {};
+      let timeCell;
+      if (r.can_time) {
+        const sv = d.start != null ? d.start : r.start;
+        const ev = d.end != null ? d.end : r.end;
+        timeCell = '<input type="text" class="time" data-sb="' + esc(r.id) + '" data-f="start" value="' + esc(sv) + '" title="start"> – ' +
+                   '<input type="text" class="time" data-sb="' + esc(r.id) + '" data-f="end" value="' + esc(ev) + '" title="end">';
+      } else {
+        timeCell = esc(r.start) + " – " + esc(r.end);
+      }
+      let textCell;
+      if (r.can_text) {
+        const tv = d.text != null ? d.text : r.text;
+        textCell = '<input type="text" class="wide" data-sb="' + esc(r.id) + '" data-f="text" value="' + esc(tv) + '">';
+      } else {
+        textCell = '<span class="ro">' + esc(r.text) + "</span>";
+      }
+      const keepVal = d.keep != null ? d.keep : (r.keep ? "yes" : "no");
+      let keepCell = "–";
+      if (r.can_keep) {
+        keepCell = '<input type="checkbox" data-sb="' + esc(r.id) + '" data-f="keep"' + (keepVal === "yes" ? " checked" : "") + ' title="keep">';
+      }
+      html += '<tr><td class="time">' + timeCell + '</td><td class="kind">' + esc(r.kind) + " · " + esc(r.id) + '</td><td>' + textCell + '</td><td class="keep">' + keepCell + "</td></tr>";
+    }
+    html += "</tbody></table>";
+  }
+  host.innerHTML = html;
+}
+
+function sbDirty() {
+  return !!(st && st.storyboard && st.storyboard.exists && Object.keys(dirtySb).length > 0);
+}
+
+async function saveStoryboard(silent) {
+  if (!sbDirty()) return true;
+  const res = await send("PUT", "/api/storyboard", {updates: dirtySb});
+  if (!res.ok) { showError("sb-msg", res.error); $("sb-saved").textContent = ""; return false; }
+  dirtySb = {}; sbSig = ""; sbForce = true;
+  st.storyboard.rows = res.data.rows;
+  showError("sb-msg", null);
+  if (!silent) $("sb-saved").textContent = "Saved storyboard.";
+  return true;
+}
+
+// ---------------- captions ----------------
+function renderCaptions() {
+  const cp = st.captions;
+  $("cap-path").textContent = cp.path ? ("File: " + cp.path + "   (the render reads this same file)") : "No caption review file yet.";
+  if (cp.error) {
+    $("cap-table").innerHTML = ""; $("cap-make").style.display = "none"; $("cap-save-row").style.display = "none";
+    showError("cap-msg", cp.error);
+    return;
+  }
+  showError("cap-msg", null);
+  if (!cp.exists) {
+    $("cap-table").innerHTML = ""; $("cap-save-row").style.display = "none"; $("cap-make").style.display = "flex";
+    const running = st.job.running && st.job.kind === "captions";
+    $("btn-make-cap").disabled = st.job.running;
+    $("btn-make-cap").textContent = running ? "Making captions…" : "Make captions";
+    return;
+  }
+  $("cap-make").style.display = "none"; $("cap-save-row").style.display = "flex";
+  $("btn-save-cap").disabled = Object.keys(dirtyCap).length === 0;
+  const host = $("cap-table");
+  const active = host.contains(document.activeElement);
+  const sig = JSON.stringify(cp.rows.map((r) => [r.index, r.start, r.end, r.text]));
+  if (!capForce && sig === capSig && (Object.keys(dirtyCap).length > 0 || active)) return;
+  capSig = sig; capForce = false;
+  let html = '<table><thead><tr><th>Start</th><th>End</th><th>Caption text (clear the text to drop the line)</th></tr></thead><tbody>';
+  for (const r of cp.rows) {
+    const d = dirtyCap[r.index] || {};
+    const sv = d.start != null ? d.start : r.start;
+    const ev = d.end != null ? d.end : r.end;
+    const tv = d.text != null ? d.text : r.text;
+    html += '<tr><td class="time"><input type="text" class="time" data-cap="' + r.index + '" data-f="start" value="' + esc(sv) + '"></td>' +
+            '<td class="time"><input type="text" class="time" data-cap="' + r.index + '" data-f="end" value="' + esc(ev) + '"></td>' +
+            '<td><input type="text" class="wide" data-cap="' + r.index + '" data-f="text" value="' + esc(tv) + '"></td></tr>';
+  }
+  host.innerHTML = html + "</tbody></table>";
+}
+
+function capDirty() {
+  return !!(st && st.captions && st.captions.exists && Object.keys(dirtyCap).length > 0);
+}
+
+async function saveCaptions(silent) {
+  if (!capDirty()) return true;
+  const updates = Object.keys(dirtyCap).map((k) => Object.assign({index: Number(k)}, dirtyCap[k]));
+  const res = await send("POST", "/api/captions", {updates: updates});
+  if (!res.ok) { showError("cap-msg", res.error); $("cap-saved").textContent = ""; return false; }
+  dirtyCap = {}; capSig = ""; capForce = true;
+  st.captions.rows = res.data.rows;
+  showError("cap-msg", null);
+  if (!silent) $("cap-saved").textContent = "Saved captions.";
+  return true;
+}
+
+// ---------------- render ----------------
+function renderRender() {
+  const j = st.job;
+  const btn = $("btn-render");
+  const statusEl = $("render-status");
+  btn.disabled = !!j.running;
+  btn.textContent = j.running ? "Working… (render is running)" : "Render final video";
+  if (j.running) {
+    const kind = j.kind === "captions" ? "Making captions" : "Rendering";
+    statusEl.className = "status running";
+    statusEl.textContent = kind + " — step: " + (j.stage || "starting") + " (" + (j.elapsed_s || 0) + " s)";
+  } else if (j.status === "ok") {
+    statusEl.className = "status ok";
+    statusEl.textContent = "Last run: PASS" + (j.warn_gates.length ? " — " + j.warn_gates.length + " warning(s)" : "");
+  } else if (j.status === "failed") {
+    statusEl.className = "status failed";
+    statusEl.textContent = "Last run: FAIL";
+  } else {
+    statusEl.className = "status";
+    statusEl.textContent = "";
+  }
+  const box = $("failed-gates");
+  let fh = "";
+  if (j.failed_gates.length) {
+    fh += '<div>Failed gates:</div><ul class="gates">' + j.failed_gates.map((g) => "<li><b>" + esc(g.id) + "</b>: " + esc(g.value || "") + "</li>").join("") + "</ul>";
+  }
+  if (j.warn_gates.length) {
+    fh += '<div class="ro">Warnings:</div><ul class="gates warn">' + j.warn_gates.map((g) => "<li><b>" + esc(g.id) + "</b>: " + esc(g.value || "") + "</li>").join("") + "</ul>";
+  }
+  box.innerHTML = fh;
+  showError("joberr", j.error);
+  $("tail").textContent = (j.tail || []).join("\n");
+  $("tail").scrollTop = $("tail").scrollHeight;
+  const v = st.final_video;
+  const vb = $("video-box");
+  if (v && v.exists) {
+    const key = v.path + ":" + (j.ended || "");
+    if (vb.dataset.key !== key) {
+      vb.dataset.key = key;
+      const bust = "t=" + Date.now();
+      vb.innerHTML = '<video controls preload="metadata" src="' + esc(v.url + "?" + bust) + '"></video>' +
+        '<div class="row"><a class="dl" target="_blank" href="' + esc(v.url + "?" + bust) + '">Open video in a new tab</a>' +
+        ' <a class="dl" href="' + esc(v.url + "?download=1&" + bust) + '">Download final mp4</a>' +
+        ' <span class="ro">' + esc(v.path) + "</span></div>";
+    }
+  } else {
+    vb.innerHTML = "";
+  }
+}
+
+function render() {
+  $("meta").textContent = "project: " + st.project + " · run: " + (st.run_id || "-") + " · type: " + (st.job_type || "-") + " · stage: " + (st.stage || "-") + (st.profile ? " · profile: " + st.profile : "");
+  renderRender();
+  renderStoryboard();
+  renderCaptions();
+}
+
+document.addEventListener("input", (ev) => {
+  const t = ev.target;
+  if (t.dataset.sb) {
+    const id = t.dataset.sb, f = t.dataset.f;
+    if (f === "keep") return;
+    dirtySb[id] = dirtySb[id] || {};
+    dirtySb[id][f] = t.value;
+    $("btn-save-sb").disabled = false;
+    $("sb-saved").textContent = "";
+  } else if (t.dataset.cap != null) {
+    const idx = t.dataset.cap, f = t.dataset.f;
+    dirtyCap[idx] = dirtyCap[idx] || {};
+    dirtyCap[idx][f] = t.value;
+    $("btn-save-cap").disabled = false;
+    $("cap-saved").textContent = "";
+  }
+});
+document.addEventListener("change", (ev) => {
+  const t = ev.target;
+  if (t.dataset.sb && t.dataset.f === "keep") {
+    const id = t.dataset.sb;
+    dirtySb[id] = dirtySb[id] || {};
+    dirtySb[id].keep = t.checked ? "yes" : "no";
+    $("btn-save-sb").disabled = false;
+    $("sb-saved").textContent = "";
+  }
+});
+
+$("btn-save-sb").addEventListener("click", async () => { await saveStoryboard(false); render(); });
+$("btn-save-cap").addEventListener("click", async () => { await saveCaptions(false); render(); });
+
+$("btn-make-cap").addEventListener("click", async () => {
+  showError("cap-msg", null);
+  const res = await send("POST", "/api/captions/make", {});
+  if (!res.ok) showError("cap-msg", res.error);
+  await getState();
+});
+
+$("btn-render").addEventListener("click", async () => {
+  showError("render-msg", null);
+  $("btn-render").disabled = true;
+  $("render-msg").innerHTML = "";
+  if (sbDirty() && !(await saveStoryboard(true))) {
+    $("render-msg").innerHTML = '<div class="err"><b>The storyboard was not saved. Fix the error above, then press Render again.</b></div>';
+    await getState(); return;
+  }
+  if (capDirty() && !(await saveCaptions(true))) {
+    $("render-msg").innerHTML = '<div class="err"><b>The captions were not saved. Fix the error above, then press Render again.</b></div>';
+    await getState(); return;
+  }
+  const res = await send("POST", "/api/render", {});
+  if (!res.ok) showError("render-msg", res.error);
+  await getState();
+});
+
+getState();
+setInterval(getState, 1000);
+</script>
+</body>
+</html>
