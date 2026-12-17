@@ -102,6 +102,34 @@ The command is `node motion3d/test_scene.mjs [outdir]`; the frames and
 `marker.json` land in `edit/work/motion3d/test`. Without the packages the
 graphics stage logs one line and keeps the old flat ASS cards.
 
+## Storyboard approval before render
+
+The run can stop before the heavy render and write the edit plan as a plain
+UTF-8 storyboard he edits in Notepad:
+
+```
+python scripts/forge.py plan --json        # analysis only: cuts, transcript, b-roll pick, cards, SFX, style
+python scripts/forge.py captions --json    # optional: the caption review file (Phase 4)
+python scripts/forge.py render --json      # render from the approved storyboard
+```
+
+The storyboard is `edit/work/storyboard/storyboard.txt` (picked assets and
+card types are saved in `storyboard-data.json` beside it). One row per item:
+
+```
+id | start | end | keep | kind | text
+```
+
+Rows are grouped under `[3d card]`, `[motion cards]`, `[b-roll]`,
+`[cuts and punch-ins]`, `[transitions]` and `[sound]`, with a short example at
+the top. `keep: no` removes a b-roll pick, a motion card, the 3D card, the SFX
+or the music bed. The text after the last `|` is the on-screen words of a
+motion card. Times are `HH:MM:SS,mmm` or seconds; `-` means the whole video.
+`render` reads the storyboard before anything else: a bad row stops with its
+line and row name. It uses the saved b-roll assets (no stock search again) and
+the saved word timings (no ASR again). With nothing edited the storyboard
+renders the same edit as before.
+
 ## Caption review before render
 
 The run can stop after the captions exist, so the text can be fixed by hand

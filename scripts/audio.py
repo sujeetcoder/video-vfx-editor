@@ -163,6 +163,12 @@ def main(argv=None) -> int:
         lib_dir = work_dir(root, "sfx")
         sfx_plan = []
         silences = []
+        from _storyboard import keep_switch, load_storyboard  # noqa: E402 - local helper
+        sb_rows, _sb_data = load_storyboard(root, state)
+        sfx_on = keep_switch(sb_rows, "sfx")
+        music_on = keep_switch(sb_rows, "music")
+        if not sfx_on:
+            log("audio: sfx off in the storyboard - effects left out of the mix")
         if not args.no_sfx:
             plan_file = Path((state.get("artifacts") or {}).get("sfx") or lib_dir / "sfx-plan.json")
             if plan_file.is_file():
@@ -170,14 +176,17 @@ def main(argv=None) -> int:
                 planned = plan_data.get("placements") or []
                 # the profile can hold a beat of silence before the key line
                 silences = [s for s in (plan_data.get("silence") or []) if float(s["end"]) > float(s["start"])]
-                sfx_plan = [p for p in planned if (lib_dir / f"{p.get('type')}.wav").is_file()]
-                if planned and not sfx_plan:
-                    raise InvalidInput(
-                        f"the sfx plan names {len(planned)} effects but none of the wavs exist in {lib_dir}",
-                        fix=f'python scripts/sfx.py design "{path}" --json  # rebuilds the library')
+                if sfx_on:
+                    sfx_plan = [p for p in planned if (lib_dir / f"{p.get('type')}.wav").is_file()]
+                    if planned and not sfx_plan:
+                        raise InvalidInput(
+                            f"the sfx plan names {len(planned)} effects but none of the wavs exist in {lib_dir}",
+                            fix=f'python scripts/sfx.py design "{path}" --json  # rebuilds the library')
         tp_lin = min(0.99, 10 ** (float((plan.get("output") or {}).get("true_peak", -1.0)) / 20.0))
 
-        music = args.music or (plan.get("audio") or {}).get("music")
+        music = None if not music_on else (args.music or (plan.get("audio") or {}).get("music"))
+        if not music_on:
+            log("audio: music off in the storyboard - no music bed")
         want_bed = float((plan.get("audio") or {}).get("music_db") or -18.0)
         bed_db = args.music_db if args.music_db is not None else want_bed
         if music:

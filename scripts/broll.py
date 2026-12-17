@@ -866,6 +866,47 @@ def credits_text(items: list, video: str, check: dict | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def analyze_picks(root: Path, plan: dict, transcript: dict, duration: float, count: int,
+                  topic: str | None = None, dry_run: bool = False) -> dict:
+    """Search and pick the b-roll slots only. No video is written here."""
+    out_cfg = plan.get("output") or {}
+    rect = frame_rect(int(out_cfg.get("width") or 1920), int(out_cfg.get("height") or 1080))
+    slots, skipped = plan_inserts(transcript.get("segments") or [], plan, duration, count)
+    local = list((plan.get("assets") or {}).get("broll") or [])
+    if topic:
+        for slot in slots:
+            slot["hits"] = [*slot.get("hits", []), f"explicit topic: {topic}"]
+    inserts, unresolved, rejected = [], [], []
+    queries_used = []
+    used_ids: set = set()
+    for slot in slots:
+        trace: list = []
+        asset = resolve({**slot, "hits": [topic] if topic else slot["hits"]},
+                        local, root, out_cfg.get("aspect", "16:9"), trace, rejected)
+        queries_used.extend(item["query"] for item in trace if item.get("query"))
+        if not asset:
+            unresolved.append({"start": slot["start"], "text": slot["text"], "why": "no asset matched",
+                               "queries": [item["query"] for item in trace if item.get("query")]})
+            continue
+        asset_id = str(asset.get("source") or asset.get("path") or asset.get("title") or "")
+        if asset_id in used_ids:
+            unresolved.append({"start": slot["start"], "text": slot["text"],
+                               "why": "the only match is a clip this video already uses",
+                               "clip": asset.get("title")})
+            log(f"skip duplicate clip at {slot['start']:.2f}s: {asset.get('title')}")
+            continue
+        used_ids.add(asset_id)
+        if asset.get("kind") == "video":
+            slot["dur"] = round(min(float(slot["dur"]), float(asset["media"]["duration"])), 3)
+            slot["end"] = round(float(slot["start"]) + slot["dur"], 3)
+        inserts.append({**slot, **asset, "search_trace": trace,
+                        "rect": dict(rect), "layout": "full-frame",
+                        "in": slot["start"], "out": slot["end"]})
+        log(f"b-roll {slot['start']:.2f}s <- {asset.get('provider')} {asset.get('title')}")
+    return {"inserts": inserts, "unresolved": unresolved, "rejected": rejected,
+            "queries": queries_used, "slots": slots, "skipped": skipped, "requested": count}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Insert topic-matched b-roll with credits")
     add_common(parser)
@@ -900,47 +941,27 @@ def main(argv=None) -> int:
 
         words_path = (state.get("artifacts") or {}).get("asr")
         transcript = read_json(words_path, {}) if words_path else {}
-        slots, skipped = plan_inserts(transcript.get("segments") or [], plan, duration, count)
-        local = list((plan.get("assets") or {}).get("broll") or [])
         topic = args.query or cfg.get("query")
-        if topic:
-            for slot in slots:
-                slot["hits"] = [*slot.get("hits", []), f"explicit topic: {topic}"]
-
-        inserts, unresolved, rejected = [], [], []
-        queries_used = []
-        used_ids: set = set()
-        for slot in slots:
-            trace: list = []
-            asset = resolve({**slot, "hits": [topic] if topic else slot["hits"]},
-                            local, root, out_cfg.get("aspect", "16:9"), trace, rejected)
-            queries_used.extend(item["query"] for item in trace if item.get("query"))
-            if not asset:
-                unresolved.append({"start": slot["start"], "text": slot["text"], "why": "no asset matched",
-                                   "queries": [item["query"] for item in trace if item.get("query")]})
-                continue
-            # One clip once per video: the same desk shot twice reads as a mistake.
-            asset_id = str(asset.get("source") or asset.get("path") or asset.get("title") or "")
-            if asset_id in used_ids:
-                unresolved.append({"start": slot["start"], "text": slot["text"],
-                                   "why": "the only match is a clip this video already uses",
-                                   "clip": asset.get("title")})
-                log(f"skip duplicate clip at {slot['start']:.2f}s: {asset.get('title')}")
-                continue
-            used_ids.add(asset_id)
-            if asset.get("kind") == "video":
-                # never ask for more frames than the clip has
-                slot["dur"] = round(min(float(slot["dur"]), float(asset["media"]["duration"])), 3)
-                slot["end"] = round(float(slot["start"]) + slot["dur"], 3)
-            inserts.append({**slot, **asset, "search_trace": trace,
-                            "rect": dict(rect), "layout": "full-frame",
-                            "in": slot["start"], "out": slot["end"]})
-            log(f"b-roll {slot['start']:.2f}s <- {asset.get('provider')} {asset.get('title')}")
-
-        if slots and not inserts:
-            log("WARN no b-roll asset could be resolved; the shot is unchanged")
+        # Approved storyboard: use the picks it saved, never search stock again.
+        from _storyboard import load_storyboard  # noqa: E402 - local helper
+        sb_rows, sb_data = load_storyboard(root, state)
+        if sb_rows is not None:
+            kept = [r["id"] for r in sb_rows if r["kind"] == "broll" and r["keep"]]
+            saved = {item.get("id"): item for item in (sb_data.get("broll") or [])}
+            inserts = [dict(saved[i]) for i in kept if i in saved]
+            unresolved, rejected, queries_used, slots, skipped = [], [], [], [], []
+            count = int(sb_data.get("broll_requested") or count or len(inserts))
+            log(f"broll: {len(inserts)} saved pick(s) from the storyboard (no new search)")
+        else:
+            picks = analyze_picks(root, plan, transcript, duration, count, topic=topic,
+                                  dry_run=args.dry_run)
+            inserts, unresolved, rejected = picks["inserts"], picks["unresolved"], picks["rejected"]
+            queries_used, slots, skipped = picks["queries"], picks["slots"], picks["skipped"]
+            if slots and not inserts:
+                log("WARN no b-roll asset could be resolved; the shot is unchanged")
 
         share = sum(float(i["dur"]) for i in inserts) / duration if duration else 0.0
+        used_ids = {str(i.get("source") or i.get("path") or i.get("title") or "") for i in inserts}
         # One line per pick: the sentence it sits on, the clip title, why it passed.
         picks = [{"at": round(float(i["start"]), 2), "sentence": i.get("text"),
                   "title": i.get("title"), "provider": i.get("provider"),

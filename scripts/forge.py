@@ -21,16 +21,16 @@ from _contract import (FailedCheck, InvalidInput, MissingCapability, NeedsUserIn
 from _paths import (Lock, append_decision, edit_dir, ensure_edit, pid_alive,  # noqa: E402
                     project_root, read_json, record_stage, save_state, stage_done, write_json)
 
-EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "camera",
-               "chroma", "broll", "grade", "textbehind", "sfx", "captions", "review", "bleep",
-               "caption", "graphics", "audio", "export", "check"]
+EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "sfx",
+               "storyboard", "camera", "chroma", "broll", "grade", "textbehind", "captions",
+               "review", "bleep", "caption", "graphics", "audio", "export", "check"]
 CLIP_STAGES = ["ingest", "probe", "intake", "asr", "plan", "approve", "clips", "check"]
 
 STAGE_SCRIPT = {
     "ingest": "ingest.py", "probe": "probe.py", "intake": "intake.py", "plan": "plan.py",
     "cut": "cut.py", "transitions": "transitions.py", "scenes": "scenes.py", "asr": "asr.py",
     "sfx": "sfx.py", "caption": "caption.py", "bleep": "bleep.py",
-    "captions": "review.py", "review": "review.py",
+    "captions": "review.py", "review": "review.py", "storyboard": "storyboard.py",
     "camera": "camera.py", "chroma": "chroma.py", "broll": "broll.py", "assets": "assets.py",
     "textbehind": "textbehind.py",
     "audio": "audio.py", "export": "export.py", "check": "check.py", "clips": "clips.py",
@@ -100,6 +100,9 @@ def stage_command(state: dict, name: str) -> str:
         target = (art.get("grade") or art.get("broll") or art.get("chroma")
                   or art.get("camera") or art.get("ingest", src))
         return f'{base} "{target}" --from-plan'
+    if name == "storyboard":
+        # analysis only: the storyboard file he checks before the heavy render
+        return base
     if name == "captions":
         # the caption review file he edits before anything is burned
         return f"{base} --build"
@@ -292,6 +295,8 @@ def main(argv=None) -> int:
     p_run.add_argument("--yes", action="store_true")
     p_run.add_argument("--profile", default=None,
                        help="video type from styles/profiles, applied by the plan stage")
+    p_plan = sub.add_parser("plan", help="run the analysis, write the storyboard, then stop for approval")
+    p_plan.add_argument("--profile", default=None, help="video type from styles/profiles")
     p_caps = sub.add_parser("captions", help="run up to the caption review file, then stop")
     p_caps.add_argument("--profile", default=None, help="video type from styles/profiles")
     sub.add_parser("render", help="continue from the reviewed captions to the final video")
@@ -376,6 +381,30 @@ def main(argv=None) -> int:
                     mark = "x" if stage_done(state, s) else " "
                     print(f"  [{mark}] {s}")
 
+        elif cmd == "plan":
+            profile_arg = getattr(args, "profile", None)
+            if profile_arg and profile_arg != (state.get("params") or {}).get("profile"):
+                state.setdefault("params", {})["profile"] = profile_arg
+                state["run_id"] = run_stamp(profile_arg)
+                state["stages"] = {}
+                state["errors"] = []
+                state["stage"] = "ingest"
+                save_state(root, state)
+            step = argparse.Namespace(until="storyboard", dry_run=getattr(args, "dry_run", False),
+                                      device=getattr(args, "device", None))
+            final, failure = do_run(state, root, step)
+            sb_path = (final.get("artifacts") or {}).get("storyboard")
+            run.ok(output=sb_path or str(edit_dir(root) / "state.json"),
+                   artifacts=[sb_path] if sb_path else [],
+                   next_cmd="python scripts/forge.py captions --json")
+            if not args.json:
+                print(f"storyboard: {sb_path}")
+                print("edit it in Notepad, save, then run: python scripts/forge.py captions --json")
+            if failure:
+                exc_cls = KIND_MAP.get(failure.get("kind", ""), SkillError)
+                run.fail(exc_cls(f"{failure.get('stage')}: {failure.get('detail')}",
+                                 fix=failure.get("fix"), doc=failure.get("doc")))
+
         elif cmd == "captions":
             profile_arg = getattr(args, "profile", None)
             if profile_arg and profile_arg != (state.get("params") or {}).get("profile"):
@@ -401,10 +430,12 @@ def main(argv=None) -> int:
                                  fix=failure.get("fix"), doc=failure.get("doc")))
 
         elif cmd == "render":
-            review_path = (state.get("artifacts") or {}).get("captions")
-            if not review_path or not Path(review_path).is_file():
-                raise InvalidInput("no caption review file yet",
-                                   fix="run: python scripts/forge.py captions --json")
+            from _storyboard import load_storyboard  # noqa: E402 - local helper
+            sb_path = (state.get("artifacts") or {}).get("storyboard")
+            if not sb_path or not Path(sb_path).is_file():
+                raise InvalidInput("no storyboard yet",
+                                   fix="run: python scripts/forge.py plan --json, check the storyboard, then render")
+            load_storyboard(root, state, required=True)  # a bad row stops before any render
             step = argparse.Namespace(until=None, dry_run=getattr(args, "dry_run", False),
                                       device=getattr(args, "device", None))
             final, failure = do_run(state, root, step)

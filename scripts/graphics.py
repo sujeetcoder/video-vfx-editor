@@ -88,34 +88,59 @@ def main(argv=None) -> int:
 
         if args.from_transcript:
             from _motioncards import build_cards, cards_ass  # noqa: E402 - small, local
+            from _storyboard import load_storyboard  # noqa: E402 - local helper
             art = state.get("artifacts") or {}
-            asr_path = art.get("review") or art.get("asr")
-            transcript = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
-            if not transcript.get("words"):
-                raise InvalidInput("no transcript for the motion cards",
-                                   fix="run scripts/asr.py on the cut first")
-            plan = read_json((state.get("artifacts") or {}).get("plan"), {}) or {}
-            kinds = list((plan.get("graphics") or {}).get("cards") or []) or None
-            if kinds and (state.get("artifacts") or {}).get("textbehind"):
-                # the key claim is already a big text plate behind the presenter
-                kinds = [k for k in kinds if k != "key-claim"] or None
-            # a source card needs a real source: the credit of the b-roll on screen
-            source = None
-            broll_json = Path((state.get("artifacts") or {}).get("broll") or "").with_name("broll.json")
-            if broll_json.is_file():
-                first = (read_json(broll_json, {}).get("inserts") or [None])[0]
-                if first:
-                    source = (f"\u0938\u094d\u0930\u094b\u0924: {first.get('creator') or 'unknown'} / "
-                              f"{first.get('provider')} \u2014 {first.get('license')}")
-            cards = build_cards(transcript, duration, args.title, kinds=kinds, source=source)
-            if not cards:
-                raise InvalidInput("the transcript named no beat for a card",
-                                   fix="pass --title, or skip --from-transcript")
+            sb_rows, sb_data = load_storyboard(root, state)
+            three_off = False
+            if sb_rows is not None:
+                # the approved storyboard names each card's text, times and keep flag
+                meta = {c.get("id"): c for c in (sb_data.get("cards") or [])}
+                cards = []
+                for r in sb_rows:
+                    info = meta.get(r["id"])
+                    if not info or not r["keep"]:
+                        continue
+                    cards.append({"type": info.get("type") or r["kind"], "start": r["start"],
+                                  "end": r["end"], "text": r["text"],
+                                  "kicker": info.get("kicker") or "", "why": info.get("why") or ""})
+                if not cards:
+                    raise InvalidInput("the storyboard removed every motion card",
+                                       fix="keep at least one card row (keep: yes) in the storyboard")
+                td_ids = {t.get("id") for t in (sb_data.get("three_d") or [])}
+                three_off = any(r["id"] in td_ids and not r["keep"] for r in sb_rows)
+            else:
+                asr_path = art.get("review") or art.get("asr")
+                transcript = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
+                if not transcript.get("words"):
+                    raise InvalidInput("no transcript for the motion cards",
+                                       fix="run scripts/asr.py on the cut first")
+                plan = read_json((state.get("artifacts") or {}).get("plan"), {}) or {}
+                kinds = list((plan.get("graphics") or {}).get("cards") or []) or None
+                if kinds and (state.get("artifacts") or {}).get("textbehind"):
+                    # the key claim is already a big text plate behind the presenter
+                    kinds = [k for k in kinds if k != "key-claim"] or None
+                # a source card needs a real source: the credit of the b-roll on screen
+                source = None
+                broll_json = Path((state.get("artifacts") or {}).get("broll") or "").with_name("broll.json")
+                if broll_json.is_file():
+                    first = (read_json(broll_json, {}).get("inserts") or [None])[0]
+                    if first:
+                        source = (f"\u0938\u094d\u0930\u094b\u0924: {first.get('creator') or 'unknown'} / "
+                                  f"{first.get('provider')} \u2014 {first.get('license')}")
+                cards = build_cards(transcript, duration, args.title, kinds=kinds, source=source)
+                if not cards:
+                    raise InvalidInput("the transcript named no beat for a card",
+                                       fix="pass --title, or skip --from-transcript")
             font = ("Noto Sans Devanagari"
                     if any("\u0900" <= ch <= "\u097f" for ch in "".join(c["text"] for c in cards))
                     else "Inter")
             from _motion3d import pick_3d, render_card, renderer, overlay_chain  # noqa: E402
-            flat, big = pick_3d(cards)
+            if three_off:
+                # the storyboard turned the 3D card off: the card stays flat
+                flat, big = list(cards), []
+                log("graphics: 3D card is off in the storyboard - flat card only")
+            else:
+                flat, big = pick_3d(cards)
             three_d = []
             if big and not args.dry_run and renderer(root):
                 frames_root = work / "motion3d"
@@ -158,6 +183,7 @@ def main(argv=None) -> int:
                               "render_ms": d["marker"].get("render_ms")} for d in three_d],
                 "renderer": (f"three.js {three_d[0]['marker'].get('revision')}" if three_d
                              else "unavailable"),
+                "three_d_off": bool(sb_rows is not None and three_off),
             })
             out_path = Path(args.out) if args.out else work / "graphics.mp4"
             subs = f"subtitles={filter_path(card_ass)}:fontsdir={filter_path(fonts_dir(root))}"
