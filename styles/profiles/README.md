@@ -14,7 +14,12 @@ python scripts/intake.py --set video_type=awareness --json   # same answer, from
 ```
 
 The file names are the video types: `tutorial`, `documentary`, `awareness`,
-`motivational`, `product`, `news`.
+`motivational`, `product`, `news`. A learned profile is the same JSON shape
+with any name; `python scripts/forge.py learn ref.mp4 --name my-reel --kind reel`
+writes `my-reel.json` plus `my-reel.md` (summary) and `my-reel.meta.json` (kind,
+topic, source, measurements). With `--profile auto --kind <kind> --topic <words>`
+the planner picks a learned profile of that kind whose topic matches, else the
+playbook's built-in profile.
 
 ## Every field
 

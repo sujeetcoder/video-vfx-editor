@@ -61,6 +61,15 @@ PLAYBOOK_PROFILE = {"reel": "motivational", "ad": "product", "vlog": "motivation
                     "podcast": "documentary", "wedding": "documentary", "music": "product",
                     "clip-stream": "motivational", "clip-podcast": "documentary",
                     "clip-lecture": "tutorial"}
+# The video kind a playbook implies, for `--profile auto` + learned profiles.
+PLAYBOOK_KIND = {"reel": "reel", "ad": "reel", "vlog": "reel", "music": "reel",
+                 "presenter": "awareness", "youtube": "tutorial", "tutorial": "tutorial",
+                 "podcast": "documentary", "wedding": "documentary",
+                 "clip-stream": "reel", "clip-podcast": "documentary", "clip-lecture": "tutorial"}
+
+
+def key_hint(probe: dict) -> str:
+    return Path(probe.get("path") or "plan").stem
 
 ASPECT_SIZE = {
     "9:16": (1080, 1920),
@@ -237,7 +246,11 @@ def main(argv=None) -> int:
     parser.add_argument("--preset", default=None)
     parser.add_argument("--style", default=None, help="style profile name from styles/")
     parser.add_argument("--profile", default=None,
-                        help="video type from styles/profiles: tutorial, documentary, awareness, ...")
+                        help="video type from styles/profiles: tutorial, documentary, awareness, or a learned name; auto picks by kind + topic")
+    parser.add_argument("--kind", default=None,
+                        choices=["documentary", "awareness", "tutorial", "reel", "other"],
+                        help="video kind for --profile auto (default: from the playbook)")
+    parser.add_argument("--topic", default=None, help="topic words for --profile auto")
     parser.add_argument("--set", action="append", default=[])
     args = parser.parse_args(argv)
     root = project_root(args.project)
@@ -287,11 +300,19 @@ def main(argv=None) -> int:
 
         # The video type comes from --profile, from intake (video_type), or from the
         # playbook when nobody answered. The profile writes its numbers into the plan.
-        from _profile import apply_profile, load_profile
+        from _profile import apply_profile, choose_profile, load_profile
 
         profile_name = args.profile or str(answers.get("video_type") or "auto")
+        profile_why = "named on the command line or in intake"
         if profile_name in ("", "auto", "none"):
-            profile_name = PLAYBOOK_PROFILE.get(playbook, "tutorial")
+            kind = args.kind or PLAYBOOK_KIND.get(playbook, "other")
+            topic = args.topic or str(answers.get("topic") or "") or Path(probe.get("path") or key_hint(probe)).stem
+            default = PLAYBOOK_PROFILE.get(playbook, "tutorial")
+            profile_name = choose_profile(kind, topic, default=default)
+            profile_why = (f"auto: kind '{kind}', topic '{topic}' -> built-in default '{default}'"
+                           if profile_name == default else
+                           f"auto: kind '{kind}', topic '{topic}' -> learned profile '{profile_name}'")
+        log(f"profile choice: {profile_why}")
         plan = apply_profile(plan, load_profile(profile_name))
         log(f"profile {profile_name}: {plan['cut']['rhythm']} cuts/10s, shot "
             f"{plan['cut']['target_shot_len']}, captions {plan['captions']['style']}, "

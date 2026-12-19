@@ -18,6 +18,7 @@ KEYS = ("name", "cut_rhythm", "shot_len", "push_in", "punch_in", "caption_preset
         "hero_broll", "bw_beats", "silence_before_line", "transition",
         "min_silence")
 TYPES = ("tutorial", "documentary", "awareness", "motivational", "product", "news")
+KINDS = ("documentary", "awareness", "tutorial", "reel", "other")
 GRADES = ("none", "warm", "cool", "bw", "bw-beats")
 
 
@@ -96,3 +97,51 @@ def apply_profile(plan: dict, profile: dict) -> dict:
 def profile_of(plan: dict) -> dict | None:
     """The applied profile's numbers, when a plan carries one."""
     return (plan or {}).get("profile")
+
+
+# --------------------------------------------------------------------------
+# learned profiles: kind + topic saved beside the profile; `auto` picks by them
+# --------------------------------------------------------------------------
+def meta_path(name: str, folder: Path | None = None) -> Path:
+    folder = folder or PROFILE_DIR
+    return folder / f"{name}.meta.json"
+
+
+def load_meta(name: str, folder: Path | None = None) -> dict:
+    """Kind/topic/measurements saved by scripts/learn.py; {} for a built-in profile."""
+    path = meta_path(name, folder)
+    return read_json(path, {}) if path.is_file() else {}
+
+
+def learned_profiles(folder: Path | None = None) -> list:
+    folder = folder or PROFILE_DIR
+    return sorted(p.stem[:-5] for p in folder.glob("*.meta.json"))
+
+
+def _topic_words(text) -> set:
+    import re
+    stem = re.split(r"[\\/]", str(text or ""))[-1]
+    words = re.findall(r"[a-z0-9\u0900-\u097F]+", stem.lower())
+    stop = {"the", "and", "for", "with", "video", "final", "reel", "clip", "edit", "short",
+            "output", "export", "trimmed", "smoke", "ref", "reference"}
+    return {w for w in words if len(w) >= 3 and w not in stop}
+
+
+def choose_profile(kind: str | None = None, topic: str | None = None,
+                   folder: Path | None = None, default: str = "tutorial") -> str:
+    """Pick a learned profile by kind and topic; the built-in default when none fits."""
+    kind = str(kind or "").strip().lower()
+    if not kind or kind in ("auto", "none"):
+        return default
+    want = _topic_words(topic)
+    best, best_key = None, None
+    for name in learned_profiles(folder):
+        meta = load_meta(name, folder)
+        if (meta.get("kind") or "other") != kind:
+            continue
+        got = _topic_words(meta.get("topic") or "") | _topic_words(name)
+        score = len(want & got) if want else 0
+        key = (score, str(meta.get("learned_at") or ""))
+        if best_key is None or key > best_key:
+            best, best_key = name, key
+    return best or default

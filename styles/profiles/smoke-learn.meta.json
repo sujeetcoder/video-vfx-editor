@@ -1,0 +1,133 @@
+{
+  "name": "smoke-learn",
+  "kind": "awareness",
+  "topic": "finance awareness",
+  "learned_at": "2026-12-19T13:59:24+00:00",
+  "source": "edit\\work\\smoke\\finance_reel.mp4",
+  "source_file": "finance_reel.mp4",
+  "source_sha1": "b3b74738a32e",
+  "duration_s": 48.07,
+  "profile_file": "smoke-learn.json",
+  "summary_file": "smoke-learn.md",
+  "confidence": {
+    "overall": "medium"
+  },
+  "headline": {
+    "cut_rhythm": 1.87,
+    "cuts_per_min": 11.2,
+    "median_shot_s": 3.06,
+    "colour_grade": "cool",
+    "caption_preset": "shorts-pop",
+    "broll_share": 0.01,
+    "music_detected": true,
+    "integrated_lufs": -14.5
+  },
+  "measurements": {
+    "source": "edit\\work\\smoke\\finance_reel.mp4",
+    "file": "finance_reel.mp4",
+    "sha1": "b3b74738a32e",
+    "duration_s": 48.07,
+    "fps": 30.0,
+    "width": 1920,
+    "height": 1080,
+    "has_audio": true,
+    "samples": 160,
+    "sample_step_s": 0.3,
+    "cuts": {
+      "count": 9,
+      "candidates": 535,
+      "per_10s": 1.87,
+      "avg_shot_s": 4.81,
+      "median_shot_s": 3.06,
+      "cuts_per_min": 11.2,
+      "confidence": "medium",
+      "method": "ffmpeg scdet scene changes"
+    },
+    "punch": {
+      "count": 0,
+      "strength": 1.0,
+      "every_s": 30.0,
+      "cuts_checked": 9,
+      "confidence": "low",
+      "method": "zoom match between frames 0.12 s before and after each cut"
+    },
+    "push": {
+      "start": 1.0,
+      "end": 1.0,
+      "moved_shots": 0,
+      "shots_checked": 8,
+      "confidence": "low",
+      "method": "zoom match between first and last sampled frame of each shot"
+    },
+    "colour": {
+      "grade": "cool",
+      "saturation_mean": 110.0,
+      "saturation_std": 20.8,
+      "low_sat_fraction": 0.01,
+      "contrast_std": 50.5,
+      "brightness_mean": 95.0,
+      "warmth_rb": -15.1,
+      "confidence": "medium",
+      "method": "pixel stats (saturation, contrast, red-blue balance) on sampled frames"
+    },
+    "captions": {
+      "present": true,
+      "position": "bottom",
+      "band_y": 0.98,
+      "size_pct": 0.056,
+      "lines_median": 1,
+      "words_per_line": 1.0,
+      "colour": "white",
+      "word_by_word": true,
+      "changes_per_s": 1.66,
+      "seen_fraction": 0.36,
+      "confidence": "medium",
+      "method": "edge-text heuristic on sampled frames (no OCR; estimates only)"
+    },
+    "transitions": {
+      "type": "light-leak",
+      "soft_events": 2,
+      "avg_length_s": 0.5,
+      "confidence": "low",
+      "method": "brightness pulse and zoom match around scene cuts"
+    },
+    "broll": {
+      "share": 0.01,
+      "typical_len_s": null,
+      "run_count": 0,
+      "face_detection": true,
+      "confidence": "low",
+      "method": "fraction and run length of sampled frames with no detected face (estimate)",
+      "hero": 0
+    },
+    "overlays": {
+      "moments": 0,
+      "confidence": "low",
+      "method": "abrupt full-frame changes away from scene cuts"
+    },
+    "audio": {
+      "integrated_lufs": -14.5,
+      "true_peak_dbfs": -1.6,
+      "lra_lu": 2.7,
+      "speech_lufs": -12.5,
+      "floor_lufs": -25.6,
+      "balance_db": -13.1,
+      "music_detected": true,
+      "sfx_transients_per_min": 1.2,
+      "pauses": 10,
+      "median_pause_s": 0.43,
+      "confidence": "medium",
+      "method": "ebur128 integrated/true peak and momentary loudness percentiles; silencedetect"
+    },
+    "bw_window_s": 0.0,
+    "warnings": [
+      "b-roll share is an estimate from missing faces, not true scene classification",
+      "no punch-in zoom found: punch strength stays at 1.0 (off)",
+      "music bed and sfx density are estimated from loudness floor and peaks",
+      "overlays counted as abrupt full-frame changes; text or logo detection not run"
+    ],
+    "confidence": {
+      "overall": "medium"
+    }
+  }
+}

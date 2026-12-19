@@ -69,8 +69,13 @@ def stage_command(state: dict, name: str) -> str:
     if name == "intake":
         return f'{base} --json'
     if name == "plan":
-        profile = (state.get("params") or {}).get("profile")
+        params = state.get("params") or {}
+        profile = params.get("profile")
         extra = f' --profile {profile}' if profile else ""
+        if params.get("profile_kind"):
+            extra += f' --kind {params["profile_kind"]}'
+        if params.get("topic"):
+            extra += f' --topic "{params["topic"]}"'
         return f'{base} "{art.get("probe", "")}"{extra}'
     if name == "cut":
         return f'{base} "{art.get("ingest", src)}"'
@@ -296,7 +301,18 @@ def main(argv=None) -> int:
     p_run.add_argument("--profile", default=None,
                        help="video type from styles/profiles, applied by the plan stage")
     p_plan = sub.add_parser("plan", help="run the analysis, write the storyboard, then stop for approval")
-    p_plan.add_argument("--profile", default=None, help="video type from styles/profiles")
+    p_plan.add_argument("--profile", default=None, help="video type from styles/profiles, or auto")
+    p_plan.add_argument("--kind", default=None,
+                        help="video kind for --profile auto (documentary, awareness, tutorial, reel, other)")
+    p_plan.add_argument("--topic", default=None, help="topic words for --profile auto")
+    p_learn = sub.add_parser("learn", help="learn a style profile from a reference video")
+    p_learn.add_argument("video", help="path to the reference video")
+    p_learn.add_argument("--name", required=True, help="new profile name (lowercase, e.g. my-reel)")
+    p_learn.add_argument("--kind", default="other",
+                         choices=["documentary", "awareness", "tutorial", "reel", "other"],
+                         help="video kind saved with the profile (default: other)")
+    p_learn.add_argument("--topic", default=None, help="topic words; default: measured from the file name")
+    p_learn.add_argument("--force", action="store_true", help="replace an existing learned profile")
     p_caps = sub.add_parser("captions", help="run up to the caption review file, then stop")
     p_caps.add_argument("--profile", default=None, help="video type from styles/profiles")
     sub.add_parser("render", help="continue from the reviewed captions to the final video")
@@ -383,8 +399,13 @@ def main(argv=None) -> int:
 
         elif cmd == "plan":
             profile_arg = getattr(args, "profile", None)
-            if profile_arg and profile_arg != (state.get("params") or {}).get("profile"):
+            if profile_arg and (profile_arg != (state.get("params") or {}).get("profile")
+                                or getattr(args, "kind", None) or getattr(args, "topic", None)):
                 state.setdefault("params", {})["profile"] = profile_arg
+                if getattr(args, "kind", None):
+                    state["params"]["profile_kind"] = args.kind
+                if getattr(args, "topic", None):
+                    state["params"]["topic"] = args.topic
                 state["run_id"] = run_stamp(profile_arg)
                 state["stages"] = {}
                 state["errors"] = []
@@ -404,6 +425,20 @@ def main(argv=None) -> int:
                 exc_cls = KIND_MAP.get(failure.get("kind", ""), SkillError)
                 run.fail(exc_cls(f"{failure.get('stage')}: {failure.get('detail')}",
                                  fix=failure.get("fix"), doc=failure.get("doc")))
+
+        elif cmd == "learn":
+            from learn import learn_video  # noqa: E402 - local helper
+            res = learn_video(root, args.video, args.name, args.kind, args.topic,
+                              force=getattr(args, "force", False),
+                              dry_run=getattr(args, "dry_run", False))
+            if args.dry_run:
+                run.ok(output=None, next_cmd=None)
+            else:
+                run.ok(output=res["profile"], artifacts=[res["profile"], res["summary"], res["meta"]],
+                       next_cmd=f"python scripts/forge.py plan --profile {res['name']} --json")
+                if not args.json:
+                    print(Path(res["summary"]).read_text(encoding="utf-8"))
+                    print(f"profile: {res['profile']}")
 
         elif cmd == "captions":
             profile_arg = getattr(args, "profile", None)

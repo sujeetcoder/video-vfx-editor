@@ -102,6 +102,46 @@ The command is `node motion3d/test_scene.mjs [outdir]`; the frames and
 `marker.json` land in `edit/work/motion3d/test`. Without the packages the
 graphics stage logs one line and keeps the old flat ASS cards.
 
+## Learn a style profile from a reference video
+
+Point the tool at any reference video (a reel, a download, a tutorial) and get
+a profile the pipeline uses with `--profile <name>` and no code change:
+
+```
+python scripts/forge.py learn ref.mp4 --name my-reel --kind reel --topic finance --json
+python scripts/forge.py plan --profile my-reel --json
+python scripts/forge.py plan --profile auto --kind reel --topic finance --json
+```
+
+It measures the reference locally (ffmpeg, ffprobe, cv2) and writes three files:
+- `styles/profiles/<name>.json` - the profile, same keys as the built-in ones
+  (`cut_rhythm`, `shot_len`, `push_in`, `punch_in`, `caption_preset`,
+  `caption_words_per_line`, `colour_grade`, `graphic_cards`, `sfx_db`,
+  `music_db`, `hero_broll`, `bw_beats`, `silence_before_line`, `transition`,
+  `min_silence`).
+- `styles/profiles/<name>.md` - the human summary: what was measured, how, the
+  confidence, and what the tool copies from it.
+- `styles/profiles/<name>.meta.json` - kind (`documentary`, `awareness`,
+  `tutorial`, `reel`, `other`), topic, source, confidence and the raw numbers.
+
+What is measured: cut rhythm (cuts per minute and average/median shot from
+scene changes), punch-in zoom jumps and slow push-ins (frame zoom match),
+colour look (grade, saturation, contrast, brightness, warmth), captions
+(presence, position, size, line count, words per line, word-by-word vs whole
+line, colour), transitions, b-roll share and typical length (face-absence
+estimate), overlay moments, and the mix (integrated loudness, true peak,
+loudness range, pauses, speech/music balance and peak density estimates).
+Every measure carries its own confidence. Unknown or unreliable values are
+marked low/unknown in the summary and the profile uses a safe default (for
+example: no cuts -> `cut_rhythm` 0.2, no captions -> `minimal` preset, no
+punch-in -> strength 1.0). Only capabilities and numbers are learned; the
+reference's footage, music and words are never copied.
+
+When the run asks for `--profile auto`, the planner picks a learned profile
+with the same kind and matching topic first, and falls back to the playbook's
+built-in profile when none fits. Built-in profiles are never overwritten;
+replace a learned profile with `--force`.
+
 ## Storyboard approval before render
 
 The run can stop before the heavy render and write the edit plan as a plain
