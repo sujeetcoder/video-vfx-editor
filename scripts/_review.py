@@ -55,6 +55,8 @@ def build_review(lines: list) -> str:
 def parse_review(text: str) -> list:
     """Read the edited review text. Bad rows stop with the line number."""
     rows = []
+    if text.startswith("﻿"):
+        text = text[1:]
     for no, raw in enumerate(text.splitlines(), 1):
         line = raw.rstrip("\r\n")
         stripped = line.strip()

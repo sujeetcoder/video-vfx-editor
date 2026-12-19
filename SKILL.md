@@ -51,6 +51,7 @@ python scripts/forge.py init "<file>" --job edit --json
 python scripts/forge.py next --json          # exact next command
 python scripts/forge.py run --json           # run to the end (stops on failure)
 python scripts/forge.py learn ref.mp4 --name my-reel --kind reel --json   # learn a profile from a reference video
+python scripts/forge.py doctor                 # check ffmpeg, ffprobe, python, node, three.js, profiles, word list, keys, disk, edit writable
 python scripts/forge.py plan --json          # analysis only: edit edit/work/storyboard/storyboard.txt
 python scripts/forge.py captions --json      # stop after captions exist: edit edit/work/review/captions.txt
 python scripts/panel.py --project .          # local browser page: edit storyboard + captions, press Render, watch it

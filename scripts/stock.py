@@ -30,6 +30,51 @@ KEY_NAMES = ("UNSPLASH_ACCESS_KEY", "PEXELS_API_KEY", "PIXABAY_API_KEY",
              "PIXABAY_KEY", "COVERR_API_KEY", "OPENVERSE_ACCESS_TOKEN",
              "OPENVERSE_CLIENT_ID", "OPENVERSE_CLIENT_SECRET")
 _STALE_KEYS: list = []   # env vars .env replaced: reported, never printed
+_PAUSED: set = set()     # sources paused for this run after a rate limit or failure
+_FAILURES: list = []     # source names that failed this run (network, key, limit)
+_MISSING_LOGGED: set = set()
+
+
+def reset_failures() -> None:
+    """Start a fresh search: clears the per-run pause and failure list."""
+    _PAUSED.clear()
+    _FAILURES.clear()
+
+
+def failures() -> list:
+    """Sources that failed since the last reset (used by the b-roll stage report)."""
+    return list(_FAILURES)
+
+
+def _missing_key(provider: str) -> None:
+    env = SOURCES.get(provider, {}).get("key_env")
+    if env and env not in _MISSING_LOGGED:
+        _MISSING_LOGGED.add(env)
+        log(f"WARN stock: {env} is not set; {provider} skipped (the b-roll stage reads it)")
+
+
+def _guarded(fn, *args):
+    """Call one source; a rate limit pauses it for this run, never a retry loop."""
+    label = getattr(fn, "__name__", "search")
+    if label in _PAUSED:
+        return []
+    try:
+        return fn(*args)
+    except urllib.error.HTTPError as exc:
+        _FAILURES.append(label)
+        if exc.code == 429:
+            _PAUSED.add(label)
+            log(f"WARN stock: {label} rate limited (HTTP 429): source paused for this run, no retry loop")
+        elif exc.code in (401, 403):
+            _PAUSED.add(label)
+            log(f"WARN stock: {label} said HTTP {exc.code} (bad or missing key): source paused for this run")
+        else:
+            log(f"WARN stock: {label} failed (HTTP {exc.code}): skipped")
+        return []
+    except Exception as exc:  # noqa: BLE001 - network down must not stop the edit
+        _FAILURES.append(label)
+        log(f"WARN stock: {label} failed: {str(exc)[:160]}")
+        return []
 
 
 def _load_repo_env() -> None:
@@ -91,20 +136,21 @@ def _get(url: str, timeout: int = 30, key: str | None = None) -> dict | list:
     headers = dict(UA)
     if key:
         headers["Authorization"] = key
-    waits = (2.0, 4.0)
-    for attempt in range(3):
+    # One short retry on a 5xx or a dropped connection; a 401/429 is raised at once
+    # so the caller pauses that source instead of retrying it in a loop.
+    for attempt in range(2):
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
-            if attempt < len(waits) and exc.code in (401, 429, 503):
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                try:
-                    delay = min(30.0, float(retry_after)) if retry_after else waits[attempt]
-                except (TypeError, ValueError):
-                    delay = waits[attempt]
-                time.sleep(delay)
+            if attempt == 0 and exc.code == 503:
+                time.sleep(1.5)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == 0:
+                time.sleep(1.0)
                 continue
             raise
 
@@ -408,6 +454,7 @@ def _provider_get(url: str, provider: str, root: Path, headers: dict | None = No
 def search_pexels(query: str, count: int, kind: str = "video") -> list:
     key = _key("pexels")
     if not key:
+        _missing_key("pexels")
         return []
     if kind == "photo":
         data = _get("https://api.pexels.com/v1/search?"
@@ -436,6 +483,7 @@ def search_pexels(query: str, count: int, kind: str = "video") -> list:
 def search_pixabay(query: str, count: int, kind: str = "video") -> list:
     key = _key("pixabay")
     if not key:
+        _missing_key("pixabay")
         return []
     root = project_root()
     if kind == "photo":
@@ -467,6 +515,7 @@ def search_pixabay(query: str, count: int, kind: str = "video") -> list:
 def search_unsplash(query: str, count: int) -> list:
     key = _key("unsplash")
     if not key:
+        _missing_key("unsplash")
         return []
     root = project_root()
     data = _provider_get("https://api.unsplash.com/search/photos?"
@@ -493,6 +542,7 @@ def search_coverr(query: str, count: int) -> list:
     root = project_root()
     key = _key("coverr")
     if not key:
+        _missing_key("coverr")
         return []
     url = "https://api.coverr.co/videos?" + urllib.parse.urlencode(
         {"query": query, "page": 0, "page_size": min(count, 100), "urls": "true"})
@@ -640,10 +690,7 @@ def search_videos(query: str, count: int) -> list:
     """Search each available source independently; don't hide later providers."""
     out = []
     for fn in (search_coverr, search_pexels, search_pixabay, search_nasa_videos, search_wikimedia_videos):
-        try:
-            out.extend(fn(query, count))
-        except Exception as exc:  # noqa: BLE001 - sources fail independently
-            log(f"WARN {getattr(fn, '__name__', 'video')} failed: {exc}")
+        out.extend(_guarded(fn, query, count))
     return out
 
 
@@ -654,10 +701,7 @@ def search_stills(query: str, count: int) -> list:
                      (search_pixabay, (query, count, "photo")), (search_openverse, (query, count))):
         if len(out) >= count:
             break
-        try:
-            out.extend(fn(*args))
-        except Exception as exc:  # noqa: BLE001 - sources fail independently
-            log(f"WARN {getattr(fn, '__name__', 'stills')} failed: {exc}")
+        out.extend(_guarded(fn, *args))
     return out
 
 
@@ -694,12 +738,9 @@ def search(query: str, count: int, provider: str = "auto") -> list:
                  else ["openverse", "wikimedia", "unsplash", "nasa"])
     results = []
     for name in providers:
-        try:
-            fn = {"openverse": search_openverse, "wikimedia": search_wikimedia,
-                  "nasa": search_nasa, "unsplash": search_unsplash}[name]
-            results.extend(fn(query, count))
-        except Exception as exc:  # noqa: BLE001 - network sources fail independently
-            log(f"WARN {name} search failed: {exc}")
+        fn = {"openverse": search_openverse, "wikimedia": search_wikimedia,
+              "nasa": search_nasa, "unsplash": search_unsplash}[name]
+        results.extend(_guarded(fn, query, count))
         if len(results) >= count * 2:
             break
     if os.environ.get("PIXABAY_KEY") and provider in ("auto", "pixabay"):

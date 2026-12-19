@@ -27,7 +27,8 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _contract import InvalidInput, SkillError, add_common, log  # noqa: E402
+from _contract import InvalidInput, SkillError, add_common, log, mask_secrets  # noqa: E402
+from _robust import read_text_checked  # noqa: E402
 from _paths import ensure_edit, project_root  # noqa: E402
 from _review import format_row as rv_format_row  # noqa: E402
 from _review import parse_review  # noqa: E402
@@ -70,7 +71,7 @@ def apply_storyboard_updates(panel: "Panel", updates: dict) -> dict:
     if not art.get("storyboard") or not path.is_file():
         raise InvalidInput("no storyboard file yet",
                            fix="run: python scripts/forge.py plan --json  (or finish the analysis first)")
-    text = path.read_text(encoding="utf-8-sig")
+    text = read_text_checked(path, "storyboard file")
     rows = parse_storyboard(text)          # same rules as the render
     by_id = {r["id"]: r for r in rows}
     for rid in updates:
@@ -113,7 +114,7 @@ def storyboard_rows(panel: "Panel") -> dict:
         return out
     out["exists"] = True
     try:
-        rows = parse_storyboard(path.read_text(encoding="utf-8-sig"))
+        rows = parse_storyboard(read_text_checked(path, "storyboard file"))
         data = panel.storyboard_data()
     except SkillError as exc:
         out["error"] = _error_payload(exc)
@@ -155,7 +156,7 @@ def apply_caption_updates(panel: "Panel", updates: list) -> dict:
     if not art.get("captions") or not path.is_file():
         raise InvalidInput("no caption review file yet",
                            fix="press Make captions first (python scripts/forge.py captions --json)")
-    text = path.read_text(encoding="utf-8-sig")
+    text = read_text_checked(path, "caption review file")
     rows = parse_review(text)              # same rules as `forge render`
     lines = text.splitlines()
     idxs = _row_line_indexes(lines)
@@ -200,7 +201,7 @@ def caption_rows(panel: "Panel") -> dict:
         return out
     out["exists"] = True
     try:
-        rows = parse_review(path.read_text(encoding="utf-8-sig"))
+        rows = parse_review(read_text_checked(path, "caption review file"))
     except SkillError as exc:
         out["error"] = _error_payload(exc)
         return out
@@ -330,7 +331,9 @@ class Panel:
         params = state.get("params") or {}
         with self._lock:
             job = dict(self.job)
-            job["tail"] = list(self._tail)[-25:]
+            if job.get("error"):
+                job["error"] = mask_secrets(job["error"])
+            job["tail"] = [mask_secrets(ln) for ln in list(self._tail)[-25:]]
             if job.get("running") and job.get("started"):
                 job["elapsed_s"] = round(time.time() - float(job["started"]), 1)
         final = self.final_video()

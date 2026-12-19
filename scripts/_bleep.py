@@ -35,7 +35,11 @@ def load_words(path) -> dict:
     p = Path(path)
     if not p.is_file():
         return words
-    for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    try:
+        text = p.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return words
+    for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue

@@ -240,6 +240,61 @@ proves the whole chain on it. The hits and the word list path are printed in
 the run report (`bleep_hits`, `bleep_inside_word`, `bleep_caption`,
 `bleep_muted`).
 
+## Robustness, doctor and recovery
+
+Check the machine before an edit (also `python scripts/forge.py doctor --json`):
+
+```
+python scripts/forge.py doctor
+```
+
+It prints a PASS/WARN/FAIL table for ffmpeg, ffprobe, python (>= 3.11), node,
+the three.js renderer files, the style profiles folder, the b-roll word list
+(`styles/wordlist/badwords.txt`), the optional stock API keys (names only, never
+the values), free disk space and whether `edit/` is writable. Each WARN or FAIL
+row has one plain `fix:` line. Exit 0 all pass, 2 warnings only, 3 a FAIL.
+`install/doctor.py --json` stays the installer check.
+
+What the tool now does on bad input or a bad day:
+- Missing/unreadable input, a folder where a file is expected, or a path with
+  spaces or Hindi characters: checked before work starts; a missing file exits 6
+  with `input file not found: ...` (quote the path) instead of a traceback.
+- No audio stream or a clip under 2 seconds: ingest exits 6 with one line and a
+  fix. Short (2-5 s), portrait/square, very high resolution or long (> 20 min)
+  clips only WARN; the edit still runs.
+- No speech found by ASR: exits 6 with `no speech found in the audio ...`.
+- ASR model missing or offline: exits 5 with `speech model '<size>' is not
+  available ...` and the `install/ensure.py --install --models` fix.
+- Stock search: a missing key logs `WARN stock: PIXABAY_API_KEY is not set;
+  pixabay skipped (the b-roll stage reads it)` once. A rate limit (HTTP 429) or
+  auth error pauses that source for the run with no retry loop; a network error
+  logs once. If no b-roll asset comes back the b-roll stage writes
+  `WARN b-roll search failed ... continuing with no b-roll`, records
+  `stock_failed` in its manifest and marks `stock_search` and `broll_full_frame`
+  as WARN (not FAIL) so graphics and the rest of the render continue. The run
+  report shows it.
+- Crashes: an unexpected exception prints one plain `unexpected error: Type: msg`
+  line (no traceback unless `VFE_DEBUG=1`) and exits 3.
+- Secrets: API key env values (anything named `*KEY*`, `*TOKEN*`, `*SECRET*`,
+  `*PASSWORD*`, `*CREDENTIAL*`) and key-like patterns (`key=...`,
+  `Bearer ...`, `sk-...`, `AIza...`) become `***` in logs, JSON errors, state
+  errors, panel job tail/error and doctor output.
+- Resume: run the same command again (or `python scripts/forge.py run`). Stages
+  already `done`/`warn` whose output file still exists are skipped, so ASR and
+  the stock search are not repeated. A stage marked done whose output was
+  deleted is run again with a WARN line. Stage files (`plan.json`, `check.json`,
+  `state.json`, storyboard data, ...) are written to a temp file and renamed,
+  so a crash never leaves half a JSON file.
+- Locks: a leftover lock whose owner process is dead, or an empty/corrupt lock
+  older than 2 seconds, is broken automatically; a live owner still blocks with
+  a plain message.
+- Notepad files: the word list, storyboard, storyboard data, caption review and
+  panel pages accept UTF-8 with BOM and CRLF line endings. A missing word list
+  is a WARN (nothing is muted); a missing storyboard/review file says which
+  command creates it.
+- Corrupt `plan.json`/state JSON: exits 6 with `... is not valid JSON (line N)`
+  and tells you to delete it and re-run the stage.
+
 ## Honesty notes
 
 - Clip scores measure hook, pace and self-containedness — **not virality**.

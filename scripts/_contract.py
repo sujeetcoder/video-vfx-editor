@@ -8,9 +8,44 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import traceback
+
+_SECRET_ENV_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.I)
+_MASK_PATTERNS = (
+    (re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|key)=)[^&\s\"']+"), r"\1***"),
+    (re.compile(r"(?i)(authorization:\s*(?:bearer|client-id|token)\s+)[^\s\"']+"), r"\1***"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{8,}"), r"\1***"),
+    (re.compile(r"\b(?:sk|pk|rk)-[A-Za-z0-9_\-]{8,}\b"), "***"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"), "***"),
+)
+
+
+def mask_secrets(value):
+    """Hide API keys and tokens: env values and key-like patterns become ***."""
+    if isinstance(value, dict):
+        return {k: mask_secrets(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [mask_secrets(v) for v in value]
+    if not isinstance(value, str) or not value:
+        return value
+    out = value
+    for name, val in list(os.environ.items()):
+        if _SECRET_ENV_RE.search(name) and val and len(val) >= 6 and not name.startswith("VFE_"):
+            if val in out:
+                out = out.replace(val, "***")
+            try:
+                from urllib.parse import quote
+                enc = quote(val, safe="")
+                if enc != val and enc in out:
+                    out = out.replace(enc, "***")
+            except Exception:  # noqa: BLE001 - masking must never fail
+                pass
+    for rx, repl in _MASK_PATTERNS:
+        out = rx.sub(repl, out)
+    return out
 
 EXIT_OK = 0
 EXIT_WARN = 2
@@ -42,8 +77,8 @@ class SkillError(Exception):
     def as_dict(self) -> dict:
         return {
             "kind": self.kind,
-            "detail": self.detail,
-            "fix": self.fix,
+            "detail": mask_secrets(self.detail),
+            "fix": mask_secrets(self.fix),
             "doc": self.doc,
             "retryable": self.retryable,
         }
@@ -71,7 +106,7 @@ class NeedsUserInput(SkillError):
 
 def log(msg: str) -> None:
     """Human-readable log line, always on stderr."""
-    print(f"[vfe] {msg}", file=sys.stderr, flush=True)
+    print(f"[vfe] {mask_secrets(msg)}", file=sys.stderr, flush=True)
 
 
 def add_common(parser: argparse.ArgumentParser, device: bool = True) -> None:
@@ -217,10 +252,14 @@ class StageRun:
             elif isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 return False
             else:
-                log("".join(traceback.format_exception(exc_type, exc, tb)))
+                detail = mask_secrets(f"unexpected error: {exc_type.__name__}: {exc}")
+                if os.environ.get("VFE_DEBUG") == "1":
+                    log("".join(traceback.format_exception(exc_type, exc, tb)))
+                else:
+                    log(f"ERROR {detail} (set VFE_DEBUG=1 to see the traceback)")
                 self.error = SkillError(
-                    f"{exc_type.__name__}: {exc}",
-                    fix="re-run with --json and attach the stderr log",
+                    detail,
+                    fix="re-run the same command; if it fails again set VFE_DEBUG=1 and read the stderr log",
                     retryable=True,
                 )
                 self.status = "fail"

@@ -165,6 +165,14 @@ def load_storyboard(root, state: dict, required: bool = False):
     if not data_path.is_file():
         raise InvalidInput(f"storyboard data file is missing beside {p}",
                            fix="run: python scripts/forge.py plan --json  (rebuilds the storyboard)")
-    rows = parse_storyboard(p.read_text(encoding="utf-8-sig"))
+    try:
+        text = p.read_text(encoding="utf-8-sig")
+    except PermissionError:
+        raise InvalidInput(f"cannot read storyboard file {p}: permission denied",
+                           fix="close the file in other apps, or check the folder permissions")
+    except OSError as exc:
+        raise InvalidInput(f"cannot read storyboard file {p}: {exc.strerror or exc}",
+                           fix="check the file exists and the drive is connected")
+    rows = parse_storyboard(text)
     data = read_json(data_path, {}) or {}
     return rows, data

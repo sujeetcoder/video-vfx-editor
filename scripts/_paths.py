@@ -94,19 +94,63 @@ def read_json(path, default=None):
     if not p.is_file():
         return default
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        # utf-8-sig: a Notepad BOM must not break a saved file
+        return json.loads(p.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise InvalidInput(
-            f"{p} is not valid JSON: {exc}",
+            f"{p} is not valid JSON (line {exc.lineno}): {exc.msg}",
             fix=f"delete {p.name} and re-run the stage, or restore it from git",
         )
+    except UnicodeDecodeError:
+        raise InvalidInput(f"{p} is not UTF-8 text",
+                           fix=f"save it again as UTF-8, or delete {p.name} and re-run the stage")
+    except PermissionError:
+        raise InvalidInput(f"cannot read {p}: permission denied",
+                           fix="close the file in other apps, or check the folder permissions")
+    except OSError as exc:
+        raise InvalidInput(f"cannot read {p}: {exc.strerror or exc}",
+                           fix="check the drive is connected and the path is right")
+
+
+def atomic_write_text(path, text: str, encoding: str = "utf-8", newline: str = "\n") -> Path:
+    """Write to a temp file beside the target, then rename: no half-written file stays."""
+    p = Path(path)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise InvalidInput(f"cannot create folder {p.parent}: {exc.strerror or exc}",
+                           fix="choose a project folder you can write to (--project PATH)")
+    tmp = p.with_name(f".{p.name}.tmp-{os.getpid()}-{time.time_ns()}")
+    try:
+        with open(tmp, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, p)
+    except PermissionError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise InvalidInput(f"cannot write {p}: permission denied",
+                           fix="close the file in other apps (Notepad, player), or choose a folder you can write to")
+    except OSError as exc:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise InvalidInput(f"cannot write {p}: {exc.strerror or exc}",
+                           fix="check free disk space and folder permissions, then re-run the stage")
+    return p
 
 
 def write_json(path, obj) -> Path:
-    p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(obj, indent=2, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
-    return p
+    """Atomic UTF-8 JSON (LF): a crash never leaves a half-written plan.json or check.json."""
+    text = json.dumps(obj, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+    return atomic_write_text(path, text)
 
 
 def ensure_edit(root, run_id: str | None = None, job: str = "edit", source: str | None = None) -> dict:
@@ -161,7 +205,13 @@ def record_stage(root, state: dict, name: str, artifact=None, status: str = "don
 
 
 def stage_done(state: dict, name: str) -> bool:
-    return state.get("stages", {}).get(name, {}).get("status") in ("done", "warn")
+    entry = state.get("stages", {}).get(name, {})
+    if entry.get("status") not in ("done", "warn"):
+        return False
+    artifact = entry.get("artifact")
+    if artifact and not Path(str(artifact)).exists():
+        return False          # the output is gone: the stage must run again
+    return True
 
 
 def append_decision(root, text: str) -> None:
@@ -223,9 +273,9 @@ class Lock:
 
     def _read_owner(self) -> dict:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8") or "{}")
+            data = json.loads(self.path.read_text(encoding="utf-8-sig") or "{}")
             return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return {}
 
     def stale_reason(self) -> str | None:
@@ -235,8 +285,8 @@ class Lock:
         age = time.time() - self.path.stat().st_mtime
         if pid and pid != os.getpid() and not pid_alive(pid):
             return f"owner pid {pid} is gone"
-        if not pid and age >= self.stale:
-            return f"no owner pid recorded and {int(age)}s old"
+        if not pid and age >= 2:
+            return f"no live owner recorded (file is {int(age)}s old, empty or corrupt)"
         if age >= self.stale * 6:  # a stage never runs this long
             return f"{int(age)}s old, past the stage timeout"
         return None
@@ -255,8 +305,7 @@ class Lock:
                 )
             log(f"WARN breaking stale lock {self.path.name}: {reason}")
             self.path.unlink(missing_ok=True)
-        self.path.write_text(json.dumps({**self.owner, "name": self.name}, indent=2) + "\n",
-                             encoding="utf-8")
+        atomic_write_text(self.path, json.dumps({**self.owner, "name": self.name}, indent=2) + "\n")
         return self
 
     def __exit__(self, *exc):

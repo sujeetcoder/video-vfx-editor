@@ -96,7 +96,14 @@ def apply(root: Path, args) -> dict:
     if not review_path.is_file() or not original_path.is_file():
         raise InvalidInput(f"no caption review file at {review_path}",
                            fix="run: python scripts/forge.py captions --json")
-    text = review_path.read_text(encoding="utf-8-sig")
+    try:
+        text = review_path.read_text(encoding="utf-8-sig")
+    except PermissionError:
+        raise InvalidInput(f"cannot read review file {review_path}: permission denied",
+                           fix="close the file in other apps, or check the folder permissions")
+    except OSError as exc:
+        raise InvalidInput(f"cannot read review file {review_path}: {exc.strerror or exc}",
+                           fix="check the file exists and the drive is connected")
     rows = parse_review(text)
     original = read_json(original_path, {}) or {}
     rebuilt = rebuild_words(rows, original.get("lines") or [])

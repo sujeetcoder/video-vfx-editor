@@ -339,10 +339,19 @@ def topic_prompt(result: dict, limit: int = 12) -> str:
 
 def load_model(size: str, plan: dict):
     _pyav_compat()
-    from faster_whisper import WhisperModel
-
-    return WhisperModel(size, device=plan["whisper"]["device"],
-                        compute_type=plan["whisper"]["compute_type"])
+    try:
+        from faster_whisper import WhisperModel
+        return WhisperModel(size, device=plan["whisper"]["device"],
+                            compute_type=plan["whisper"]["compute_type"])
+    except MissingCapability:
+        raise
+    except Exception as exc:  # noqa: BLE001 - offline or a missing model file
+        raise MissingCapability(
+            f"speech model '{size}' is not available (missing on disk or cannot download): {str(exc)[:160]}",
+            fix="connect once so the model downloads, or run: python install/ensure.py --install --models "
+                "(VFE_MODEL_DIR can point at a local model folder)",
+            doc="references/troubleshooting.md#asr",
+        )
 
 
 def decode(model, path: Path, lang: str, prompt: str, settings: dict,
@@ -841,8 +850,9 @@ def main(argv=None) -> int:
                        "text": " ".join(s["text"] for s in result.get("segments", [])).strip()})
         if not result["words"]:
             raise InvalidInput(
-                "transcript has no words (silent audio?)",
-                fix="check the audio track; run scripts/probe.py --loudness on the source",
+                "no speech found in the audio (the speech recogniser returned no words)",
+                fix="check the video has speech audio and it is not muted; "
+                    "run python scripts/probe.py <video> --loudness --json to see the level",
                 doc="references/troubleshooting.md#asr",
             )
         write_json(out_path, result)

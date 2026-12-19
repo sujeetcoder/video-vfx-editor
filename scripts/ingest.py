@@ -16,7 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _contract import InvalidInput, MissingCapability, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffprobe_json, is_url, project_root,  # noqa: E402
-                    record_stage, run_cmd, sha1_file, which, work_dir, write_json)
+                    read_json, record_stage, run_cmd, sha1_file, which, work_dir, write_json)
+from _robust import check_readable, input_checks, is_glob  # noqa: E402
 
 COOKIE_BROWSERS = ("chrome", "firefox", "edge", "safari", "brave")
 
@@ -38,23 +39,36 @@ def ingest_local(src: Path, root) -> dict:
     if not probe.get("streams"):
         raise InvalidInput(f"{src.name} has no readable streams",
                            fix="the container may be corrupt; try remuxing with ffmpeg -i in -c copy out")
+    streams = probe.get("streams") or []
+    vinfo = next((s for s in streams if s.get("codec_type") == "video"), {})
+    dur = (probe.get("format") or {}).get("duration") or vinfo.get("duration") or 0
+    check_info = {"duration": float(dur or 0), "width": int(vinfo.get("width") or 0),
+                  "height": int(vinfo.get("height") or 0),
+                  "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+                  "streams": streams}
+    pre = input_checks(src, check_info)
+    for note in pre["notes"]:
+        log(f"ingest: {note}")
+    for warning in pre["warnings"]:
+        log(f"WARN input: {warning}")
+    if pre["fatal"] is not None:
+        raise pre["fatal"]
     data = {
         "kind": "local",
         "source": str(src),
         "path": str(src),
         "key": key,
         "bytes": src.stat().st_size,
-        "duration": float((probe.get("format") or {}).get("duration") or 0),
+        "duration": round(float(dur or 0), 3),
         "cached": False,
+        "warnings": pre["warnings"],
     }
     write_json(meta, data)
     return data
 
 
 def _load(meta: Path) -> dict:
-    import json
-
-    return json.loads(meta.read_text(encoding="utf-8"))
+    return read_json(meta, {}) or {}
 
 
 def ingest_url(url: str, root, cookies: str | None, max_height: int, dry_run: bool) -> dict:
@@ -133,6 +147,9 @@ def main(argv=None) -> int:
                 )
             data = ingest_url(first, root, args.cookies_from_browser, args.max_height, args.dry_run)
         else:
+            raw = Path(str(first).strip().strip('"').strip("'")).expanduser()
+            if not is_glob(raw) and not Path(raw).is_dir():
+                check_readable(raw, "input file")
             files = expand_inputs(args.inputs)
             data = ingest_local(Path(files[0]), root)
             if len(files) > 1:

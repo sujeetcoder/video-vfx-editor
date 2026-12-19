@@ -208,6 +208,11 @@ def main(argv=None) -> int:
     state = ensure_edit(root)
 
     with stage("probe", args) as run:
+        from _robust import check_readable as _check_readable, input_checks as _input_checks, is_glob as _is_glob
+        for raw in args.inputs:
+            r = Path(str(raw).strip().strip('"').strip("'")).expanduser()
+            if not _is_glob(r) and not Path(r).is_dir():
+                _check_readable(r, "input file")
         files = expand_inputs(args.inputs)
         caps = capabilities(root)
         run.device = device_plan(args.device, caps)["resolved"]
@@ -215,6 +220,15 @@ def main(argv=None) -> int:
         for f in files:
             info = probe_file(Path(f), quick=args.quick, dry_run=args.dry_run,
                               lang_guess=not args.no_lang_guess)
+            if not args.dry_run:
+                pre = _input_checks(Path(f), info)
+                for note in pre["notes"]:
+                    log(f"probe: {note}")
+                for c in pre["checks"]:
+                    status = c["status"] if c["status"] != "fail" else "warn"
+                    run.add_check(c["id"], status, c["value"], c["target"])
+                if pre["fatal"] is not None:
+                    log(f"WARN input: {pre['fatal'].detail} ({pre['fatal'].fix})")
             if args.loudness and info.get("has_audio"):
                 info["loudness"] = loudness_snapshot(Path(f), dry_run=args.dry_run)
             results.append(info)

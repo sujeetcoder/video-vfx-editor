@@ -945,6 +945,7 @@ def main(argv=None) -> int:
         # Approved storyboard: use the picks it saved, never search stock again.
         from _storyboard import load_storyboard  # noqa: E402 - local helper
         sb_rows, sb_data = load_storyboard(root, state)
+        stock_failed = False
         if sb_rows is not None:
             kept = [r["id"] for r in sb_rows if r["kind"] == "broll" and r["keep"]]
             saved = {item.get("id"): item for item in (sb_data.get("broll") or [])}
@@ -953,11 +954,26 @@ def main(argv=None) -> int:
             count = int(sb_data.get("broll_requested") or count or len(inserts))
             log(f"broll: {len(inserts)} saved pick(s) from the storyboard (no new search)")
         else:
-            picks = analyze_picks(root, plan, transcript, duration, count, topic=topic,
-                                  dry_run=args.dry_run)
+            import stock as _stock  # noqa: E402 - local helper
+            from _robust import mask_secrets  # noqa: E402 - local helper
+            _stock.reset_failures()
+            try:
+                picks = analyze_picks(root, plan, transcript, duration, count, topic=topic,
+                                      dry_run=args.dry_run)
+            except Exception as exc:  # noqa: BLE001 - stock outage must not stop the edit
+                log(f"WARN b-roll search failed: {mask_secrets(str(exc))[:160]}; "
+                    "continuing with no b-roll (graphics and the rest still run)")
+                picks = {"inserts": [], "unresolved": [], "rejected": [], "queries": [],
+                         "slots": [], "skipped": [], "requested": count}
+                stock_failed = True
             inserts, unresolved, rejected = picks["inserts"], picks["unresolved"], picks["rejected"]
             queries_used, slots, skipped = picks["queries"], picks["slots"], picks["skipped"]
-            if slots and not inserts:
+            if slots and not inserts and _stock.failures() and not args.dry_run:
+                stock_failed = True
+            if stock_failed:
+                log("WARN stock search failed (network, key or rate limit): no b-roll this run; "
+                    "graphics and the rest of the edit continue")
+            elif slots and not inserts:
                 log("WARN no b-roll asset could be resolved; the shot is unchanged")
 
         share = sum(float(i["dur"]) for i in inserts) / duration if duration else 0.0
@@ -1033,6 +1049,7 @@ def main(argv=None) -> int:
                 "queries": list(dict.fromkeys(queries_used)),
                 "run_queries": list(dict.fromkeys(queries_used)),
                 "rejected": rejected, "rejected_count": len(rejected),
+                "stock_failed": stock_failed,
                 "sources": available_sources()})
             write_json(credits_json, {"video": str(out_path), "items": items, "stock_check": stock,
                                       "note": "credit_required=false means the licence asks for no credit"})
@@ -1047,14 +1064,21 @@ def main(argv=None) -> int:
         dead = [i for i in items if i.get("url_status") not in (200, 206, None)
                 and int(i.get("url_status") or 0) not in BLOCKED]
         run.add_check("broll", "pass" if inserts else "warn", len(inserts), f"{count} requested")
+        if stock_failed:
+            run.add_check("stock_search", "warn", "failed: no b-roll, continuing",
+                          "stock sources reachable (b-roll is optional)")
         run.add_check("broll_share", "pass" if share <= MAX_SHARE else "fail",
                       round(share * 100, 1), f"<= {MAX_SHARE * 100:.0f}% of the video")
         fills = [i for i in inserts if (i.get("coverage") or {}).get("changed") is not None]
         full = all(float(i["coverage"]["changed"]) >= 0.90 and float(i["coverage"]["edge_luma"]) >= 8
                    and i["rect"]["w"] == width and i["rect"]["h"] == height for i in fills)
-        run.add_check("broll_full_frame", "pass" if (inserts and full) else "fail",
-                      [i["coverage"].get("changed") for i in fills],
-                      "every insert covers >= 90% of the frame, no bars")
+        if stock_failed and not inserts:
+            run.add_check("broll_full_frame", "warn", "skipped: stock search failed, no b-roll",
+                          "every insert covers >= 90% of the frame, no bars")
+        else:
+            run.add_check("broll_full_frame", "pass" if (inserts and full) else "fail",
+                          [i["coverage"].get("changed") for i in fills],
+                          "every insert covers >= 90% of the frame, no bars")
         run.add_check("broll_hero_layout", "pass" if hero_used <= 1 else "fail", hero_used,
                       "0 or 1 hero insert per video")
         run.add_check("broll_credits", "pass" if not missing_credit else "fail",

@@ -204,6 +204,14 @@ def do_run(state: dict, root: Path, args):
         name = next_stage(state)
         if name is None:
             break
+        entry = (state.get("stages") or {}).get(name) or {}
+        if entry.get("status") in ("done", "warn"):
+            # marked done but its output file is missing (deleted or half-written): run it again
+            log(f"WARN stage '{name}' is marked done but its output is missing "
+                f"({entry.get('artifact')}); running it again")
+            state["stages"].pop(name, None)
+            (state.get("artifacts") or {}).pop(name, None)
+            save_state(root, state)
         # a stage that exits 0 without recording itself would loop forever
         stuck_n = stuck_n + 1 if name == stuck_name else 1
         stuck_name = name
@@ -236,8 +244,11 @@ def do_run(state: dict, root: Path, args):
             raise
         payload = _parse_json(proc.stdout)
         if proc.returncode not in (0, 2):
+            from _contract import mask_secrets  # noqa: E402 - local helper
             err = (payload or {}).get("error") or {
                 "kind": "internal_error", "detail": (proc.stderr or "")[-500:]}
+            err = {**err, "detail": mask_secrets(err.get("detail")),
+                   "fix": mask_secrets(err.get("fix"))}
             failure = {"stage": name, **err}
             state = read_json(edit_dir(root) / "state.json", state)
             state.setdefault("errors", []).append({"stage": name, "detail": err.get("detail")})
@@ -324,6 +335,7 @@ def main(argv=None) -> int:
                           help="stage name such as transitions, or leave out to clear every forge lock")
     p_unlock.add_argument("--force", action="store_true",
                           help="break the lock even when its owner still runs")
+    sub.add_parser("doctor", help="check tools, profiles, word list, keys, disk and write access")
     p_appr = sub.add_parser("approve")
     p_appr.add_argument("ids", nargs="*", help="candidate ids, e.g. 1 4 7")
     p_appr.add_argument("--all", action="store_true")
@@ -425,6 +437,32 @@ def main(argv=None) -> int:
                 exc_cls = KIND_MAP.get(failure.get("kind", ""), SkillError)
                 run.fail(exc_cls(f"{failure.get('stage')}: {failure.get('detail')}",
                                  fix=failure.get("fix"), doc=failure.get("doc")))
+
+        elif cmd == "doctor":
+            from doctor import collect, format_table  # noqa: E402 - local helper
+            checks = collect(root)
+            for c in checks:
+                run.add_check(c["id"], c["status"], c["value"], c["target"])
+            fails = [c for c in checks if c["status"] == "fail"]
+            warns = [c for c in checks if c["status"] == "warn"]
+            if not args.json:
+                print(f"video-vfx-editor doctor - project {root}")
+                print("-" * 92)
+                print(format_table(checks))
+                print("-" * 92)
+                print(f"{len(checks)} checks: {len(checks) - len(fails) - len(warns)} PASS, "
+                      f"{len(warns)} WARN, {len(fails)} FAIL")
+                run.quiet = True      # the table above is the whole report
+            run.ok(output={"summary": {"pass": len(checks) - len(fails) - len(warns),
+                                         "warn": len(warns), "fail": len(fails)},
+                           "fixes": {c["id"]: c["fix"] for c in checks if c.get("fix")}},
+                   next_cmd="python scripts/forge.py resume --json")
+            if fails:
+                first = fails[0]
+                run.fail(FailedCheck(f"{first['id']} failed: {first['value']}",
+                                     fix=first.get("fix") or "read the doctor table"))
+            elif warns:
+                run.status = "warn"
 
         elif cmd == "learn":
             from learn import learn_video  # noqa: E402 - local helper
