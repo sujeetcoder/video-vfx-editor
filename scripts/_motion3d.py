@@ -23,16 +23,27 @@ RENDER_TIMEOUT = 600
 
 
 def renderer(root, node=None):
-    """Return the renderer paths when node and the local packages exist."""
-    script = Path(root) / "motion3d" / "render.mjs"
+    """Return the renderer paths when node and the local packages exist.
+
+    The renderer and `node_modules` usually live in the skill folder, while a
+    run's project folder can be anywhere. Look in the project first, then in
+    the skill folder that holds these scripts.
+    """
+    skill = Path(__file__).resolve().parents[1]
+    script = None
+    for base in (Path(root), skill):
+        cand = base / "motion3d" / "render.mjs"
+        if cand.is_file():
+            script = cand
+            break
     node_bin = node or shutil.which("node")
-    if not node_bin or not script.is_file():
+    if not node_bin or script is None:
         return None
-    modules = Path(root) / "node_modules"
-    missing = [d for d in DEPS if not (modules / d).is_dir()]
-    if missing:
-        return None
-    return {"node": node_bin, "script": str(script), "modules": str(modules)}
+    for base in (Path(root), skill):
+        modules = base / "node_modules"
+        if all((modules / d).is_dir() for d in DEPS):
+            return {"node": node_bin, "script": str(script), "modules": str(modules)}
+    return None
 
 
 def pick_3d(cards: list) -> tuple[list, list]:
@@ -63,7 +74,8 @@ def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
     if fonts:
         cmd += ["--fonts", str(fonts)]
     started = time.time()
-    done = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, timeout=RENDER_TIMEOUT)
+    done = subprocess.run(cmd, cwd=str(Path(paths["script"]).parent.parent),
+                          capture_output=True, text=True, timeout=RENDER_TIMEOUT)
     if done.returncode != 0:
         raise RuntimeError(f"3D render failed: {(done.stderr or done.stdout)[-400:]}")
     marker = json.loads((done.stdout or "").strip().splitlines()[-1])

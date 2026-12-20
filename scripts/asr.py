@@ -59,7 +59,7 @@ WINDOW_S = 20.0        # long files are decoded in windows of this length
 WINDOW_PAD = 1.0       # ...with this much overlap, trimmed at the stitch
 SHORT_GAP = 0.8        # a dropped word often leaves a gap shorter than HOLE_GAP
 LONG_WORD = 1.0        # a single word this slow usually hides a dropped phrase
-HEAL_VERSION = 2       # bump when the healing rules change: the cache then re-decodes
+HEAL_VERSION = 3       # bump when the healing rules change: the cache then re-decodes
 SHORT_PROMPT = "ये हिंदी में बोला गया है, शब्द साफ़ हैं।"
 # Pairs the decoder genuinely mixes on this kind of speech: the left form is
 # never a real Hindi word in this context, so the repair is safe.
@@ -70,6 +70,7 @@ CONFUSIONS = {
     "भ्रुषटतंत्र": "भ्रष्ट तंत्र", "पोरे": "पूरे", "जगुरुकता": "जागरूकता",
     "सातियों": "साथियों", "क्योंकी": "क्योंकि", "पारदर्शन": "पारदर्शन",
     "वीभाग": "विभाग", "लोकतांत्रिक": "लोकतांत्रिक", "साथियो": "साथियों",
+    "एख": "एक",
 }
 
 # Audio preparation: cut the room rumble under 80 Hz, then normalise the speech
@@ -158,6 +159,34 @@ def split_fused(result: dict) -> list:
         result["words"] = out
         result["segments"] = rebuild_segments(result["words"])
     return changed
+
+
+def drop_overlaps(result: dict) -> list:
+    """Remove duplicate tokens left by the healing pass at the same spoken spot.
+
+    A short-gap decode with a pad on both sides can add a word the main pass
+    already placed, or a tail piece of it ('नमस्कार' + 'मस्कार'), at overlapping
+    times. Keep one token per spot so captions and the accuracy gate see the
+    words once.
+    """
+    out, dropped = [], []
+    for word in result.get("words") or []:
+        tok = str(word.get("w", "")).strip(WORD_EDGE)
+        if out and tok:
+            prev = out[-1]
+            ptok = str(prev.get("w", "")).strip(WORD_EDGE)
+            s0, e0 = float(word.get("s", 0) or 0), float(word.get("e", 0) or 0)
+            ps, pe = float(prev.get("s", 0) or 0), float(prev.get("e", 0) or 0)
+            over = min(e0, pe) - max(s0, ps)
+            dur = e0 - s0
+            if over > 0 and (tok == ptok or (dur > 0 and over / dur >= 0.8 and s0 >= ps - 0.01)):
+                dropped.append({"word": word.get("w"), "kept": prev.get("w"), "s": round(s0, 2)})
+                continue
+        out.append(word)
+    if dropped:
+        result["words"] = out
+        result["segments"] = rebuild_segments(out)
+    return dropped
 
 
 def apply_fixes(result: dict, fixes: dict) -> dict:
@@ -834,6 +863,11 @@ def main(argv=None) -> int:
                                    args.profile, work, total_s)
             if slow:
                 result.setdefault("healed", []).extend(slow)
+        if backend == "faster":
+            dropped = drop_overlaps(result)
+            if dropped:
+                result["dropped_dupes"] = dropped
+                log(f"dropped {len(dropped)} duplicate overlapping word(s) after healing")
         # The speaker's own fixed spelling wins over the built-in confusion table.
         apply_fixes(result, {**CONFUSIONS, **(glossary["fixes"] or {})})
         # Snap only to content terms. A fix value such as "मुझे" is one letter from

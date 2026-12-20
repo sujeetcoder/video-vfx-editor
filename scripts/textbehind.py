@@ -180,6 +180,20 @@ def main(argv=None) -> int:
         width = int(stream.get("width") or 1920)
         height = int(stream.get("height") or 1080)
 
+        if args.from_plan and not args.text:
+            cards = (plan.get("graphics") or {}).get("cards") or []
+            if cards and "key-claim" not in cards:
+                # No key-claim card in this style profile (for example tutorial): nothing to build.
+                name = (plan.get("profile") or {}).get("name") or "current"
+                log(f"text behind: not planned for profile '{name}' (graphic cards: {', '.join(cards)})")
+                if not args.dry_run:
+                    record_stage(root, state, "textbehind", path, effect="none")
+                run.add_check("text_behind", "pass", "skipped: not planned",
+                              "key-claim card scheduled by the profile")
+                run.ok(output=str(path), artifacts=[str(path)],
+                       next_cmd=f'python scripts/caption.py "{path}" --burn')
+                return 0
+
         transcript_path = (state.get("artifacts") or {}).get("asr")
         transcript = read_json(transcript_path, {}) if transcript_path else {}
         text = args.text
@@ -198,8 +212,26 @@ def main(argv=None) -> int:
             raise InvalidInput("no person mask next to the input",
                                fix="run chroma.py first: it writes presenter-mask.mp4")
         bg = args.bg or (plan.get("assets") or {}).get("background")
+        if (not bg or not Path(bg).is_file()) and not args.dry_run:
+            # The plate is the background the chroma stage keyed the presenter onto:
+            # the supplied image if there was one, else its flat backdrop colour.
+            chroma_out = (state.get("artifacts") or {}).get("chroma")
+            cj = Path(chroma_out).with_name("chroma.json") if chroma_out else None
+            info = read_json(cj, {}) if cj and cj.is_file() else {}
+            cand = info.get("backdrop")
+            if cand and Path(cand).is_file():
+                bg = cand
+            elif info.get("bg_color"):
+                solid = work / "plate-solid.png"
+                run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-f", "lavfi",
+                         "-i", f"color=c={info['bg_color']}:s={width}x{height}:d=1",
+                         "-frames:v", "1", str(solid)], timeout=120)
+                bg = str(solid)
+                log(f"plate: chroma backdrop colour {info['bg_color']} (no background image supplied)")
         if not bg or not Path(bg).is_file():
-            raise InvalidInput("no plate image", fix="add a background to plan.assets.background")
+            raise InvalidInput("no plate image",
+                               fix="add a background image to the project (the shoot folder background.png), "
+                                   "or pass --bg IMAGE")
         bg = Path(expand_inputs([bg])[0])
 
         # The claim lands on the graded beat, so one frame carries B&W, big text and the caption.

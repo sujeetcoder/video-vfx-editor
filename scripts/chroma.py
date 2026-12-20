@@ -253,7 +253,9 @@ def main(argv=None) -> int:
         blend = args.blend if args.blend is not None else sweep_result["best"]["blend"]
 
         analysis = {"key": key, "clusters": sample["clusters"], "sweep": sweep_result,
-                    "chosen": {"similarity": sim, "blend": blend}}
+                    "chosen": {"similarity": sim, "blend": blend},
+                    "backdrop": str(args.bg) if args.bg else None,
+                    "bg_color": None if args.bg else args.bg_color}
         write_json(work / "chroma.json", analysis)
         coverage = sweep_result["best"]["coverage"]
         lo, hi = TARGET_COVERAGE

@@ -432,3 +432,46 @@ def test_doctor_flags_missing_wordlist_and_unwritable_edit(tmp_path, monkeypatch
     assert st["profiles"]["status"] == "fail" and st["profiles"]["fix"]
     ok, detail = _robust.check_folder_writable(tmp_path / "no" / "such" / "dir")
     assert ok is False and "does not exist" in detail
+
+
+# ------------------------------------------------------------------ textbehind skip
+def test_textbehind_skips_when_profile_has_no_key_claim(tmp_path, capsys):
+    import textbehind
+    root = _project(tmp_path)
+    clip = tmp_path / "graded.mp4"
+    _make_clip(clip, 2.5, True)
+    plan = {"profile": {"name": "tutorial", "numbers": {"graphic_cards": ["lower-third", "end-card"]}},
+            "graphics": {"cards": ["lower-third", "end-card"]}, "assets": {"background": None}}
+    plan_path = root / "edit" / "work" / "plan.json"
+    _paths.write_json(plan_path, plan)
+    _paths.save_state(root, _paths.new_state(run_id="r1", job="edit"))
+    state = _paths.ensure_edit(root)
+    state["artifacts"]["plan"] = str(plan_path)
+    _paths.save_state(root, state)
+    rc = textbehind.main([str(clip), "--from-plan", "--json", "--project", str(root)])
+    assert rc == 0
+    env = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert env["status"] == "ok"
+    assert any(c["id"] == "text_behind" and c["status"] == "pass" and "skipped" in str(c["value"])
+               for c in env["checks"])
+    st = _paths.read_json(root / "edit" / "state.json")
+    assert st["stages"]["textbehind"]["effect"] == "none"
+    assert "manifest" not in st["stages"]["textbehind"]      # gate reports "not planned"
+
+
+def test_asr_drop_overlaps_removes_duplicate_healed_words():
+    r = {"words": [{"w": "वक्त", "s": 7.36, "e": 7.6}, {"w": "आ", "s": 7.6, "e": 7.88},
+                   {"w": "आ", "s": 7.6, "e": 7.9}, {"w": "चुका", "s": 7.9, "e": 8.22},
+                   {"w": "नमस्कार", "s": 8.82, "e": 9.32}, {"w": "मस्कार", "s": 9.09, "e": 9.31},
+                   {"w": "साथियों", "s": 9.31, "e": 9.83}], "segments": []}
+    dropped = asr.drop_overlaps(r)
+    assert [d["word"] for d in dropped] == ["आ", "मस्कार"]
+    assert [w["w"] for w in r["words"]] == ["वक्त", "आ", "चुका", "नमस्कार", "साथियों"]
+    assert asr.CONFUSIONS.get("एख") == "एक"
+
+
+def test_motion3d_renderer_found_for_project_outside_skill(tmp_path):
+    import _motion3d
+    paths = _motion3d.renderer(tmp_path)
+    assert paths and Path(paths["script"]).resolve() == (SCRIPTS.parent / "motion3d" / "render.mjs").resolve()
+    assert Path(paths["modules"]).is_dir()
