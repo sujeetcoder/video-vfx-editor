@@ -198,3 +198,13 @@ def test_candidate_table_header():
     table = candidate_table(payload)
     assert table.startswith("| id |")
     assert "secret" in table
+
+
+def test_protest_footage_with_a_speech_tag_is_not_a_talk():
+    import broll
+    assert broll.bad_title("guest lecture, speech, seminar, classroom")
+    assert broll.bad_title("family photo session, studio")
+    assert broll.bad_title("movie trailer, action, title card")
+    assert not broll.bad_title("protest, demonstration, rally, crowd, people, megaphone, "
+                               "flag, banner, placard, speech, applause, activist, assembly")
+    assert not broll.bad_title("street food, cooking, market, outdoor")

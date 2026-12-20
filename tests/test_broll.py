@@ -192,3 +192,18 @@ def test_an_indian_corruption_clip_still_passes():
     rel = broll.relevance(clip, verdict, text)
     assert rel["ok"], rel["reason"]
     assert "documents" in rel["reason"] or "office" in rel["reason"]
+
+
+def test_spacing_checks_every_kept_slot_in_both_directions():
+    # the later sentence has more hits, so it is ranked first; the earlier good
+    # sentence 15 s before it must still be kept (10 s apart rule works both ways)
+    segs = [seg(20, 27, "गांव में बाजार और किसान और सड़क"),
+            seg(35, 41, "स्कूल और अस्पताल और बिजली और पैसा")]
+    slots, skipped = broll.plan_inserts(segs, PLAN, 70.0, 2)
+    assert [s["start"] for s in slots] == [20, 35]
+    assert not any("too close" in s["why"] for s in skipped)
+    close = [seg(35, 41, "स्कूल और अस्पताल और बिजली और पैसा"),
+             seg(40, 46, "गांव में बाजार और किसान और सड़क")]
+    slots2, skipped2 = broll.plan_inserts(close, PLAN, 70.0, 2)
+    assert [s["start"] for s in slots2] == [35]
+    assert any("too close" in s["why"] for s in skipped2)

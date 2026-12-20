@@ -327,13 +327,13 @@ def fit_item(asset: dict, concepts: dict, media: dict | None = None) -> dict:
     elif dur > 90.0:
         score -= 0.2
     score = round(score, 2)
+    bad = bad_title(title)
     reason = "score threshold met" if score >= MIN_FIT_SCORE else f"score {score:.2f} below {MIN_FIT_SCORE:.2f}"
-    if any(bad in title for bad in BAD_TITLE):
+    if bad:
         reason = "a talk, lecture or trailer title, not footage"
     elif place_only or not has_object_action:
         reason = "no sentence object/action match; place or number cannot support a pick"
-    ok = (score >= MIN_FIT_SCORE and has_object_action and not place_only
-          and not any(bad in title for bad in BAD_TITLE))
+    ok = (score >= MIN_FIT_SCORE and has_object_action and not place_only and not bad)
     return {"ok": ok, "fit": score, "score": score, "matched": matched,
             "breakdown": breakdown, "has_object_action": has_object_action,
             "place_only": place_only, "threshold": MIN_FIT_SCORE, "reason": reason}
@@ -425,11 +425,13 @@ def plan_inserts(segments: list, plan: dict, duration: float, count: int) -> tup
         ranked.append({"score": len(hits), "hits": hits, "start": start, "end": end, "text": text})
     # strongest sentences first, then in time order: a good sentence beats an early one
     ranked.sort(key=lambda c: (-c["score"], c["start"]))
-    kept, last_start = [], -MIN_GAP
+    kept = []
     for cand in ranked:
         if len(kept) >= count:
             break
-        if cand["start"] - last_start < MIN_GAP:
+        # ranked by score, not by time: compare with every kept slot, both directions,
+        # so a good earlier sentence is not dropped because a later one ranked first
+        if any(abs(cand["start"] - k["start"]) < MIN_GAP for k in kept):
             skipped.append({"text": cand["text"], "why": f"too close to the previous insert ({MIN_GAP:.0f} s apart)"})
             continue
         end = min(cand["end"], cand["start"] + MAX_LEN)
@@ -440,7 +442,6 @@ def plan_inserts(segments: list, plan: dict, duration: float, count: int) -> tup
         kept.append({"index": len(kept) + 1, "start": round(cand["start"], 3),
                      "dur": round(dur, 3), "end": round(cand["start"] + dur, 3),
                      "text": cand["text"], "hits": cand["hits"], "score": cand["score"]})
-        last_start = cand["start"]
     kept.sort(key=lambda c: c["start"])
     for i, ins in enumerate(kept, 1):
         ins["index"] = i
@@ -538,10 +539,25 @@ def local_asset(path: Path) -> dict:
 
 
 # A clip called '... interview' or '... lecture' is a person talking, not b-roll.
-BAD_TITLE = ("documentary", "interview", "lecture", "speech", "talk", "conference",
-             "press", "podcast", "webinar", "session", "trailer", "title", "logo",
-             "opening credits", "making of", "tutorial", "review", "album", "song",
+# Some words only mean a talk when the clip is not clearly real footage: a protest
+# clip tagged 'speech, megaphone, rally, crowd' is footage, not a lecture.
+BAD_TITLE = ("documentary", "interview", "lecture", "conference",
+             "podcast", "webinar", "trailer", "logo",
+             "opening credits", "making of", "tutorial", "album", "song",
              "seminar", "panel discussion", "debate", "keynote", "webcast")
+SOFT_BAD_TITLE = ("speech", "talk", "press", "session", "review", "title")
+FOOTAGE_TITLE = ("protest", "rally", "demonstration", "march", "crowd", "megaphone",
+                 "placard", "banner", "street", "outdoor", "footage", "nature", "timelapse")
+
+
+def bad_title(title: str) -> bool:
+    """True when a stock title names a talk, trailer or graphic instead of footage."""
+    text = str(title or "").lower()
+    if any(bad in text for bad in BAD_TITLE):
+        return True
+    if not any(bad in text for bad in SOFT_BAD_TITLE):
+        return False
+    return not any(good in text for good in FOOTAGE_TITLE)
 VIDEO_MAX = 240.0   # a 40-minute lecture is not footage
 MAX_DOWNLOADS = 3   # per query: three tries, then the next query
 FETCH_BUDGET = 10   # new downloads per stage run; cache hits do not count
