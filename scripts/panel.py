@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _contract import InvalidInput, SkillError, add_common, log, mask_secrets  # noqa: E402
 from _robust import read_text_checked  # noqa: E402
-from _paths import ensure_edit, project_root  # noqa: E402
+from _paths import ensure_edit, project_root, save_state  # noqa: E402
 from _review import format_row as rv_format_row  # noqa: E402
 from _review import parse_review  # noqa: E402
 from _storyboard import (CARD_KINDS, format_row as sb_format_row,  # noqa: E402
@@ -62,6 +62,29 @@ def _row_line_indexes(lines: list) -> list:
             continue
         out.append(i)
     return out
+
+
+def _invalidate_from(panel: "Panel", from_stage: str) -> list:
+    """Mark stages from `from_stage` on as pending so `forge render` picks the edit up.
+
+    A saved storyboard edit must reach the picture, and a saved caption edit must be
+    burned again even when an older final video already exists.
+    """
+    from forge import EDIT_STAGES  # noqa: E402 - local helper, one stage order
+    state = panel.state()
+    if state.get("job") == "clip" or from_stage not in EDIT_STAGES:
+        return []
+    cleared = []
+    for name in EDIT_STAGES[EDIT_STAGES.index(from_stage):]:
+        if name in (state.get("stages") or {}):
+            state["stages"].pop(name, None)
+            cleared.append(name)
+        if name in (state.get("artifacts") or {}):
+            state["artifacts"].pop(name, None)
+    if cleared:
+        save_state(panel.root, state)
+        log(f"panel: marked {len(cleared)} stage(s) from '{from_stage}' for re-render")
+    return cleared
 
 
 def apply_storyboard_updates(panel: "Panel", updates: dict) -> dict:
@@ -101,6 +124,7 @@ def apply_storyboard_updates(panel: "Panel", updates: dict) -> dict:
     final_text = "\n".join(out_lines) + "\n"
     parse_storyboard(final_text)
     path.write_text(final_text, encoding="utf-8", newline="\n")
+    _invalidate_from(panel, "broll")      # b-roll, cards, mix and picture read the storyboard
     return {"rows": storyboard_rows(panel)["rows"], "text": final_text}
 
 
@@ -188,6 +212,7 @@ def apply_caption_updates(panel: "Panel", updates: list) -> dict:
     final_text = "\n".join(out_lines) + "\n"
     parse_review(final_text)
     path.write_text(final_text, encoding="utf-8", newline="\n")
+    _invalidate_from(panel, "review")     # apply the edit, burn, mix, export, check again
     return {"rows": caption_rows(panel)["rows"], "text": final_text}
 
 

@@ -475,3 +475,38 @@ def test_motion3d_renderer_found_for_project_outside_skill(tmp_path):
     paths = _motion3d.renderer(tmp_path)
     assert paths and Path(paths["script"]).resolve() == (SCRIPTS.parent / "motion3d" / "render.mjs").resolve()
     assert Path(paths["modules"]).is_dir()
+
+
+def test_panel_edits_mark_later_stages_for_rerender(tmp_path):
+    root = _project(tmp_path)
+    work = root / "edit" / "work"
+    (work / "review").mkdir(parents=True)
+    (work / "sb").mkdir(parents=True)
+    sb = work / "sb" / "storyboard.txt"
+    sb.write_text("[motion cards]\ncard-1 | 00:00:01,000 | 00:00:02,500 | yes | lower-third | Title\n"
+                  "[b-roll]\nbroll-1 | 00:00:03,000 | 00:00:05,000 | yes | broll | query: x\n",
+                  encoding="utf-8", newline="\n")
+    _paths.write_json(work / "sb" / "storyboard-data.json", {})
+    rv = work / "review" / "captions.txt"
+    rv.write_text("00:00:00,000 --> 00:00:01,200 | पहली पंक्ति\n00:00:01,200 --> 00:00:02,500 | दूसरी पंक्ति\n",
+                  encoding="utf-8", newline="\n")
+    state = _paths.ensure_edit(root)
+    state["stages"] = {k: {"status": "done"} for k in
+                       ("asr", "storyboard", "broll", "grade", "captions", "review",
+                        "bleep", "caption", "graphics", "audio", "export", "check")}
+    state["artifacts"] = {"asr": "a.json", "storyboard": str(sb), "captions": str(rv),
+                          "broll": "b.mp4", "grade": "g.mp4", "review": "w.json",
+                          "caption": "c.mp4", "export": "e.mp4", "check": "k.json"}
+    _paths.save_state(root, state)
+    p = panel.Panel(root)
+    panel.apply_caption_updates(p, [{"index": 1, "text": "बदली हुई पंक्ति"}])
+    st = _paths.read_json(root / "edit" / "state.json")
+    assert "captions" in st["stages"] and "asr" in st["stages"]
+    for k in ("review", "bleep", "caption", "graphics", "audio", "export", "check"):
+        assert k not in st["stages"] and k not in st["artifacts"], k
+    assert "बदली हुई पंक्ति" in rv.read_text(encoding="utf-8")
+    panel.apply_storyboard_updates(p, {"broll-1": {"keep": "no"}})
+    st = _paths.read_json(root / "edit" / "state.json")
+    assert "asr" in st["stages"] and "storyboard" in st["stages"]
+    assert "broll" not in st["stages"] and "grade" not in st["stages"]
+    assert "storyboard" in st["artifacts"]
