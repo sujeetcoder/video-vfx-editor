@@ -151,7 +151,11 @@ scene.add(new THREE.AmbientLight(0xffffff, 0.55));
 
 // world scale: 240 texture px per world unit
 const PX = 300;                      // smaller card: leaves the caption band free
-const BASE_Y = 0.18;
+// 16:9 talking heads keep the face in the middle: put the card in the lower third,
+// between the chin and the caption band, and a little smaller. Vertical reels stay centred.
+const LANDSCAPE = W > H;
+const BASE_Y = LANDSCAPE ? -0.77 : 0.18;
+const CARD_SCALE = LANDSCAPE ? 0.62 : 1.0;
 const planeW = TW / PX;
 const planeH = TH / PX;
 const slabW = planeW + 0.34;
@@ -247,7 +251,7 @@ function setTime(t) {
   card.position.x = 0.28 * (1 - enterRot);
   card.rotation.x = 0.30 * (1 - enterRot);
   card.rotation.y = -0.34 * (1 - enterRot) + 0.02 * Math.sin(t * 0.9);
-  card.scale.setScalar(0.93 + 0.07 * enter);
+  card.scale.setScalar((0.93 + 0.07 * enter) * CARD_SCALE);
 
   slabMat.opacity = 0.88 * fade;
   textMat.opacity = fade;
