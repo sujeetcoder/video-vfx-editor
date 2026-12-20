@@ -207,3 +207,25 @@ def test_spacing_checks_every_kept_slot_in_both_directions():
     slots2, skipped2 = broll.plan_inserts(close, PLAN, 70.0, 2)
     assert [s["start"] for s in slots2] == [35]
     assert any("too close" in s["why"] for s in skipped2)
+
+
+def test_zero_broll_inserts_warns_but_does_not_fail_full_frame(tmp_path, monkeypatch):
+    import check
+    gates = check.broll_gates(tmp_path / "chroma.mp4",
+                              {"inserts": [], "requested": 1, "share": 0.0,
+                               "width": 1920, "height": 1080, "frame": {"w": 1920, "h": 1080}},
+                              {"items": []}, 60.0)
+    by = {g["id"]: g for g in gates}
+    assert by["broll_count"]["status"] == "warn"
+    assert "broll_full_frame" not in by
+    assert not [g for g in gates if g["status"] == "fail"]
+    monkeypatch.setattr(check, "run_cmd", lambda *a, **k: (0, ""))
+    ins = {"rect": {"x": 0, "y": 0, "w": 1920, "h": 1080}, "coverage": {"changed": 0.5, "edge_luma": 30.0},
+           "in": 5.0, "dur": 4.0, "title": "x", "license": "l", "license_url": "u",
+           "source_url": "https://x", "url_status": 200, "provider": "pixabay"}
+    gates2 = check.broll_gates(tmp_path / "chroma.mp4",
+                               {"inserts": [ins], "requested": 1, "share": 0.1,
+                                "width": 1920, "height": 1080, "frame": {"w": 1920, "h": 1080}},
+                               {"items": [ins]}, 60.0)
+    by2 = {g["id"]: g for g in gates2}
+    assert by2["broll_full_frame"]["status"] == "fail"

@@ -509,9 +509,9 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
                        "value": value, "target": target, "fix": None if ok else fix})
 
     share = float(manifest.get("share") or 0.0)
-    add("broll_count", "pass" if inserts else "warn", len(inserts),
+    add("broll_count", bool(inserts), len(inserts),
         f"{manifest.get('requested', 0)} requested",
-        "no sentence named a concrete thing, or no source matched — widen --query")
+        "no sentence named a concrete thing, or no source matched — widen --query", warn_only=True)
     add("broll_share", share <= 0.40, round(share * 100, 1), "<= 40% of the video",
         "lower the b-roll count or the insert length")
     # every insert must cover the whole frame: no panel, no bars, no letterbox
@@ -525,10 +525,11 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
     coverage = [round(float((i.get("coverage") or {}).get("changed") or 0), 3) for i in full]
     edges = [float((i.get("coverage") or {}).get("edge_luma") or 0) for i in full]
     covers = bool(coverage) and min(coverage) >= 0.90 and min(edges) >= 8
-    add("broll_full_frame", geometry and covers,
-        {"frame_changed": coverage, "edge_luma": edges},
-        ">= 90% of the frame changes, no bars",
-        "the insert is not filling the frame; check the cover crop in broll.py")
+    if full:  # no insert, nothing to measure: broll_count already warns about that
+        add("broll_full_frame", geometry and covers,
+            {"frame_changed": coverage, "edge_luma": edges},
+            ">= 90% of the frame changes, no bars",
+            "the insert is not filling the frame; check the cover crop in broll.py")
     hero = [i for i in inserts if i.get("layout") == "hero-circle"]
     add("broll_hero_layout", len(hero) <= 1, len(hero), "0 or 1 hero insert per video",
         "only the biggest insert may use the circular layout")
