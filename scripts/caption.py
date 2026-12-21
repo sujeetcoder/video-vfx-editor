@@ -267,9 +267,11 @@ def face_boxes(path: Path, times: list, width: int, height: int) -> list:
                 continue
             fh, fw = frame.shape[:2]
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            # 6 neighbours: at 5 the cascade also fires on a hoodie print at the
-            # bottom of the frame, which reads as a face under the captions
-            for (x, y, w, h) in cascade.detectMultiScale(gray, 1.15, 6, minSize=(40, 40)):
+            # 9 neighbours: at 5-6 the cascade also fires on a hoodie print and on
+            # a raised hand (a fist next to the face reads as a second face under
+            # the captions), and at 7-8 the hand still slips through. At 9 the
+            # presenter's own face is still found and the false boxes are gone.
+            for (x, y, w, h) in cascade.detectMultiScale(gray, 1.15, 9, minSize=(40, 40)):
                 out.append({"t": round(float(t), 2),
                             "x": int(x * width / fw), "y": int(y * height / fh),
                             "w": int(w * width / fw), "h": int(h * height / fh)})

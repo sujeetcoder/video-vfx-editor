@@ -251,6 +251,12 @@ def do_run(state: dict, root: Path, args):
                    "fix": mask_secrets(err.get("fix"))}
             failure = {"stage": name, **err}
             state = read_json(edit_dir(root) / "state.json", state)
+            # a stage that recorded itself and then failed its own check must not stay
+            # "done": the next run would skip it and build on a half-good output
+            stages = state.get("stages") or {}
+            if name in stages:
+                stages.pop(name, None)
+                (state.get("artifacts") or {}).pop(name, None)
             state.setdefault("errors", []).append({"stage": name, "detail": err.get("detail")})
             save_state(root, state)
             break
