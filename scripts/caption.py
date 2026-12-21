@@ -476,7 +476,10 @@ def main(argv=None) -> int:
         bad = safe_zone_ok(lines, max_chars, max_words)
         # A one-word-per-line preset animates every cue: count the cues, not the
         # multi-word lines, or a full karaoke burn would report zero.
-        animated = (len(lines) if lines and max_words <= 1
+        # A one-word style (shorts-pop [1,1]) puts every word on its own cue; that
+        # cue is the animated word. Counting only multi-word lines reported 0.
+        single = bool(lines) and all(len(line) == 1 for line in lines)
+        animated = (len(lines) if single
                     else sum(1 for line in lines if len(line) > 1))
         sidecar = work / "captions.json"
         if not args.dry_run:
