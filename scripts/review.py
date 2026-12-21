@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, project_root, read_json, record_stage, work_dir,  # noqa: E402
                     write_json)
-from _review import build_review, parse_review, rebuild_words  # noqa: E402
+from _review import build_review, parse_review, rebuild_words, safe_end  # noqa: E402
 from caption import DEFAULT_STYLE, chunk_words, line_budget, load_preset  # noqa: E402
 
 REVIEW_NAME = "captions.txt"
@@ -39,10 +39,10 @@ def original_lines(lines: list) -> list:
     out = []
     for ln in lines:
         start = float(ln[0].get("s", 0))
-        end = float(ln[-1].get("e", start + 0.6))
+        end = safe_end(start, float(ln[-1].get("e", start + 0.6)))
         out.append({"s": round(start, 3), "e": round(end, 3),
                     "words": [{"w": str(w.get("w", "")), "s": round(float(w.get("s", 0)), 3),
-                               "e": round(float(w.get("e", 0)), 3)} for w in ln]})
+                               "e": safe_end(float(w.get("s", 0)), float(w.get("e", 0)))} for w in ln]})
     return out
 
 

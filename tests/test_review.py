@@ -149,3 +149,27 @@ def test_hand_typed_list_word_is_hit_masked_and_keeps_line_breaks():
     assert len(lines) == 3
     assert lines[2][1]["w"] == "m*****"
     assert lines[2][1]["s"] == 1.9 and lines[2][1]["e"] == 2.4
+
+
+def test_zero_length_word_still_builds_a_valid_review_row():
+    # awareness ASR produced one healed word with s == e (66.77): the review file
+    # used to come out with a row whose end equals its start, and --apply refused it.
+    lines = [[{"w": "करने", "s": 66.77, "e": 66.77}],
+             [{"w": "वाला", "s": 66.77, "e": 67.03}]]
+    text = rv.build_review(lines)
+    rows = rv.parse_review(text)
+    assert len(rows) == 2
+    assert rows[0]["e"] > rows[0]["s"]
+    assert rows[0]["e"] == pytest.approx(66.82)
+    orig = [{"s": 66.77, "e": 66.77, "words": [{"w": "करने", "s": 66.77, "e": 66.77}]}]
+    out = rv.rebuild_words(rows, orig)
+    assert all(w["e"] > w["s"] for w in out["words"])
+
+
+def test_asr_fix_zero_words_gives_a_short_span():
+    import asr
+    res = {"words": [{"w": "a", "s": 1.0, "e": 1.4}, {"w": "करने", "s": 66.77, "e": 66.77}]}
+    fixed = asr.fix_zero_words(res)
+    assert fixed == ["करने"]
+    assert res["words"][1]["e"] == pytest.approx(66.82)
+    assert asr.fix_zero_words(res) == []

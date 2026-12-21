@@ -161,6 +161,17 @@ def split_fused(result: dict) -> list:
     return changed
 
 
+def fix_zero_words(result: dict) -> list:
+    """A word must last some time: a zero-length word breaks review rows and burn."""
+    fixed = []
+    for word in result.get("words") or []:
+        s, e = float(word.get("s", 0) or 0), float(word.get("e", 0) or 0)
+        if e <= s:
+            word["e"] = round(s + 0.05, 3)
+            fixed.append(word.get("w"))
+    return fixed
+
+
 def drop_overlaps(result: dict) -> list:
     """Remove duplicate tokens left by the healing pass at the same spoken spot.
 
@@ -794,6 +805,8 @@ def main(argv=None) -> int:
                     and cached.get("glossary") == gloss_hash
                     and cached.get("heal_version") == HEAL_VERSION):
                 log("using cached transcript")
+                if fix_zero_words(cached):
+                    write_json(out_path, cached)
                 record_stage(root, state, "asr", out_path,
                              words=len(cached.get("words") or []), backend=cached.get("backend", "cache"))
                 run.ok(output=str(out_path), artifacts=[str(out_path)],
@@ -873,6 +886,9 @@ def main(argv=None) -> int:
         # Snap only to content terms. A fix value such as "मुझे" is one letter from
         # "में", so using fix values as targets rewrites half the sentence.
         result, snapped = correct_terms(result, glossary["terms"])
+        zero = fix_zero_words(result)
+        if zero:
+            log(f"gave a short span to {len(zero)} zero-length word(s)")
         low = [{"w": w["w"], "p": w["p"]} for w in result["words"] if w.get("low")]
         result.update({"heal_version": HEAL_VERSION,
                        "audio_hash": digest, "lang": args.lang, "backend": backend,

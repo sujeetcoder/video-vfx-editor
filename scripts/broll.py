@@ -1088,11 +1088,15 @@ def main(argv=None) -> int:
         fills = [i for i in inserts if (i.get("coverage") or {}).get("changed") is not None]
         full = all(float(i["coverage"]["changed"]) >= 0.90 and float(i["coverage"]["edge_luma"]) >= 8
                    and i["rect"]["w"] == width and i["rect"]["h"] == height for i in fills)
-        if stock_failed and not inserts:
-            run.add_check("broll_full_frame", "warn", "skipped: stock search failed, no b-roll",
+        if not inserts:
+            # nothing was placed (storyboard said no, or the sources did not match):
+            # there is no frame to measure, and the broll gate above already warns
+            run.add_check("broll_full_frame", "warn",
+                          "skipped: stock search failed, no b-roll" if stock_failed
+                          else "skipped: no insert placed",
                           "every insert covers >= 90% of the frame, no bars")
         else:
-            run.add_check("broll_full_frame", "pass" if (inserts and full) else "fail",
+            run.add_check("broll_full_frame", "pass" if (fills and full) else "fail",
                           [i["coverage"].get("changed") for i in fills],
                           "every insert covers >= 90% of the frame, no bars")
         run.add_check("broll_hero_layout", "pass" if hero_used <= 1 else "fail", hero_used,

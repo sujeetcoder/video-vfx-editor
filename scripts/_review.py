@@ -39,6 +39,11 @@ def parse_ts(text: str):
     return h * 3600 + mi * 60 + se + ms / 1000.0
 
 
+def safe_end(start: float, end: float, floor: float = 0.05) -> float:
+    """A row must end after it starts: a zero-length ASR word gets a short span."""
+    return round(float(start) + floor, 3) if float(end) <= float(start) else float(end)
+
+
 def format_row(start: float, end: float, text: str) -> str:
     return f"{srt_ts(start)} --> {srt_ts(end)} | {text}".rstrip()
 
@@ -46,7 +51,8 @@ def format_row(start: float, end: float, text: str) -> str:
 def build_review(lines: list) -> str:
     """Original caption lines -> the plain-text review file (UTF-8, LF)."""
     rows = [format_row(float(ln[0].get("s", 0)),
-                       float(ln[-1].get("e", float(ln[0].get("s", 0)) + 0.6)),
+                       safe_end(float(ln[0].get("s", 0)),
+                                float(ln[-1].get("e", float(ln[0].get("s", 0)) + 0.6))),
                        " ".join(str(w.get("w", "")).strip() for w in ln))
             for ln in lines]
     return "\n".join(HEADER + [""] + rows) + "\n"
@@ -133,9 +139,12 @@ def rebuild_words(rows: list, original_lines: list) -> dict:
         tokens = row["text"].split()
         k = len(out_lines)
         if orig and len(orig.get("words") or []) == len(tokens):
-            row_words = [{"w": tok, "s": round(float(w.get("s", row["s"])), 3),
-                          "e": round(float(w.get("e", row["e"])), 3), "line": k}
-                         for tok, w in zip(tokens, orig["words"])]
+            row_words = []
+            for tok, w in zip(tokens, orig["words"]):
+                ws = round(float(w.get("s", row["s"])), 3)
+                row_words.append({"w": tok, "s": ws,
+                                  "e": safe_end(ws, round(float(w.get("e", row["e"])), 3)),
+                                  "line": k})
             before = [str(w.get("w", "")) for w in orig["words"]]
             status = "unchanged" if before == tokens else "respell"
             delta = 0
