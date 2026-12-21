@@ -267,11 +267,11 @@ def face_boxes(path: Path, times: list, width: int, height: int) -> list:
                 continue
             fh, fw = frame.shape[:2]
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            # 9 neighbours: at 5-6 the cascade also fires on a hoodie print and on
-            # a raised hand (a fist next to the face reads as a second face under
-            # the captions), and at 7-8 the hand still slips through. At 9 the
-            # presenter's own face is still found and the false boxes are gone.
-            for (x, y, w, h) in cascade.detectMultiScale(gray, 1.15, 9, minSize=(40, 40)):
+            # 11 neighbours: at 5-6 the cascade also fires on a hoodie print and on
+            # a raised hand; at 7-10 a fist beside the face still slips through as a
+            # second "face" under the caption band. On 74 sampled frames of the
+            # test video 11 finds the presenter's face every time and no false box.
+            for (x, y, w, h) in cascade.detectMultiScale(gray, 1.15, 11, minSize=(40, 40)):
                 out.append({"t": round(float(t), 2),
                             "x": int(x * width / fw), "y": int(y * height / fh),
                             "w": int(w * width / fw), "h": int(h * height / fh)})
