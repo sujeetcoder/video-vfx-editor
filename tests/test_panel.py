@@ -300,3 +300,14 @@ def test_job_runner_tracks_stage_gates_and_errors(srv):
     j = srv.panel.job
     assert j["running"] is False and j["status"] == "failed" and j["exit_code"] == 3
     assert j["error"] == {"detail": "boom", "fix": "fix it"} and j["final_video"] is None
+
+
+def test_panel_page_has_every_error_box_the_script_writes_to():
+    # renderRender() called showError("joberr", ...) but the page had no #joberr div,
+    # so the first state load threw and neither the storyboard nor caption table drew.
+    import re
+    root = Path(__file__).resolve().parents[1]
+    html = (root / "scripts" / "_panel.html").read_text(encoding="utf-8")
+    for box in re.findall(r'showError\("([a-z-]+)"', html):
+        assert f'id="{box}"' in html, f"panel writes to #{box} but the page has no such element"
+    assert 'id="joberr"' in html
