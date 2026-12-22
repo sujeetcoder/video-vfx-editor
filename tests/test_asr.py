@@ -62,3 +62,48 @@ def test_expressions_are_checked_before_a_download():
     assert set(asr.PROFILES) == {"baseline", "tuned"}
     assert asr.PROFILES["tuned"]["beam_size"] == 5
     assert isinstance(asr.PROFILES["tuned"]["temperature"], list)
+
+
+def test_hindi_word_list_check_flags_bad_tokens():
+    vocab = asr.trusted_vocab({"words": [
+        {"w": "चुका", "p": 0.97}, {"w": "चुका", "p": 0.95},
+        {"w": "जनता", "p": 0.93}, {"w": "जनता", "p": 0.96}]})
+    assert asr.is_devanagari_word("भारत")
+    assert not asr.is_devanagari_word("कुچ")           # mixed script from the decoder
+    assert asr.word_list_hit("चोका", vocab) == ("near", "चुका")
+    assert asr.word_list_hit("जंता", vocab) == ("near", "जनता")
+    assert asr.word_list_hit("भारत", vocab)[0] == "ok"
+    assert asr.word_list_hit("अ", vocab)[0] == "short"
+
+
+def test_low_confidence_near_miss_snaps_to_a_word_the_speaker_uses():
+    result = {"words": [
+        {"w": "चुका", "p": 0.97}, {"w": "चुका", "p": 0.95},
+        {"w": "जनता", "p": 0.93}, {"w": "जनता", "p": 0.96},
+        {"w": "चोका", "p": 0.74}, {"w": "जंता", "p": 0.79},
+        {"w": "पूछा", "p": 0.87}, {"w": "तक", "p": 0.72}],
+        "segments": [{"s": 0, "e": 3, "text": "चुका जनता चोका जंता पूछा तक"}]}
+    fixed, changed = asr.snap_to_word_list(result)
+    got = [w["w"] for w in fixed["words"]]
+    assert got[4] == "चुका" and got[5] == "जनता"
+    assert got[6] == "पूछा" and got[7] == "तक"          # real words stay untouched
+    assert {c["from"] for c in changed} == {"चोका", "जंता"}
+
+
+def test_second_pass_keeps_only_words_the_word_list_accepts(monkeypatch):
+    result = {"words": [
+        {"w": "एख", "s": 2.5, "e": 2.8, "p": 0.49, "low": True},
+        {"w": "बन", "s": 2.9, "e": 3.2, "p": 0.9}, {"w": "बन", "s": 2.9, "e": 3.2, "p": 0.9}],
+        "segments": []}
+    monkeypatch.setattr(asr, "load_model", lambda *a, **k: object())
+    # fresh timings are relative to the clip that starts at 2.5 - 1.4 = 1.1 s
+    # a fresh decode that returns a non-word must not replace the old token
+    monkeypatch.setattr(asr, "decode_span", lambda *a, **k: {
+        "words": [{"w": "सिस्ठम", "s": 1.4, "e": 1.7, "p": 0.63}], "segments": []})
+    healed = asr.heal_low_confidence(result, None, "hi", "tiny", {}, "", "tuned", None, 6.0)
+    assert healed == [] and result["words"][0]["w"] == "एख"
+    # a fresh decode that returns a clean Hindi word is taken
+    monkeypatch.setattr(asr, "decode_span", lambda *a, **k: {
+        "words": [{"w": "एक", "s": 1.4, "e": 1.7, "p": 0.81}], "segments": []})
+    healed2 = asr.heal_low_confidence(result, None, "hi", "tiny", {}, "", "tuned", None, 6.0)
+    assert healed2 and result["words"][0]["w"] == "एक"

@@ -59,7 +59,7 @@ WINDOW_S = 20.0        # long files are decoded in windows of this length
 WINDOW_PAD = 1.0       # ...with this much overlap, trimmed at the stitch
 SHORT_GAP = 0.8        # a dropped word often leaves a gap shorter than HOLE_GAP
 LONG_WORD = 1.0        # a single word this slow usually hides a dropped phrase
-HEAL_VERSION = 3       # bump when the healing rules change: the cache then re-decodes
+HEAL_VERSION = 4       # bump when the healing rules change: the cache then re-decodes
 SHORT_PROMPT = "ये हिंदी में बोला गया है, शब्द साफ़ हैं।"
 # Pairs the decoder genuinely mixes on this kind of speech: the left form is
 # never a real Hindi word in this context, so the repair is safe.
@@ -70,8 +70,78 @@ CONFUSIONS = {
     "भ्रुषटतंत्र": "भ्रष्ट तंत्र", "पोरे": "पूरे", "जगुरुकता": "जागरूकता",
     "सातियों": "साथियों", "क्योंकी": "क्योंकि", "पारदर्शन": "पारदर्शन",
     "वीभाग": "विभाग", "लोकतांत्रिक": "लोकतांत्रिक", "साथियो": "साथियों",
-    "एख": "एक",
+    "एख": "एक", "वीडियॉज": "वीडियोज", "वीडियوज": "वीडियोज", "कुچ": "कुछ",
+    "कुंछ": "कुछ", "दिखानا": "दिखाना", "क्ยา": "क्या", "क्यا": "क्या",
 }
+
+# Common Hindi words used by the word-list check: a low-confidence or near-miss
+# token is compared with this list plus the speaker's own high-confidence words.
+COMMON_HI = set("""
+में है हैं हूँ हूं और इस उस को का की के एक यह ये यही वह वो नहीं ना तक रह रहा रही रहे
+गया गयी गई गए चुका चुकी चुके वक्त समय बात बातें बातों लोग लोगों बहुत कि से पर तो भी ही
+ने आ जा कर करने करता करती करते था थी थे हो होता होती होते क्या क्यों क्योंकि जब तब अब या
+मैं मुझे हम हमें आप साथियों साथियो नमस्कार जनता सिस्टम भ्रष्टाचार देश देशों भारत सरकार
+पैसा पैसे काम वीडियो वीडियोज फोन मोबाइल स्क्रीन इंटरनेट अलग सिर्फ पूरे पूरा आदत आदतें
+सवाल जवाब वजह मतलब जैसे वैसे कुछ सब सबसे कोई किसी कहीं यहाँ वहाँ अंदर बाहर ऊपर नीचे
+आगे पीछे दिन रात साल महीने आज कल कभी हमेशा फिर फ़िर बाद पहले साथ बिना लिए दिया दी
+दिए लिया ली बन बना बनी बने बनाना देखा देखो देखिए सुना सुनो बोला कहा कहते मिला मिली मिले
+चलो चलिए रखा रखी रखे निकल निकला निकली लगता लगती लगते लगा लगी लगे हुआ हुई हुए जाता जाती
+जाते सकता सकती सकते सके पड़ा पड़ी पड़े वाला वाली वाले वालों अपने अपनी अपना उनके उनकी उनका
+हमारे हमारी हमारा आपके आपकी आपका इसके इसकी इसका उसके उसकी उसका मेरे मेरा तेरे तेरा जो कौन कहाँ कैसे कितना
+कितने हर कई थोड़ा थोड़ी ज्यादा कम बड़ा बड़ी बड़े छोटा छोटी नया नई नए पुराना अच्छा अच्छी
+बुरा सही गलत सच झूठ पानी खाना घर शहर गांव सड़क स्कूल अस्पताल पुलिस अदालत नेता पार्टी
+चुनाव वोट युवा बच्चे बच्चों महिला महिलाओं आदमी औरत लड़का लड़की भाई बहन दोस्त परिवार समाज
+मीडिया खबर अखबार टीवी चैनल कैमरा फोटो तस्वीर आवाज़ आवाज हालत स्थिति मुद्दा मुद्दे सच्चाई
+जानकारी जागरूकता शिक्षा स्वास्थ्य रोजगार नौकरी व्यापार कंपनी ऑफिस दफ्तर फाइल कागज कागज़
+डॉक्यूमेंट कंप्यूटर लैपटॉप सोशल चोरी रिश्वत घूस रिश्वतखोरी
+""".split())
+DEVA = re.compile(r"[\u0900-\u097F]")
+
+
+def _core(token: str) -> str:
+    return str(token or "").strip(WORD_EDGE)
+
+
+def is_devanagari_word(token: str) -> bool:
+    core = _core(token)
+    return bool(core) and all(DEVA.match(ch) or ch in "\u200d\u093c" for ch in core)
+
+
+def trusted_vocab(result: dict) -> set:
+    """Words the transcript itself confirms: pure Hindi, said at least twice, heard clearly."""
+    counts = {}
+    for word in result.get("words") or []:
+        core = _core(word.get("w", ""))
+        if len(core) < 2 or not is_devanagari_word(core):
+            continue
+        if float(word.get("p") or 0) >= 0.85:
+            counts[core] = counts.get(core, 0) + 1
+    return {w for w, n in counts.items() if n >= 2}
+
+
+def word_list_hit(token: str, vocab: set) -> tuple:
+    """Hindi word-list check: is the token valid, and if not what is the nearest word?"""
+    core = _core(token)
+    if not core:
+        return "ok", None
+    if not is_devanagari_word(core):
+        return "script", None
+    if core in COMMON_HI or core in vocab:
+        return "ok", None
+    if len(core) == 1:
+        return "short", None
+    bare = skeleton(core)
+    best, best_key = None, (99, 99, 99, "")
+    for word in sorted(COMMON_HI | vocab):
+        if len(word) < 2 or abs(len(word) - len(core)) > 2:
+            continue
+        dc, db = edit_distance(core, word), edit_distance(bare, skeleton(word))
+        if min(dc, db) > 1:
+            continue
+        key = (min(dc, db), dc, db, word)
+        if key < best_key:
+            best, best_key = word, key
+    return ("near", best) if best else ("unknown", None)
 
 # Audio preparation: cut the room rumble under 80 Hz, then normalise the speech
 # level to the broadcast target. Both are cheap and neither moves a timestamp.
@@ -362,6 +432,122 @@ def _pyav_compat() -> None:
     av.open = open_compat
 
 
+def heal_low_confidence(result: dict, wav: Path, lang: str, size: str, plan: dict,
+                        prompt: str, profile: str, work: Path, total: float,
+                        max_words: int = 24) -> list:
+    """Second pass for low-confidence, wrong-script or near-miss words.
+
+    Each suspect word gets a short re-decode of its own span, primed with the
+    words around it and the Hindi prompt. A replacement is kept only when the
+    new word is clean Hindi script and its confidence is at least as high.
+    """
+    words = result.get("words") or []
+    vocab = trusted_vocab(result)
+    suspects = []
+    for i, word in enumerate(words):
+        token = word.get("w", "")
+        core = _core(token)
+        if not core:
+            continue
+        p = float(word.get("p") or 0)
+        state, near = word_list_hit(token, vocab)
+        if state == "script":
+            suspects.append(i)                      # mixed script: always wrong
+        elif p < LOW_CONFIDENCE and state != "ok":
+            suspects.append(i)                      # unsure and not a clean Hindi word
+        elif state == "near" and p < 0.85 and near in vocab:
+            suspects.append(i)                      # near-miss of a word this speaker uses
+        elif state == "short":
+            suspects.append(i)                      # stray single letter (अ, न)
+    healed = []
+    model = None
+    for i in suspects[:max_words]:
+        words = result.get("words") or []
+        if i >= len(words):
+            break
+        word = words[i]
+        old_core = _core(word.get("w", ""))
+        state, _near = word_list_hit(word.get("w", ""), vocab)
+        # a stray single letter is repaired together with the word after it
+        span = words[i:i + 2] if state == "short" and i + 1 < len(words) else [word]
+        s, e = float(span[0].get("s") or 0), float(span[-1].get("e") or 0)
+        if e <= s or e - s > 3.0:
+            continue
+        a, b = max(0.0, s - 1.4), min(total, e + 1.4)
+        if b - a < 0.4:
+            continue
+        before = [w.get("w", "") for w in words[max(0, i - 6):i]]
+        after = [w.get("w", "") for w in words[i + len(span):i + len(span) + 4]]
+        context = " ".join(before + ["..."] + after).strip()
+        ctx_prompt = " ".join(p for p in (prompt, context) if p)
+        try:
+            if model is None:
+                model = load_model(size, plan)   # load once for all suspect words
+            fresh = decode_span(wav, a, b, lang, size, plan, ctx_prompt, profile, work, model=model)
+        except Exception as exc:  # noqa: BLE001 - a clip decode must not fail the transcript
+            log(f"low-confidence re-decode skipped at {s:.2f}s: {exc}")
+            continue
+        inside = [w for w in fresh.get("words") or []
+                  if s - 0.25 <= (float(w.get("s") or 0) + float(w.get("e") or 0)) / 2.0 + a <= e + 0.25]
+        if len(inside) != len(span):
+            continue
+        new_cores = [_core(w.get("w", "")) for w in inside]
+        old_cores = [_core(w.get("w", "")) for w in span]
+        if not all(c and is_devanagari_word(c) for c in new_cores) or new_cores == old_cores:
+            continue
+        # take the new words only when the Hindi word-list check accepts ALL of them
+        if any(word_list_hit(c, vocab)[0] != "ok" for c in new_cores):
+            continue
+        old_p = float(word.get("p") or 0)
+        new_p = float(inside[0].get("p") or 0)
+        if new_p < old_p - 0.03 and old_p >= LOW_CONFIDENCE and state != "script":
+            continue
+        for target, fresh_w in zip(span, inside):
+            target["w"] = fresh_w.get("w", _core(fresh_w.get("w", "")))
+            target["s"] = float(fresh_w.get("s") or 0) + a
+            target["e"] = float(fresh_w.get("e") or 0) + a
+            target["p"] = float(fresh_w.get("p") or 0)
+            target["low"] = target["p"] < LOW_CONFIDENCE
+        healed.append({"at": round(s, 2), "from": " ".join(old_cores), "to": " ".join(new_cores),
+                       "p_from": old_p, "p_to": new_p, "why": "low-confidence second pass"})
+    if healed:
+        try:
+            result["segments"] = rebuild_segments(result["words"])
+        except Exception:  # noqa: BLE001 - keep words even if text join fails
+            pass
+    return healed
+
+
+def snap_to_word_list(result: dict) -> tuple:
+    """Snap a near-miss token to the Hindi word list or the speaker's own vocabulary."""
+    vocab = trusted_vocab(result)
+    changed = []
+    for word in result.get("words") or []:
+        token = word.get("w", "")
+        core = _core(token)
+        state, hit = word_list_hit(token, vocab)
+        # only a near-miss of a word this speaker clearly says (twice, p >= 0.85)
+        # and only when the decoder itself was unsure of the token
+        if state != "near" or not hit or hit == core or hit not in vocab:
+            continue
+        if float(word.get("p") or 0) >= 0.85:
+            continue
+        lead = token[:len(token) - len(token.lstrip(WORD_EDGE))]
+        tail = token[len(token.rstrip(WORD_EDGE)):]
+        word["w"] = f"{lead}{hit}{tail}"
+        word["corrected"] = hit
+        word["low"] = float(word.get("p") or 0) < LOW_CONFIDENCE
+        changed.append({"from": core, "to": hit, "why": "Hindi word list"})
+    if changed:
+        for seg in result.get("segments") or []:
+            text = seg.get("text") or ""
+            for item in changed:
+                text = re.sub(rf"(?<![\u0900-\u097F]){re.escape(item['from'])}(?![\u0900-\u097F])",
+                              item["to"], text)
+            seg["text"] = text
+    return result, changed
+
+
 def topic_prompt(result: dict, limit: int = 12) -> str:
     """The longest words this speaker actually uses: the decoder's missing context.
 
@@ -588,14 +774,14 @@ def splice_words(result: dict, wav: Path, a: float, b: float, part: dict) -> int
 
 
 def decode_span(wav: Path, a: float, b: float, lang: str, size: str, plan: dict,
-                prompt: str, profile: str, work: Path) -> dict:
+                prompt: str, profile: str, work: Path, model=None) -> dict:
     """Decode one short span, primed with the vocabulary the speaker actually uses."""
     from _paths import run_cmd as _run_cmd  # keep the helper list in one place
     clip = Path(work) / f"span-{int(a * 1000)}.wav"
     _run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", f"{a:.3f}",
               "-t", f"{b - a:.3f}", "-i", str(wav), "-ac", "1", "-c:a", "pcm_s16le",
               str(clip)], timeout=600, check=True)
-    model = load_model(size, plan)
+    model = model or load_model(size, plan)
     settings = PROFILES.get(profile, PROFILES[DEFAULT_PROFILE])
     try:
         return decode(model, clip, lang, prompt, settings)
@@ -876,6 +1062,12 @@ def main(argv=None) -> int:
                                    args.profile, work, total_s)
             if slow:
                 result.setdefault("healed", []).extend(slow)
+            # Second pass: low-confidence words, wrong script and near-misses get
+            # a short re-decode primed with the words around them.
+            low_conf = heal_low_confidence(result, wav, args.lang, args.model, plan, vocab,
+                                           args.profile, work, total_s)
+            if low_conf:
+                result.setdefault("healed", []).extend(low_conf)
         if backend == "faster":
             dropped = drop_overlaps(result)
             if dropped:
@@ -886,6 +1078,9 @@ def main(argv=None) -> int:
         # Snap only to content terms. A fix value such as "मुझे" is one letter from
         # "में", so using fix values as targets rewrites half the sentence.
         result, snapped = correct_terms(result, glossary["terms"])
+        result, listed = snap_to_word_list(result)
+        if listed:
+            snapped = list(snapped) + listed
         zero = fix_zero_words(result)
         if zero:
             log(f"gave a short span to {len(zero)} zero-length word(s)")
