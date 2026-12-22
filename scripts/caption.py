@@ -157,9 +157,13 @@ def to_srt(lines) -> str:
 def caption_font_px(width: int, height: int, size_pct: float) -> int:
     """ASS font size is in PlayRes units, so it scales with height, not width.
 
-    Vertical video must not get the width-based half-size text it used to.
+    Vertical video must not get the width-based half-size text it used to, and it
+    gets a larger width cap (11.5% of width) so a Hindi word stays readable on a
+    phone; landscape keeps the 9% width cap.
     """
-    return max(12, int(min(height * size_pct, width * 0.09)))
+    portrait = height > width
+    cap = width * (0.115 if portrait else 0.09)
+    return max(12, int(min(height * size_pct, cap)))
 
 
 def chars_per_line(width: int, font_px: int) -> int:
@@ -434,6 +438,30 @@ def main(argv=None) -> int:
         if not lines:
             raise InvalidInput("no caption lines produced", fix="check words.json has timings")
 
+        # A motion card brings its own text panel: hide caption lines that fall on
+        # a kept card so the card text and the caption never sit on top of each other.
+        cards_cut = 0
+        try:
+            from _storyboard import load_storyboard  # noqa: E402 - local helper
+            from _motioncards import ELIGIBLE as _CARD_KINDS  # noqa: E402
+            card_kinds = set(_CARD_KINDS) | {"key-claim", "source-card"}
+            sb_rows, _sb_data = load_storyboard(root, state)
+            spans = [(float(r["start"]), float(r["end"])) for r in (sb_rows or [])
+                     if r.get("keep") and r.get("kind") in card_kinds]
+            if spans:
+                def _under_card(line) -> bool:
+                    s, e = float(line[0].get("s", 0)), float(line[-1].get("e", 0))
+                    mid = (s + e) / 2.0
+                    return any(a <= mid <= b or (s < b and e > a) for a, b in spans)
+
+                before = len(lines)
+                lines = [line for line in lines if not _under_card(line)]
+                cards_cut = before - len(lines)
+                if cards_cut:
+                    log(f"captions: {cards_cut} line(s) hidden under motion cards")
+        except Exception as exc:  # noqa: BLE001 - a card lookup must not stop the burn
+            log(f"WARN captions: could not read motion cards: {exc}")
+
         output_aspect = str((plan.get("output") or {}).get("aspect") or "16:9")
         portrait = output_aspect in ("9:16", "4:5") or height > width
         position = args.position or cap_cfg.get("position", "bottom")
@@ -491,6 +519,7 @@ def main(argv=None) -> int:
                 "face_overlap_px": overlap_px, "outside_safe": len(outside),
                 "masked_words": masked_words,
                 "animated_lines": animated, "pop_ms": int(style.get("pop_ms") or 150),
+                "cards_cut": cards_cut,
                 "highlight": style["highlight"], "primary": style["primary"],
                 "lines": [{"start": float(line[0].get("s", 0)),
                           "end": float(line[-1].get("e", 0)),

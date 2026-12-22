@@ -57,27 +57,43 @@ for (const dir of [FONTS_DIR, path.join(repo, "assets", "fonts")]) {
 const family = GlobalFonts.has(FONT) ? FONT : (GlobalFonts.has("Noto Sans Devanagari") ? "Noto Sans Devanagari" : "Arial");
 
 const TW = 1500;                       // texture width in pixels
-const MAX_LINES = 3;
-function layoutText(ctx, text, px) {
+const MAX_LINES = 2;
+const MAX_TEXT_W = TW - 140;
+function layoutAt(ctx, text, px) {
   ctx.font = `bold ${px}px "${family}"`;
   const words = String(text).split(/\s+/).filter(Boolean);
   const lines = [];
   let line = "";
   for (const w of words) {
     const tryLine = line ? `${line} ${w}` : w;
-    if (ctx.measureText(tryLine).width > TW - 140 && line) {
+    if (line && ctx.measureText(tryLine).width > MAX_TEXT_W) {
       lines.push(line);
       line = w;
-      if (lines.length === MAX_LINES) { line = ""; break; }
     } else line = tryLine;
   }
-  if (line && lines.length < MAX_LINES) lines.push(line);
+  if (line) lines.push(line);
   return lines;
+}
+// Fit the whole title: wrap to two lines, then shrink the font until every word
+// fits inside the card width (no mid-phrase cut, no clipped edge).
+function fitText(ctx, text, startPx) {
+  const total = String(text).split(/\s+/).filter(Boolean).length;
+  for (let px = startPx; px >= 56; px -= 4) {
+    const ls = layoutAt(ctx, text, px);
+    ctx.font = `bold ${px}px "${family}"`;
+    const fitsWidth = ls.every((l) => ctx.measureText(l).width <= MAX_TEXT_W);
+    const kept = ls.join(" ").split(/\s+/).filter(Boolean).length;
+    if (ls.length > 0 && ls.length <= MAX_LINES && fitsWidth && kept === total) {
+      return { lines: ls, px };
+    }
+  }
+  return { lines: layoutAt(ctx, text, 56).slice(0, MAX_LINES), px: 56 };
 }
 
 const measure = createCanvas(TW, 10).getContext("2d");
-const bodyPx = 104;
-const lines = layoutText(measure, TEXT, bodyPx);
+const fitted = fitText(measure, TEXT, 104);
+const bodyPx = fitted.px;
+const lines = fitted.lines;
 const kickerPx = KICKER ? 44 : 0;
 const padX = 70;
 const padTop = 64;

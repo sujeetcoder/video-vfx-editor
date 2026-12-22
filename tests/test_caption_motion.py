@@ -107,6 +107,32 @@ def test_cards_ass_animates():
     assert "fad(" in ass and "fscx" in ass
 
 
+def test_a_long_hindi_title_is_kept_whole_and_wrapped_to_two_lines():
+    from _motioncards import title_from_transcript, wrap_card_lines, card_text_ass
+    long_title = "भारत में भ्रष्टाचार अब सिर्फ एक आदत नहीं रह गया है और यह बदलना चाहिए"
+    tr = {"words": [], "segments": [{"s": 0.0, "e": 6.0, "text": long_title + "। अगला वाक्य"}]}
+    title = title_from_transcript(tr)
+    assert title == long_title                     # first sentence whole, no cut at 34 chars
+    lines = wrap_card_lines(title, 40, 2)
+    assert len(lines) == 2 and " ".join(lines) == long_title
+    body, lines2 = card_text_ass(title, 1920, 62)
+    assert chr(92) + "N" in body and len(lines2) == 2
+    narrow, _ = card_text_ass(title, 1080, 111)
+    assert "{" + chr(92) + "fs" in narrow   # portrait shrinks the font to fit
+
+
+def test_flat_end_card_has_a_panel_and_sits_above_the_caption_band():
+    cards = build_cards({"words": words(("नमस्कार", 0.4, 0.9)),
+                         "segments": [{"s": 0.0, "e": 4.0, "text": "भारत में भ्रष्टाचार अब एक आदत नहीं है"}]}, 40.0)
+    ass = cards_ass(cards, 1920, 1080, "Noto Sans Devanagari")
+    ec = next(ln for ln in ass.splitlines() if ln.startswith("Style: EC,"))
+    fields = ec.split(",")
+    assert fields[15] == "3"                  # BorderStyle 3: opaque box behind the text
+    assert fields[18] == "2"                  # bottom-centre
+    assert int(fields[21]) > int(1080 * 0.25)  # MarginV keeps it above the caption band
+    assert "&H260C1220" in ec                  # soft dark panel colour
+
+
 def test_word_accuracy_matches_the_fixture_math():
     assert check.word_accuracy(["a", "b"], ["a", "b"])["accuracy"] == 1.0
     assert check.word_accuracy(["a", "b"], ["a", "x"])["accuracy"] == 0.5
