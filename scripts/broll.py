@@ -614,6 +614,95 @@ def archive_queries(concepts: dict, text: str) -> list[str]:
     return list(dict.fromkeys(queries))[:3]
 
 
+SCREEN_WORDS = ("वीडियो", "फ़ोन", "फोन", "मोबाइल", "स्क्रीन", "कंप्यूटर", "इंटरनेट",
+                "सिस्टम", "सोशल", "कैमरा", "video", "phone", "mobile", "screen", "computer",
+                "internet", "system", "social", "camera")
+SCREEN_CONCEPTS = {"phone", "mobile", "internet", "computer", "screen", "camera", "video",
+                   "system", "media", "social", "device", "app"}
+
+
+def frame_features(path: Path, samples: int = 4) -> dict:
+    """Read a few frames of the downloaded clip: light, contrast, motion, faces, bright screens."""
+    import cv2
+    import numpy as np
+    try:
+        cap = cv2.VideoCapture(str(path))
+        if not cap.isOpened():
+            return {"ok": False, "reason": "the clip opens but no frame can be decoded"}
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        dur = total / fps if total and fps else float((probe_media(path) or {}).get("duration") or 3.0)
+        stamps = [max(0.05, dur * f) for f in (0.12, 0.34, 0.56, 0.78)][:samples]
+        frames = []
+        for ts in stamps:
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            h, w = frame.shape[:2]
+            if w > 640:
+                frame = cv2.resize(frame, (640, int(h * 640 / w)))
+            frames.append(frame)
+        cap.release()
+        if not frames:
+            return {"ok": False, "reason": "no frame could be read from the downloaded clip"}
+        small = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
+        means = [float(g.mean()) for g in small]
+        bright = float(means and sum(means) / len(means))
+        p5 = float(np.percentile(small[0], 5))
+        p95 = float(np.percentile(small[0], 95))
+        contrast = p95 - p5
+        motion = float(np.mean([np.mean(cv2.absdiff(a, b)) for a, b in zip(small, small[1:])])) if len(small) > 1 else 0.0
+        cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        faces = 0
+        screens = 0
+        for f, g in zip(frames, small):
+            if cascade.empty():
+                break
+            found = cascade.detectMultiScale(g, scaleFactor=1.15, minNeighbors=6, minSize=(28, 28))
+            faces = max(faces, len(found) if found is not None else 0)
+            hsv = cv2.cvtColor(f, cv2.COLOR_BGR2HSV)
+            mask = (((hsv[:, :, 2] >= 190) & (hsv[:, :, 1] <= 85)) | ((hsv[:, :, 2] <= 55))).astype(np.uint8) * 255
+            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            area = f.shape[0] * f.shape[1]
+            for c in cnts:
+                a = cv2.contourArea(c)
+                if a < area * 0.02:
+                    continue
+                x, y, w, h = cv2.boundingRect(c)
+                if w > 0 and h > 0 and (w / h) > 1.15 and (w / h) < 2.6 and a / float(w * h) > 0.72:
+                    screens += 1
+        return {"ok": True, "frames": len(frames), "brightness": round(bright, 1),
+                "contrast": round(contrast, 1), "motion": round(motion, 2),
+                "faces": int(faces), "screens": int(screens)}
+    except Exception as exc:  # noqa: BLE001 - a frame probe must not break the pick
+        return {"ok": True, "frames": 0, "note": f"frame probe skipped: {exc}"}
+
+
+def frame_check(path: Path, text: str, concepts: dict) -> dict:
+    """Drop a clip whose own frames clearly do not match the sentence it illustrates."""
+    feat = frame_features(path)
+    if not feat.get("ok"):
+        return {**feat, "pass": False}
+    if not feat.get("frames"):
+        return {**feat, "pass": True, "reason": "frame probe skipped"}
+    bright = float(feat.get("brightness") or 0)
+    contrast = float(feat.get("contrast") or 0)
+    motion = float(feat.get("motion") or 0)
+    if bright < 18 or bright > 245 or contrast < 22:
+        return {**feat, "pass": False,
+                "reason": f"frames are blank or flat (brightness {bright:.0f}, contrast {contrast:.0f})"}
+    if motion < 0.8:
+        return {**feat, "pass": False,
+                "reason": f"frames do not move ({motion:.2f} mean difference): a still image in a video wrapper"}
+    low = str(text or "").lower()
+    wants_screen = bool(set(concepts) & SCREEN_CONCEPTS) or any(w in low for w in SCREEN_WORDS)
+    if wants_screen and feat.get("faces", 0) == 0 and feat.get("screens", 0) == 0 and motion < 2.5:
+        return {**feat, "pass": False,
+                "reason": "sentence names a screen, phone or video, but the frames show no face, no screen and little motion"}
+    return {**feat, "pass": True, "reason": "frames show picture, motion and subject"}
+
+
 def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             rejections: list | None = None) -> dict | None:
     """One asset for one slot: a folder asset if any, else the best free clip, then a still.
@@ -678,13 +767,18 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
                 continue
             verdict = fit_item(asset, concepts, media)
             if verdict["ok"]:
-                return {**asset, "path": str(path), "query": query, "media": media,
-                        "fit": verdict["fit"], "score": verdict["score"],
-                        "score_breakdown": verdict["breakdown"], "matched": verdict["matched"],
-                        "required": verdict["threshold"], "reason": verdict["reason"],
-                        "reason_why": "names " + ", ".join(verdict["matched"]),
-                        "relevance": rel}
-            reject(asset, verdict, "fit")
+                # the title matched; now look at the clip's own frames before accepting it
+                seen = frame_check(path, text, concepts)
+                if seen.get("pass"):
+                    return {**asset, "path": str(path), "query": query, "media": media,
+                            "fit": verdict["fit"], "score": verdict["score"],
+                            "score_breakdown": verdict["breakdown"], "matched": verdict["matched"],
+                            "required": verdict["threshold"], "reason": verdict["reason"],
+                            "reason_why": "names " + ", ".join(verdict["matched"]),
+                            "frame_check": seen, "relevance": rel}
+                reject(asset, {**verdict, "reason": seen.get("reason"), "frame_check": seen}, "frames")
+            else:
+                reject(asset, verdict, "fit")
     # no clip fit: a photo, but only after every video source missed
     for query in queries[:4]:
         found = [a for a in search_stills(query, 6) if a.get("url")]

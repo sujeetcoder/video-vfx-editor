@@ -229,3 +229,33 @@ def test_zero_broll_inserts_warns_but_does_not_fail_full_frame(tmp_path, monkeyp
                                {"items": [ins]}, 60.0)
     by2 = {g["id"]: g for g in gates2}
     assert by2["broll_full_frame"]["status"] == "fail"
+
+
+def test_frame_check_reads_the_clip_itself(tmp_path):
+    import cv2
+    import numpy as np
+    clip = tmp_path / "still.avi"
+    writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 90))
+    frame = np.full((90, 160, 3), 120, np.uint8)
+    frame[20:70, 30:130] = (40, 90, 200)
+    for _ in range(20):
+        writer.write(frame)
+    writer.release()
+    seen = broll.frame_check(clip, "भारत में भ्रष्टाचार", {})
+    assert seen["ok"] and seen["pass"] is False
+    assert "move" in seen["reason"] or "blank" in seen["reason"]
+
+
+def test_frame_check_accepts_a_moving_busy_clip(tmp_path):
+    import cv2
+    import numpy as np
+    clip = tmp_path / "moving.avi"
+    writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 90))
+    for i in range(20):
+        frame = np.zeros((90, 160, 3), np.uint8)
+        frame[:, :] = (30 + i * 8, 80, 60)
+        frame[10:80, (i * 6) % 120:(i * 6) % 120 + 30] = (230, 210, 190)
+        writer.write(frame)
+    writer.release()
+    seen = broll.frame_check(clip, "video phone screen", {"video": ("video",)})
+    assert seen["ok"] and seen["pass"] is True
