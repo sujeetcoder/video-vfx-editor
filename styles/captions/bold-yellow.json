@@ -2,7 +2,7 @@
   "name": "bold-yellow",
   "description": "Heavy white words with a yellow highlight and a dark bar",
   "font": "Inter",
-  "size_pct": 0.066,
+  "size_pct": 0.078,
   "bold": -1,
   "upper": false,
   "primary": "&H00FFFFFF",

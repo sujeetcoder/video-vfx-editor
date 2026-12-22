@@ -2,7 +2,7 @@
   "name": "accuse",
   "description": "One word per line, big white word, the spoken word in red: the accusation look",
   "font": "Inter",
-  "size_pct": 0.075,
+  "size_pct": 0.092,
   "bold": -1,
   "upper": false,
   "primary": "&H00F0F0F0",

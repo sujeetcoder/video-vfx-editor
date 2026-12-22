@@ -2,7 +2,7 @@
   "name": "shorts-pop",
   "description": "Bold white words, orange word highlight, dark bar behind the line",
   "font": "Inter",
-  "size_pct": 0.062,
+  "size_pct": 0.076,
   "bold": -1,
   "upper": false,
   "primary": "&H00FFFFFF",

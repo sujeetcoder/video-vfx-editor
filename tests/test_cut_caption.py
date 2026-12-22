@@ -8,8 +8,11 @@ def words(*pairs):
 
 
 def test_caption_font_uses_height_on_vertical():
-    assert caption_font_px(1080, 1920, 0.052) == 97
+    assert caption_font_px(1080, 1920, 0.052) == 99       # 11.5% width cap on portrait
     assert caption_font_px(1920, 1080, 0.052) == 56
+    assert caption_font_px(1080, 1920, 0.12) == int(1080 * 0.115)
+    assert caption_font_px(1920, 1080, 0.12) == int(1080 * 0.12)
+    assert caption_font_px(1080, 1920, 0.05) == int(1920 * 0.05)
 
 
 # ---------------------------------------------------------------- cut
