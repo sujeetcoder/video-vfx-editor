@@ -236,10 +236,15 @@ def clean_border_strip(source: Path, video: Path, mask: Path, bg_color: str, wor
     kernel = np.ones((5, 5), np.uint8)
     tmp_v = work / "chroma.clean.mp4"
     tmp_m = work / "presenter-mask.clean.mp4"
+    # stderr goes to files: a pipe nobody drains fills up and deadlocks a long encode
+    log_v = work / "chroma.clean.v.log"
+    log_m = work / "chroma.clean.m.log"
+    err_v = open(log_v, "wb")
+    err_m = open(log_m, "wb")
     pv = subprocess.Popen(_pipe_cmd(dev, tmp_v, video, width, height, fps, gray=False),
-                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_v)
     pm = subprocess.Popen(_pipe_cmd(dev, tmp_m, None, width, height, fps, gray=True),
-                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_m)
     frames = before = max_frame = 0
     try:
         while True:
@@ -274,10 +279,14 @@ def clean_border_strip(source: Path, video: Path, mask: Path, bg_color: str, wor
                 proc.stdin.close()
             except OSError:
                 pass
-        pv_err = pv.stderr.read().decode("utf-8", "replace")[-300:]
-        pm_err = pm.stderr.read().decode("utf-8", "replace")[-300:]
         pv.wait()
         pm.wait()
+        err_v.close()
+        err_m.close()
+        pv_err = log_v.read_text(encoding="utf-8", errors="replace")[-300:] if log_v.is_file() else ""
+        pm_err = log_m.read_text(encoding="utf-8", errors="replace")[-300:] if log_m.is_file() else ""
+        for path in (log_v, log_m):
+            path.unlink(missing_ok=True)
     if frames == 0 or pv.returncode != 0 or pm.returncode != 0 or not tmp_v.is_file() or not tmp_m.is_file():
         log(f"WARN chroma: edge cleanup skipped ({pv_err.strip() or pm_err.strip() or 'no frames'})")
         for tmp in (tmp_v, tmp_m):
@@ -285,6 +294,8 @@ def clean_border_strip(source: Path, video: Path, mask: Path, bg_color: str, wor
         return None
     tmp_v.replace(video)
     tmp_m.replace(mask)
+    for leftover in (work / "chroma.clean.v.log", work / "chroma.clean.m.log"):
+        leftover.unlink(missing_ok=True)
     # independent check on the cleaned output: any near-white edge pixel left?
     after = 0
     cap2 = cv2.VideoCapture(str(video))
