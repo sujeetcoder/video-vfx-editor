@@ -90,6 +90,39 @@ def test_key_graph_golden():
     assert g.endswith("format=yuva420p,gblur=sigma=0.20")
 
 
+def test_choke_erodes_the_alpha_plane_and_feathers():
+    g = key_graph("0x00B140", 0.14, 0.05, 0.5, choke=True)
+    assert "alphaextract,erosion" in g and "alphamerge" in g
+    assert "gblur=sigma=0.35" in g and "planes=1" not in g
+
+
+def test_edge_strip_mask_takes_only_the_wall_strip_at_the_frame_edge():
+    import numpy as np
+    from chroma import edge_strip_mask
+    img = np.zeros((200, 400, 3), np.uint8)
+    img[:, :] = (60, 170, 90)                      # green wall
+    img[:, 360:400] = (165, 185, 190)              # cream wall strip touching right edge
+    img[60:140, 120:200] = (90, 120, 200)          # skin tone in the centre
+    img[150:180, 180:220] = (240, 240, 240)        # white print on the hoodie
+    mask = edge_strip_mask(img)
+    assert int(mask.sum()) == 200 * 40
+    assert mask[100, 130] == 0 and mask[165, 200] == 0
+
+
+def test_matte_gate_fails_when_strip_pixels_remain(tmp_path):
+    import json
+    import check
+    chroma = tmp_path / "chroma.mp4"
+    chroma.write_bytes(b"")
+    side = tmp_path / "chroma.json"
+    side.write_text(json.dumps({"border": {"strip_px_before": 5000, "strip_px_after": 12}}), encoding="utf-8")
+    state = {"artifacts": {"chroma": str(chroma)}}
+    gate = check.matte_gates(state)[0]
+    assert gate["id"] == "matte_border_clean" and gate["status"] == "fail"
+    side.write_text(json.dumps({"border": {"strip_px_before": 5000, "strip_px_after": 0}}), encoding="utf-8")
+    assert check.matte_gates(state)[0]["status"] == "pass"
+
+
 def test_crop_expression_constants():
     kfs = [{"t": 0, "center": [0.5, 0.5], "zoom": 1.0},
            {"t": 2, "center": [0.6, 0.5], "zoom": 1.1}]

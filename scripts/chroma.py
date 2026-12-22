@@ -144,12 +144,162 @@ def key_graph(color_hex: str, sim: float, blend: float, despill_mix: float = 0.5
     if despill_mix:
         parts.append(f"despill=type=green:mix={despill_mix}")
     if choke:
-        parts.append("morpho=mode=erode:planes=1:structure=3x3")
-    if feather:
+        # erode the ALPHA plane (planes=4), not the luma: a thin edge trim, then a
+        # slightly wider feather so hair and shoulders stay soft
+        parts.append("format=yuva420p,split[a][b];[a]alphaextract,erosion[m];"
+                     "[b][m]alphamerge,gblur=sigma=0.35")
+    elif feather:
         parts.append("format=yuva420p,gblur=sigma=0.20")
     else:
         parts.append("format=yuva420p")
     return ",".join(parts)
+
+
+BORDER_BAND = 0.10          # side bands where a near-white wall strip may touch the frame edge
+BORDER_V_MIN, BORDER_S_MAX = 100, 125  # white wall strip and its warm shadow; never green wall, never hair
+
+
+def edge_strip_mask(frame, band_pct: float = BORDER_BAND):
+    """Near-white low-saturation pixels in the side bands, connected to the frame edge.
+
+    Skin has high saturation, the blue hoodie and the white print are nowhere near
+    the side border, so only a wall strip that touches the left or right edge is hit.
+    """
+    import cv2
+    import numpy as np
+    height, width = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    near_white = ((hsv[:, :, 2] >= BORDER_V_MIN) & (hsv[:, :, 1] <= BORDER_S_MAX)).astype(np.uint8)
+    out = np.zeros_like(near_white)
+    bw = max(8, int(width * band_pct))
+    for x0, x1, edge in ((0, bw, 0), (width - bw, width, width - 1)):
+        sub = near_white[:, x0:x1]
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(sub, 8)
+        if n <= 1:
+            continue
+        edges = set(np.unique(labels[:, edge - x0]).tolist())
+        edges.discard(0)
+        region = out[:, x0:x1]
+        for label in edges:
+            region[labels == label] = 1
+    return out
+
+
+def _fps_value(stream: dict) -> float:
+    raw = str(stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "30/1")
+    try:
+        num, den = raw.split("/")
+        return float(num) / float(den or 1)
+    except (ValueError, ZeroDivisionError):
+        return 30.0
+
+
+def _pipe_cmd(dev: dict, out_tmp: Path, audio_src: Path | None, width: int, height: int,
+              fps: float, gray: bool = False) -> list:
+    pix = "gray" if gray else "bgr24"
+    cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-f", "rawvideo",
+           "-pix_fmt", pix, "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "-"]
+    if audio_src is not None:
+        cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a?"]
+    cmd += encoder_args(dev["encoder"], 20)
+    if audio_src is not None:
+        cmd += ["-c:a", "copy"]
+    cmd += ["-movflags", "+faststart", str(out_tmp)]
+    return cmd
+
+
+def clean_border_strip(source: Path, video: Path, mask: Path, bg_color: str, work: Path,
+                       width: int, height: int, fps: float, dev: dict) -> dict | None:
+    """Remove a border-connected near-white wall strip from the keyed picture and mask.
+
+    The green key cannot touch a white wall strip inside the frame. The strip is found
+    on the SOURCE frame: near-white low-saturation pixels in the left and right border
+    bands that touch the frame edge. That mask is grown by 2 px to take the key halo,
+    then written as backdrop colour in the video and black in the matte.
+    """
+    import cv2
+    import numpy as np
+    hexv = str(bg_color or "0x101010").lower().removeprefix("0x")
+    try:
+        bg_rgb = [int(hexv[i:i + 2], 16) for i in (0, 2, 4)]
+    except (ValueError, IndexError):
+        bg_rgb = [16, 16, 16]
+    bg_bgr = np.array(bg_rgb[::-1], dtype=np.uint8)
+    cap = cv2.VideoCapture(str(video))
+    scap = cv2.VideoCapture(str(source))
+    mcap = cv2.VideoCapture(str(mask))
+    if not cap.isOpened() or not mcap.isOpened() or not scap.isOpened():
+        cap.release()
+        scap.release()
+        mcap.release()
+        return None
+    kernel = np.ones((5, 5), np.uint8)
+    tmp_v = work / "chroma.clean.mp4"
+    tmp_m = work / "presenter-mask.clean.mp4"
+    pv = subprocess.Popen(_pipe_cmd(dev, tmp_v, video, width, height, fps, gray=False),
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    pm = subprocess.Popen(_pipe_cmd(dev, tmp_m, None, width, height, fps, gray=True),
+                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    frames = before = max_frame = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            okm, mframe = mcap.read()
+            oks, sframe = scap.read()
+            rm = edge_strip_mask(sframe if (oks and sframe is not None) else frame)
+            if rm.any():
+                rm = cv2.dilate(rm, kernel, iterations=1)
+            cnt = int(rm.sum())
+            if cnt:
+                frame[rm == 1] = bg_bgr
+                if okm and mframe is not None:
+                    mframe[rm == 1] = 0
+            before += cnt
+            max_frame = max(max_frame, cnt)
+            frames += 1
+            pv.stdin.write(frame.tobytes())
+            if okm and mframe is not None:
+                gray = mframe if mframe.ndim == 2 else mframe[:, :, 0]
+                pm.stdin.write(np.ascontiguousarray(gray).tobytes())
+            elif frames == 1:
+                break
+    finally:
+        cap.release()
+        scap.release()
+        mcap.release()
+        for proc in (pv, pm):
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        pv_err = pv.stderr.read().decode("utf-8", "replace")[-300:]
+        pm_err = pm.stderr.read().decode("utf-8", "replace")[-300:]
+        pv.wait()
+        pm.wait()
+    if frames == 0 or pv.returncode != 0 or pm.returncode != 0 or not tmp_v.is_file() or not tmp_m.is_file():
+        log(f"WARN chroma: edge cleanup skipped ({pv_err.strip() or pm_err.strip() or 'no frames'})")
+        for tmp in (tmp_v, tmp_m):
+            tmp.unlink(missing_ok=True)
+        return None
+    tmp_v.replace(video)
+    tmp_m.replace(mask)
+    # independent check on the cleaned output: any near-white edge pixel left?
+    after = 0
+    cap2 = cv2.VideoCapture(str(video))
+    try:
+        total = int(cap2.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        stamps = [max(0, int(total * f) - 1) for f in (0.15, 0.5, 0.85)] if total else [10, 30, 50]
+        for idx in stamps:
+            cap2.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, frame = cap2.read()
+            if ok and frame is not None:
+                after += int(edge_strip_mask(frame).sum())
+    finally:
+        cap2.release()
+    return {"band_pct": int(BORDER_BAND * 100), "frames": frames,
+            "strip_px_before": before, "strip_px_after": after, "max_frame_px": max_frame}
 
 
 def is_wall_green(pixel) -> bool:
@@ -270,8 +420,9 @@ def main(argv=None) -> int:
             return 0
 
         out_path = Path(args.out) if args.out else work / "chroma.mp4"
+        # thin alpha erode + feather after the key: a cleaner person edge, hair stays soft
         graph = key_graph(key["hex"], sim, blend, args.despill,
-                          choke=args.choke, garbage=args.garbage)
+                          choke=True, garbage=args.garbage)
         src_probe = ffprobe_json(path)
         duration = float((src_probe.get("format") or {}).get("duration") or 0) or 1.0
         src_w = int(((src_probe.get("streams") or [{}])[0]).get("width") or 1920)
@@ -287,8 +438,9 @@ def main(argv=None) -> int:
                    *encoder_args(dev["encoder"], 18), "-c:a", "aac", "-t", f"{duration:.3f}",
                    "-movflags", "+faststart", str(out_path)]
         else:
-            fc = (f"[0:v]{graph}[fg];color=c={args.bg_color}:s={src_w}x{src_h}:d={duration:.3f}[bgv];"
-                  f"[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
+            src_fps = _fps_value((src_probe.get("streams") or [{}])[0])
+            fc = (f"[0:v]{graph}[fg];color=c={args.bg_color}:s={src_w}x{src_h}:d={duration:.3f}:"
+                  f"r={src_fps:.6f}[bgv];[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                    "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
                    *encoder_args(dev["encoder"], 18), "-c:a", "aac",
@@ -299,16 +451,30 @@ def main(argv=None) -> int:
         # with this alpha, so no second model is needed.
         mask_path = work / "presenter-mask.mp4"
         run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
-                 "-vf", f"{graph},alphaextract,format=gray", "-an",
+                 "-filter_complex", f"[0:v]{graph}[v];[v]alphaextract,format=gray[out]",
+                 "-map", "[out]", "-an",
                  *encoder_args(dev["encoder"], 20), "-movflags", "+faststart", str(mask_path)],
                 timeout=3600)
 
-        # A full-size frame proves how the edges (hair, shoulder) came out.
+        border = None
+        if args.bg is None:
+            src_stream = (src_probe.get("streams") or [{}])[0]
+            try:
+                border = clean_border_strip(path, out_path, mask_path, args.bg_color, work,
+                                            src_w, src_h, _fps_value(src_stream), dev)
+            except Exception as exc:  # noqa: BLE001 - a cleanup failure must not lose the key
+                log(f"WARN chroma: edge cleanup failed: {exc}")
+            if border is not None:
+                run.add_check("matte_border_clean",
+                              "pass" if border["strip_px_after"] == 0 else "fail", border,
+                              "0 near-white wall pixels on the person border")
+        # A full-size frame proves how the edges (hair, shoulder) came out after cleanup.
         grab = work / "chroma-frame.png"
         run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", "2", "-i", str(out_path),
                  "-frames:v", "1", str(grab)], timeout=300)
         leak = green_leak(path, out_path, [1.0, max(duration / 2, 2.0)])
         analysis["clean"] = leak
+        analysis["border"] = border
         write_json(work / "chroma.json", analysis)
         run.add_check("chroma_clean", "pass" if leak["leak"] <= 0.02 else "fail", leak,
                       "<= 2% of the wall pixels stay green after the key")

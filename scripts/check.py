@@ -245,6 +245,28 @@ def word_accuracy(ref: list, hyp: list) -> dict:
             "ref": len(ref)}
 
 
+def matte_gates(state: dict) -> list:
+    """Person matte cleanliness measured on the chroma stage output."""
+    chroma = (state.get("artifacts") or {}).get("chroma")
+    side = Path(chroma).with_name("chroma.json") if chroma else None
+    if not side or not side.is_file():
+        return []
+    data = read_json(side, {})
+    border = data.get("border")
+    if not border:
+        return [{"id": "matte_border_clean", "status": "warn", "value": "not measured",
+                 "target": "0 near-white wall pixels on the person border",
+                 "fix": "re-run chroma.py so the border clean is measured"}]
+    before = int(border.get("strip_px_before") or 0)
+    after = int(border.get("strip_px_after") or 0)
+    ok = after == 0
+    return [{"id": "matte_border_clean", "status": "pass" if ok else "fail",
+             "value": {"strip_px_before": before, "strip_px_after": after,
+                       "band_pct": border.get("band_pct")},
+             "target": "0 near-white wall pixels on the person border",
+             "fix": None if ok else "widen the edge cleanup in chroma.py"}]
+
+
 def accuracy_gate(state: dict) -> list:
     """Compare the transcript's first words with the stored ground truth."""
     if not FIXTURE.is_file():
@@ -663,6 +685,7 @@ def main(argv=None) -> int:
                                       duration)
             checks += report_gates(state, duration)
             checks += caption_gates(state)
+            checks += matte_gates(state)
             checks += textbehind_gates(state)
             checks += motion_gates(state)
             checks += bleep_gates(state, p)
