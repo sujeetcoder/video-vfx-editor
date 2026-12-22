@@ -63,6 +63,16 @@ def test_the_rhythm_changes_the_number_of_cuts():
     assert slow_marks == [] or len(slow_marks) <= len(fast_marks)
 
 
+def test_rhythm_merges_dense_short_shots_and_keeps_sentence_breaks():
+    segs = [(0.0, 2.2), (2.35, 4.4), (4.55, 6.6), (9.0, 11.0), (11.1, 13.0)]
+    out, _ = cut.fit_rhythm(segs, 4.5, None)
+    assert len(out) < len(segs)                     # short shots joined instead of more cuts
+    assert (0.0, 4.4) in out                        # 0.15 s pause restored inside one shot
+    assert any(b <= 9.0 for _a, b in out)           # 2.4 s pause stays a cut
+    dur = sum(b - a for a, b in out)
+    assert abs((len(out) - 1) / dur * 10 - 10 / 4.5) < 0.8
+
+
 def test_a_punch_zoom_is_written_into_the_graph():
     graph = cut.build_filtergraph([(0.0, 2.0), (2.0, 4.0)], has_audio=False, fps=30,
                                   size=(1920, 1080), punch=[1], punch_strength=1.08)

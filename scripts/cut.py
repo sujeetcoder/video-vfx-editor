@@ -103,6 +103,9 @@ def subtract_cuts(keep, cuts) -> list:
     return out
 
 
+MAX_MERGE_GAP = 0.6  # a pause this short is natural speech, not a sentence break
+
+
 def fit_rhythm(segments: list, target: float, punch: dict | None = None) -> tuple:
     """Split long segments until the shot length matches the profile.
 
@@ -112,6 +115,21 @@ def fit_rhythm(segments: list, target: float, punch: dict | None = None) -> tupl
     """
     if not target or target <= 0:
         return list(segments), []
+    # Cuts can be too dense: a pause-based split makes several short shots, and
+    # splitting alone can never bring the rhythm down to a slower profile. Join
+    # short neighbouring shots back together while they are still under the
+    # target, but never across a real break (a pause longer than MAX_MERGE_GAP),
+    # so sentence boundaries stay cuts.
+    merged = []
+    for (a, b) in segments:
+        if merged:
+            pa, pb = merged[-1]
+            if (a - pb <= MAX_MERGE_GAP and (pb - pa) < target * 0.9
+                    and (b - pa) <= target * 1.40):
+                merged[-1] = (pa, b)
+                continue
+        merged.append((a, b))
+    segments = merged
     strength = float((punch or {}).get("strength") or 1.0)
     every = float((punch or {}).get("every") or 8.0)
     out, marks, clock = [], [], 0.0
