@@ -261,6 +261,22 @@ def test_frame_check_rejects_a_dark_clip(tmp_path):
     assert "dark" in seen["reason"]
 
 
+def test_frame_check_rejects_a_clip_with_dark_borders(tmp_path):
+    import cv2
+    import numpy as np
+    clip = tmp_path / "letterbox.avi"
+    writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 90))
+    for i in range(20):
+        frame = np.zeros((90, 160, 3), np.uint8)
+        frame[12:78, :] = (120, 160, 190)
+        frame[20:70, (i * 6) % 120:(i * 6) % 120 + 30] = (230, 210, 190)
+        writer.write(frame)
+    writer.release()
+    seen = broll.frame_check(clip, "भारत में भ्रष्टाचार", {})
+    assert seen["ok"] and seen["pass"] is False
+    assert "dark" in seen["reason"]
+
+
 def test_frame_check_accepts_a_moving_busy_clip(tmp_path):
     import cv2
     import numpy as np
