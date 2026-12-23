@@ -171,7 +171,9 @@ const PX = 300;                      // smaller card: leaves the caption band fr
 // between the chin and the caption band, and a little smaller. Vertical reels stay centred.
 const LANDSCAPE = W > H;
 const BASE_Y = LANDSCAPE ? -0.77 : 0.18;
-const CARD_SCALE = LANDSCAPE ? 0.62 : 1.0;
+// a portrait frame sees only ~2.4 world units across, so the same slab must shrink
+// to fit inside the 9:16 width (1.0 clipped both edges of the title)
+const CARD_SCALE = LANDSCAPE ? 0.62 : 0.42;
 const planeW = TW / PX;
 const planeH = TH / PX;
 const slabW = planeW + 0.34;
