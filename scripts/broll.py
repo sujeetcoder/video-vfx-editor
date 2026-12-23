@@ -692,6 +692,11 @@ def frame_check(path: Path, text: str, concepts: dict) -> dict:
     if bright < 18 or bright > 245 or contrast < 22:
         return {**feat, "pass": False,
                 "reason": f"frames are blank or flat (brightness {bright:.0f}, contrast {contrast:.0f})"}
+    if bright < 45:
+        # a very dark clip changes too little of a dark keyed frame: the
+        # full-frame gate measures the change and fails it as if it had bars
+        return {**feat, "pass": False,
+                "reason": f"frames are too dark for a full-frame insert (brightness {bright:.0f})"}
     if motion < 0.8:
         return {**feat, "pass": False,
                 "reason": f"frames do not move ({motion:.2f} mean difference): a still image in a video wrapper"}
