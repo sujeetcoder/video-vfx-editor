@@ -225,8 +225,13 @@ FIXTURE = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "hindi
 
 
 def norm_tokens(text: str) -> list:
-    """Comparable words: no punctuation, no extra spaces, lower case."""
-    cleaned = re.sub(r"[^\w\u0900-\u097f ]+", " ", str(text or "").lower())
+    """Comparable words: no punctuation, no extra spaces, lower case.
+
+    Danda and double danda count as punctuation even though they live in the
+    Devanagari block, so they are removed before the token split.
+    """
+    bare = re.sub(r"[\u0964\u0965]", " ", str(text or "").lower())
+    cleaned = re.sub(r"[^\w\u0900-\u097f ]+", " ", bare)
     return [t for t in cleaned.split() if t]
 
 

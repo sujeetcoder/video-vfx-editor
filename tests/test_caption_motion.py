@@ -134,6 +134,7 @@ def test_flat_end_card_has_a_panel_and_sits_above_the_caption_band():
 
 
 def test_word_accuracy_matches_the_fixture_math():
+    assert check.norm_tokens("है। नहीं॥") == ["है", "नहीं"]
     assert check.word_accuracy(["a", "b"], ["a", "b"])["accuracy"] == 1.0
     assert check.word_accuracy(["a", "b"], ["a", "x"])["accuracy"] == 0.5
     assert check.word_accuracy([], [])["accuracy"] == 0.0
