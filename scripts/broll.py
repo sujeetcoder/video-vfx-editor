@@ -1067,7 +1067,42 @@ def main(argv=None) -> int:
             inserts = [dict(saved[i]) for i in kept if i in saved]
             unresolved, rejected, queries_used, slots, skipped = [], [], [], [], []
             count = int(sb_data.get("broll_requested") or count or len(inserts))
-            log(f"broll: {len(inserts)} saved pick(s) from the storyboard (no new search)")
+            # a saved pick still has to pass the frame check: an older storyboard
+            # can name a dark, blank or static clip that fails the full-frame gate
+            checked = []
+            for ins in inserts:
+                clip = Path(str(ins.get("path") or ""))
+                if ins.get("kind") == "video" and clip.is_file():
+                    spoken = str(ins.get("text") or "")
+                    seen = frame_check(clip, spoken, sentence_concepts(spoken))
+                    if not seen.get("pass"):
+                        rejected.append({"title": ins.get("title"), "provider": ins.get("provider"),
+                                         "kind": ins.get("kind"), "at": "frames",
+                                         "matched": ins.get("matched"), "score": ins.get("score"),
+                                         "breakdown": [], "reason": seen.get("reason")})
+                        log(f"WARN saved b-roll pick rejected: {seen.get('reason')} ({ins.get('title')})")
+                        continue
+                    ins["frame_check"] = seen
+                checked.append(ins)
+            inserts = checked
+            log(f"broll: {len(inserts)} saved pick(s) from the storyboard")
+            if kept and not inserts:
+                # every saved pick failed its frame check: search for a clip that passes
+                from _robust import mask_secrets  # noqa: E402 - local helper
+                try:
+                    picks = analyze_picks(root, plan, transcript, duration, count, topic=topic,
+                                          dry_run=args.dry_run)
+                except Exception as exc:  # noqa: BLE001 - stock outage must not stop the edit
+                    log(f"WARN b-roll search failed: {mask_secrets(str(exc))[:160]}; "
+                        "continuing with no b-roll (graphics and the rest still run)")
+                    picks = {"inserts": [], "unresolved": [], "rejected": [], "queries": [],
+                             "slots": [], "skipped": [], "requested": count}
+                    stock_failed = True
+                inserts = picks["inserts"]
+                unresolved = picks["unresolved"]
+                queries_used, slots, skipped = picks["queries"], picks["slots"], picks["skipped"]
+                if slots and not inserts and _stock.failures() and not args.dry_run:
+                    stock_failed = True
         else:
             import stock as _stock  # noqa: E402 - local helper
             from _robust import mask_secrets  # noqa: E402 - local helper
