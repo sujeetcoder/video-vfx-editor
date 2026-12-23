@@ -1109,6 +1109,7 @@ def main(argv=None) -> int:
             log(f"broll: {len(inserts)} saved pick(s) from the storyboard")
             if kept and not inserts:
                 # every saved pick failed its frame check: search for a clip that passes
+                import stock as _stock  # noqa: E402 - local helper
                 from _robust import mask_secrets  # noqa: E402 - local helper
                 try:
                     picks = analyze_picks(root, plan, transcript, duration, count, topic=topic,
