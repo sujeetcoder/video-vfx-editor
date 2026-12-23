@@ -252,8 +252,8 @@ def test_frame_check_rejects_a_dark_clip(tmp_path):
     clip = tmp_path / "dark.avi"
     writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 90))
     for i in range(20):
-        frame = np.full((90, 160, 3), 30, np.uint8)
-        frame[20:70, (i * 6) % 120:(i * 6) % 120 + 30] = (60, 50, 40)
+        frame = np.full((90, 160, 3), 35, np.uint8)
+        frame[20:70, (i * 6) % 120:(i * 6) % 120 + 30] = (140, 120, 110)
         writer.write(frame)
     writer.release()
     seen = broll.frame_check(clip, "भारत में भ्रष्टाचार", {})
