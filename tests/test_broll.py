@@ -277,6 +277,18 @@ def test_frame_check_rejects_a_clip_with_dark_borders(tmp_path):
     assert "dark" in seen["reason"]
 
 
+def test_frame_check_rejects_a_dark_still_image(tmp_path):
+    import cv2
+    import numpy as np
+    clip = tmp_path / "dark.jpg"
+    im = np.full((90, 160, 3), 10, np.uint8)
+    im[20:70, 30:130] = (200, 190, 180)
+    cv2.imwrite(str(clip), im)
+    seen = broll.frame_check(clip, "भारत में भ्रष्टाचार", {})
+    assert seen["ok"] and seen["still"] and seen["pass"] is False
+    assert "dark" in seen["reason"]
+
+
 def test_frame_check_accepts_a_moving_busy_clip(tmp_path):
     import cv2
     import numpy as np

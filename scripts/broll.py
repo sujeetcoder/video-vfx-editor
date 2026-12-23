@@ -626,24 +626,33 @@ def frame_features(path: Path, samples: int = 4) -> dict:
     import cv2
     import numpy as np
     try:
-        cap = cv2.VideoCapture(str(path))
-        if not cap.isOpened():
-            return {"ok": False, "reason": "the clip opens but no frame can be decoded"}
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-        dur = total / fps if total and fps else float((probe_media(path) or {}).get("duration") or 3.0)
-        stamps = [max(0.05, dur * f) for f in (0.12, 0.34, 0.56, 0.78)][:samples]
+        still = str(path).lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
         frames = []
-        for ts in stamps:
-            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
-            h, w = frame.shape[:2]
-            if w > 640:
-                frame = cv2.resize(frame, (640, int(h * 640 / w)))
-            frames.append(frame)
-        cap.release()
+        if still:
+            frame = cv2.imread(str(path))
+            if frame is not None:
+                h, w = frame.shape[:2]
+                if w > 640:
+                    frame = cv2.resize(frame, (640, int(h * 640 / w)))
+                frames.append(frame)
+        else:
+            cap = cv2.VideoCapture(str(path))
+            if not cap.isOpened():
+                return {"ok": False, "reason": "the clip opens but no frame can be decoded"}
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            dur = total / fps if total and fps else float((probe_media(path) or {}).get("duration") or 3.0)
+            stamps = [max(0.05, dur * f) for f in (0.12, 0.34, 0.56, 0.78)][:samples]
+            for ts in stamps:
+                cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                h, w = frame.shape[:2]
+                if w > 640:
+                    frame = cv2.resize(frame, (640, int(h * 640 / w)))
+                frames.append(frame)
+            cap.release()
         if not frames:
             return {"ok": False, "reason": "no frame could be read from the downloaded clip"}
         small = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]
@@ -677,7 +686,7 @@ def frame_features(path: Path, samples: int = 4) -> dict:
                     screens += 1
         return {"ok": True, "frames": len(frames), "brightness": round(bright, 1),
                 "contrast": round(contrast, 1), "motion": round(motion, 2),
-                "dark_share": round(dark_share, 3),
+                "dark_share": round(dark_share, 3), "still": still,
                 "faces": int(faces), "screens": int(screens)}
     except Exception as exc:  # noqa: BLE001 - a frame probe must not break the pick
         return {"ok": True, "frames": 0, "note": f"frame probe skipped: {exc}"}
@@ -705,12 +714,12 @@ def frame_check(path: Path, text: str, concepts: dict) -> dict:
     if dark_share > 0.08:
         return {**feat, "pass": False,
                 "reason": f"frames are mostly dark ({dark_share:.0%} near black): the full-frame insert would look like bars"}
-    if motion < 0.8:
+    if not feat.get("still") and motion < 0.8:
         return {**feat, "pass": False,
                 "reason": f"frames do not move ({motion:.2f} mean difference): a still image in a video wrapper"}
     low = str(text or "").lower()
     wants_screen = bool(set(concepts) & SCREEN_CONCEPTS) or any(w in low for w in SCREEN_WORDS)
-    if wants_screen and feat.get("faces", 0) == 0 and feat.get("screens", 0) == 0 and motion < 2.5:
+    if wants_screen and not feat.get("still") and feat.get("faces", 0) == 0 and feat.get("screens", 0) == 0 and motion < 2.5:
         return {**feat, "pass": False,
                 "reason": "sentence names a screen, phone or video, but the frames show no face, no screen and little motion"}
     return {**feat, "pass": True, "reason": "frames show picture, motion and subject"}
@@ -816,12 +825,16 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             path = fetch_cached(asset, root, timeout=45)
             media = probe_media(path) if path else None
             if media and media["width"] and media["height"]:
+                seen = frame_check(path, text, concepts)
+                if not seen.get("pass"):
+                    reject(asset, {**verdict, "reason": seen.get("reason"), "frame_check": seen}, "frames")
+                    continue
                 return {**asset, "path": str(path), "query": query, "media": media,
                         "fit": verdict["fit"], "score": verdict["score"],
                         "score_breakdown": verdict["breakdown"], "matched": verdict["matched"],
                         "required": verdict["threshold"], "reason": verdict["reason"],
                         "reason_why": "names " + ", ".join(verdict["matched"]),
-                        "relevance": rel}
+                        "frame_check": seen, "relevance": rel}
     return None
 
 
@@ -1080,7 +1093,7 @@ def main(argv=None) -> int:
             checked = []
             for ins in inserts:
                 clip = Path(str(ins.get("path") or ""))
-                if ins.get("kind") == "video" and clip.is_file():
+                if clip.is_file():
                     spoken = str(ins.get("text") or "")
                     seen = frame_check(clip, spoken, sentence_concepts(spoken))
                     if not seen.get("pass"):
