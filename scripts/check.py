@@ -551,12 +551,21 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
                    for i in full)
     coverage = [round(float((i.get("coverage") or {}).get("changed") or 0), 3) for i in full]
     edges = [float((i.get("coverage") or {}).get("edge_luma") or 0) for i in full]
-    covers = bool(coverage) and min(coverage) >= 0.90 and min(edges) >= 8
+    content = [float((i.get("coverage") or {}).get("content_fraction")
+                     if (i.get("coverage") or {}).get("content_fraction") is not None else -1) for i in full]
+    flatness = [float((i.get("coverage") or {}).get("edge_flatness") or 0) for i in full]
+    covers = bool(content) and min(content) >= 0.90
     if full:  # no insert, nothing to measure: broll_count already warns about that
         add("broll_full_frame", geometry and covers,
+            {"content_fraction": content, "edge_flatness": flatness,
+             "frame_changed": coverage, "edge_luma": edges},
+            ">= 90% of the frame is real content, no bars",
+            "the insert has real bars or letterboxing; pick a full-frame clip")
+        add("broll_frame_change", bool(coverage) and min(coverage) >= 0.90,
             {"frame_changed": coverage, "edge_luma": edges},
-            ">= 90% of the frame changes, no bars",
-            "the insert is not filling the frame; check the cover crop in broll.py")
+            "signal only: share of pixels changed from the presenter frame",
+            "a low value can be a dark full-frame clip; check content_fraction before rejecting",
+            warn_only=True)
     hero = [i for i in inserts if i.get("layout") == "hero-circle"]
     add("broll_hero_layout", len(hero) <= 1, len(hero), "0 or 1 hero insert per video",
         "only the biggest insert may use the circular layout")

@@ -319,7 +319,8 @@ def test_stock_missing_key_says_which_key_and_stage(monkeypatch, capsys):
     assert "PEXELS_API_KEY is not set" in err and "pexels skipped" in err
 
 
-def test_stock_rate_limit_pauses_source_without_retry_loop(monkeypatch, capsys):
+def test_stock_rate_limit_pauses_source_without_retry_loop(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(stock, "project_root", lambda: tmp_path)
     calls = {"n": 0, "names": []}
 
     def make(name):

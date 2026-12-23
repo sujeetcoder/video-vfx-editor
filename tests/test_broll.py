@@ -220,7 +220,8 @@ def test_zero_broll_inserts_warns_but_does_not_fail_full_frame(tmp_path, monkeyp
     assert "broll_full_frame" not in by
     assert not [g for g in gates if g["status"] == "fail"]
     monkeypatch.setattr(check, "run_cmd", lambda *a, **k: (0, ""))
-    ins = {"rect": {"x": 0, "y": 0, "w": 1920, "h": 1080}, "coverage": {"changed": 0.5, "edge_luma": 30.0},
+    ins = {"rect": {"x": 0, "y": 0, "w": 1920, "h": 1080},
+           "coverage": {"changed": 0.5, "edge_luma": 30.0, "content_fraction": 0.8, "edge_flatness": 0.4},
            "in": 5.0, "dur": 4.0, "title": "x", "license": "l", "license_url": "u",
            "source_url": "https://x", "url_status": 200, "provider": "pixabay"}
     gates2 = check.broll_gates(tmp_path / "chroma.mp4",
@@ -229,6 +230,63 @@ def test_zero_broll_inserts_warns_but_does_not_fail_full_frame(tmp_path, monkeyp
                                {"items": [ins]}, 60.0)
     by2 = {g["id"]: g for g in gates2}
     assert by2["broll_full_frame"]["status"] == "fail"
+    dark_full = dict(ins, coverage={"changed": 0.55, "edge_luma": 18.0,
+                                    "content_fraction": 1.0, "edge_flatness": 0.0})
+    gates3 = check.broll_gates(tmp_path / "chroma.mp4",
+                               {"inserts": [dark_full], "requested": 1, "share": 0.1,
+                                "width": 1920, "height": 1080, "frame": {"w": 1920, "h": 1080}},
+                               {"items": [dark_full]}, 60.0)
+    by3 = {g["id"]: g for g in gates3}
+    assert by3["broll_full_frame"]["status"] == "pass"
+    assert by3["broll_frame_change"]["status"] == "warn"
+
+
+def test_stock_source_limit_and_429_hour_pause(tmp_path, monkeypatch):
+    import json
+    import time
+    import urllib.error
+    import stock
+    monkeypatch.setattr(stock, "project_root", lambda: tmp_path)
+    stock.reset_failures()
+    calls = []
+
+    def flaky(*_args):
+        calls.append(1)
+        raise urllib.error.HTTPError("https://x", 429, "rate", {}, None)
+
+    flaky.__name__ = "search_wikimedia_videos"
+    for _ in range(stock.PER_SOURCE_CALLS + 2):
+        stock._guarded(flaky, "q", 3)
+    assert len(calls) == 1  # paused after the first 429, no retry loop
+    state = json.loads((tmp_path / "edit" / "stock-state" / "wikimedia.json").read_text(encoding="utf-8"))
+    assert state["sleep_until"] > time.time() + 3000
+    assert state["sleeps"][-1]["reason"] == "HTTP 429"
+    stock.reset_failures()
+    ok_calls = []
+
+    def fine(*_args):
+        ok_calls.append(1)
+        return []
+
+    fine.__name__ = "search_coverr"
+    for _ in range(stock.PER_SOURCE_CALLS + 2):
+        stock._guarded(fine, "q", 3)
+    assert len(ok_calls) == stock.PER_SOURCE_CALLS
+
+
+def test_frame_content_measures_real_bars():
+    import numpy as np
+    rng = np.random.default_rng(7)
+    full = rng.integers(0, 255, (360, 640, 3), dtype=np.uint8)
+    seen = broll.frame_content(full)
+    assert seen["content_fraction"] == 1.0
+    let = full.copy()
+    let[:60, :] = 0
+    let[-60:, :] = 0
+    bars = broll.frame_content(let)
+    assert bars["content_fraction"] < 0.90
+    assert bars["bars_px"]["top"] >= 50 and bars["bars_px"]["bottom"] >= 50
+    assert bars["edge_flatness"] > 0.3
 
 
 def test_frame_check_reads_the_clip_itself(tmp_path):
@@ -236,8 +294,8 @@ def test_frame_check_reads_the_clip_itself(tmp_path):
     import numpy as np
     clip = tmp_path / "still.avi"
     writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 90))
-    frame = np.full((90, 160, 3), 120, np.uint8)
-    frame[20:70, 30:130] = (40, 90, 200)
+    rng = np.random.default_rng(3)
+    frame = rng.integers(40, 200, (90, 160, 3), dtype=np.uint8)
     for _ in range(20):
         writer.write(frame)
     writer.release()
@@ -246,19 +304,23 @@ def test_frame_check_reads_the_clip_itself(tmp_path):
     assert "move" in seen["reason"] or "blank" in seen["reason"]
 
 
-def test_frame_check_rejects_a_dark_clip(tmp_path):
+def test_frame_check_accepts_a_dark_full_frame_clip(tmp_path):
     import cv2
     import numpy as np
-    clip = tmp_path / "dark.avi"
+    clip = tmp_path / "nightsky.avi"
     writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 90))
+    rng = np.random.default_rng(11)
     for i in range(20):
-        frame = np.full((90, 160, 3), 35, np.uint8)
-        frame[20:70, (i * 6) % 120:(i * 6) % 120 + 30] = (140, 120, 110)
+        noise = rng.integers(8, 42, (90, 160, 3), dtype=np.uint8)
+        frame = noise.copy()
+        frame[10:30, (i * 6) % 120:(i * 6) % 120 + 30] = (210, 200, 190)
         writer.write(frame)
     writer.release()
     seen = broll.frame_check(clip, "भारत में भ्रष्टाचार", {})
-    assert seen["ok"] and seen["pass"] is False
-    assert "dark" in seen["reason"]
+    assert seen["ok"] and seen["pass"] is True, seen
+    assert seen["content_fraction"] >= 0.90
+    assert seen["brightness"] < 45
+    assert seen["frame_change"] >= 0.0
 
 
 def test_frame_check_rejects_a_clip_with_dark_borders(tmp_path):
@@ -266,27 +328,44 @@ def test_frame_check_rejects_a_clip_with_dark_borders(tmp_path):
     import numpy as np
     clip = tmp_path / "letterbox.avi"
     writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 90))
+    rng = np.random.default_rng(5)
     for i in range(20):
         frame = np.zeros((90, 160, 3), np.uint8)
-        frame[12:78, :] = (120, 160, 190)
-        frame[20:70, (i * 6) % 120:(i * 6) % 120 + 30] = (230, 210, 190)
+        pic = rng.integers(60, 220, (54, 160, 3), dtype=np.uint8)
+        pic[10:40, (i * 6) % 120:(i * 6) % 120 + 30] = (230, 210, 190)
+        frame[18:72, :] = pic
         writer.write(frame)
     writer.release()
     seen = broll.frame_check(clip, "भारत में भ्रष्टाचार", {})
     assert seen["ok"] and seen["pass"] is False
-    assert "dark" in seen["reason"]
+    assert "letterbox" in seen["reason"] or "content" in seen["reason"]
+    assert seen["content_fraction"] < 0.90
 
 
-def test_frame_check_rejects_a_dark_still_image(tmp_path):
+def test_frame_check_rejects_a_dark_bordered_still_image(tmp_path):
     import cv2
     import numpy as np
     clip = tmp_path / "dark.jpg"
-    im = np.full((90, 160, 3), 10, np.uint8)
-    im[20:70, 30:130] = (200, 190, 180)
+    rng = np.random.default_rng(9)
+    im = np.zeros((90, 160, 3), np.uint8)
+    im[20:70, :] = rng.integers(40, 200, (50, 160, 3), dtype=np.uint8)
     cv2.imwrite(str(clip), im)
     seen = broll.frame_check(clip, "भारत में भ्रष्टाचार", {})
     assert seen["ok"] and seen["still"] and seen["pass"] is False
-    assert "dark" in seen["reason"]
+    assert "letterbox" in seen["reason"] or "content" in seen["reason"]
+
+
+def test_frame_check_accepts_a_dark_still_image_with_detail(tmp_path):
+    import cv2
+    import numpy as np
+    clip = tmp_path / "night.jpg"
+    rng = np.random.default_rng(13)
+    im = rng.integers(8, 42, (90, 160, 3), dtype=np.uint8)
+    im[30:60, 40:100] = (200, 190, 180)
+    cv2.imwrite(str(clip), im)
+    seen = broll.frame_check(clip, "भारत में भ्रष्टाचार", {})
+    assert seen["ok"] and seen["still"] and seen["pass"] is True, seen
+    assert seen["content_fraction"] >= 0.90
 
 
 def test_frame_check_accepts_a_moving_busy_clip(tmp_path):
@@ -294,11 +373,12 @@ def test_frame_check_accepts_a_moving_busy_clip(tmp_path):
     import numpy as np
     clip = tmp_path / "moving.avi"
     writer = cv2.VideoWriter(str(clip), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (160, 90))
+    rng = np.random.default_rng(17)
     for i in range(20):
-        frame = np.zeros((90, 160, 3), np.uint8)
-        frame[:, :] = (30 + i * 8, 80, 60)
+        frame = rng.integers(40, 220, (90, 160, 3), dtype=np.uint8)
         frame[10:80, (i * 6) % 120:(i * 6) % 120 + 30] = (230, 210, 190)
         writer.write(frame)
     writer.release()
     seen = broll.frame_check(clip, "video phone screen", {"video": ("video",)})
-    assert seen["ok"] and seen["pass"] is True
+    assert seen["ok"] and seen["pass"] is True, seen
+    assert seen["content_fraction"] >= 0.90

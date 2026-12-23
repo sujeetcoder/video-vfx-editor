@@ -32,7 +32,7 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, projec
                     read_json, record_stage, run_cmd, work_dir, write_json)
 from assets import VIDEO_EXT  # noqa: E402
 from camera import motion_filter  # noqa: E402 - inserts borrow the same move as the shot
-from stock import (SOURCES, UA, available_sources, fetch_cached, keywords,  # noqa: E402
+from stock import (SOURCES, UA, available_sources, cached_assets, fetch_cached, keywords,  # noqa: E402
                    search_stills, search_videos, search_wikimedia_category)
 
 # Offline Hindi -> English concepts for the search, not a translation engine.
@@ -67,6 +67,8 @@ HI_TO_EN = {
     "नारेबाजी": "protest slogans", "परदर्शन": "transparency", "पारदर्शन": "transparency",
     "मिशन": "mission", "नेता": "politician parliament", "सिस्टम": "government office",
     "सवाल": "questions audience", "जवाब": "answers discussion", "ताकत": "protest crowd",
+    "सविधान": "constitution nation", "संविधान": "constitution nation",
+    "जागरूकता": "awareness", "जग्रुकता": "awareness", "जागरुकता": "awareness",
 }
 HI_SUFFIXES = ("ियों", "ाओं", "ों", "ें", "ाएं", "एं", "ी", "ा", "े", "ो")
 
@@ -137,6 +139,8 @@ CONCEPT_GROUPS = {
     "water": ("water", "river", "lake", "well", "handpump", "pipeline", "tap", "flood"),
     "building": ("building", "buildings", "tower", "towers", "construction", "site",
                  "scaffolding"),
+    "nation": ("constitution", "national", "nation", "national flag", "flag rally", "republic",
+               "patriotism", "sovereign"),
 }
 
 # A place name is not evidence about the picture: the Coast Guard ship matched
@@ -166,7 +170,7 @@ MIN_FIT_SCORE = 1.5
 OBJECT_ACTION_CONCEPTS = {"corruption", "protest", "slogan", "office", "document", "money",
                           "court", "election", "parliament", "police", "research", "school",
                           "hospital", "market", "village", "farm", "road", "water", "building",
-                          "question"}
+                          "question", "nation"}
 GROUP_CONCEPTS = {"citizen", "audience"}
 ABSTRACT_CONCEPTS = {"mission", "system", "development", "problem", "strength"}
 
@@ -180,6 +184,7 @@ COUNTRY = {
     "gujarat": "india", "bihar": "india", "rajasthan": "india", "kerala": "india",
     "punjab": "india", "uttarakhand": "india", "maharashtra": "india", "bengal": "india",
     "serbia": "serbia", "belgrade": "serbia", "russia": "russia", "moscow": "russia",
+    "scotland": "uk", "edinburgh": "uk", "european union": "eu", "european-union": "eu",
     "ukraine": "ukraine", "kyiv": "ukraine", "america": "usa", "american": "usa",
     "usa": "usa", "washington": "usa", "york": "usa", "china": "china",
     "beijing": "china", "pakistan": "pakistan", "islamabad": "pakistan",
@@ -501,30 +506,146 @@ def hero_x_expr(width: int, size: int, dur: float, ease: float = 0.4) -> str:
             f"if(lt(t,{dur - ease:.3f}),{xl},lerp({xl},{xc},{s2})))")
 
 
-def frame_coverage(path: Path, start: float, dur: float, width: int, height: int) -> dict:
-    """How much of the frame the insert changed: 1.0 is a full-frame cutaway."""
+CONTENT_MIN = 0.90       # at least 90% of the frame must be real picture, never bars
+FLAT_STD = 4.0           # a bar row/column has almost no brightness variation
+FLAT_TOL = 8.0           # and stays the same brightness as the outer edge row
+
+
+def frame_content(frame) -> dict:
+    """Measure the real picture area of one frame.
+
+    A letterbox or pillarbox bar is a flat band of rows (top/bottom) or columns
+    (left/right): low variation across the whole line and the same brightness as
+    the outer edge. The content fraction is the area left after those bands.
+    """
     try:
         import cv2
         import numpy as np
     except ImportError:
-        return {"changed": None, "edge_luma": None, "note": "opencv missing"}
-    cap = cv2.VideoCapture(str(path))
+        return {"content_fraction": None, "edge_flatness": None, "bars_px": {}}
+    if frame is None or getattr(frame, "size", 0) == 0:
+        return {"content_fraction": None, "edge_flatness": None, "bars_px": {}}
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = gray.shape[:2]
+    rows_std, rows_mean = gray.std(axis=1), gray.mean(axis=1)
+    cols_std, cols_mean = gray.std(axis=0), gray.mean(axis=0)
+
+    def band(stds, means):
+        ref = float(means[0])
+        n = 0
+        for s, m in zip(stds, means):
+            if float(s) <= FLAT_STD and abs(float(m) - ref) <= FLAT_TOL:
+                n += 1
+            else:
+                break
+        return n
+
+    top = band(rows_std, rows_mean)
+    bottom = band(rows_std[::-1], rows_mean[::-1])
+    left = band(cols_std, cols_mean)
+    right = band(cols_std[::-1], cols_mean[::-1])
+    if top + bottom > h:
+        bottom = max(0, h - top)
+    if left + right > w:
+        right = max(0, w - left)
+    ch, cw = max(0, h - top - bottom), max(0, w - left - right)
+    content = round(float(ch * cw) / float(max(1, h * w)), 4)
+    outer_r = max(1, int(round(h * 0.10)))
+    outer_c = max(1, int(round(w * 0.10)))
+
+    def flat_share(stds, n):
+        seg = stds[:n]
+        return float((seg <= FLAT_STD).mean()) if len(seg) else 0.0
+
+    flat = float(np.mean([flat_share(rows_std, outer_r), flat_share(rows_std[::-1], outer_r),
+                          flat_share(cols_std, outer_c), flat_share(cols_std[::-1], outer_c)]))
+    return {"content_fraction": content, "edge_flatness": round(flat, 4),
+            "bars_px": {"top": int(top), "bottom": int(bottom), "left": int(left), "right": int(right)}}
+
+
+def frame_layout(path: Path, samples: int = 5) -> dict:
+    """Sample several frames of a clip or still: content fraction, edge flatness, frame change."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return {"frames": 0, "content_fraction": None, "edge_flatness": None,
+                "bars_px": {}, "frame_change": None}
+    p = str(path)
+    still = p.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".bmp"))
     frames = []
+    if still:
+        im = cv2.imread(p)
+        if im is not None:
+            frames.append(im)
+    else:
+        cap = cv2.VideoCapture(p)
+        if cap.isOpened():
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            dur = total / fps if total and fps else float((probe_media(Path(p)) or {}).get("duration") or 3.0)
+            for frac in [0.08, 0.29, 0.50, 0.71, 0.92][:samples]:
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(dur * frac * 1000.0))
+                ok, im = cap.read()
+                if ok and im is not None:
+                    frames.append(im)
+            cap.release()
+    per = [frame_content(f) for f in frames]
+    good = [x for x in per if x.get("content_fraction") is not None]
+    change = 0.0
+    if len(frames) > 1:
+        small = [cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (320, 180)).astype("float32") for f in (frames[0], frames[-1])]
+        change = float((np.abs(small[0] - small[1]) > 10).mean())
+    if not good:
+        return {"frames": 0, "content_fraction": None, "edge_flatness": None,
+                "bars_px": {}, "frame_change": round(change, 4)}
+    worst = min(good, key=lambda x: x["content_fraction"])
+    return {"frames": len(good), "content_fraction": worst["content_fraction"],
+            "edge_flatness": round(max(float(x["edge_flatness"]) for x in good), 4),
+            "bars_px": worst["bars_px"], "frame_change": round(change, 4)}
+
+
+def frame_coverage(path: Path, start: float, dur: float, width: int, height: int) -> dict:
+    """Measure the shot: real content fraction, edge flatness and frame change."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return {"changed": None, "edge_luma": None, "content_fraction": None,
+                "edge_flatness": None, "bars_px": {}}
+    cap = cv2.VideoCapture(str(path))
+    diffs = []
     for t in (max(0.0, start - 0.25), start + dur * 0.5):
         cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000)
         ok, frame = cap.read()
-        frames.append(cv2.resize(frame, (240, int(240 * height / max(width, 1)))) if ok else None)
+        diffs.append(cv2.resize(frame, (240, int(240 * height / max(width, 1)))) if ok else None)
+    layouts = []
+    for frac in (0.2, 0.5, 0.8):
+        cap.set(cv2.CAP_PROP_POS_MSEC, float(start + dur * frac) * 1000)
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            m = frame_content(frame)
+            if m.get("content_fraction") is not None:
+                layouts.append(m)
     cap.release()
-    if any(f is None for f in frames):
-        return {"changed": None, "edge_luma": None, "note": "frame read failed"}
-    a, b = frames[0].astype("float32"), frames[1].astype("float32")
-    diff = np.abs(a - b).mean(axis=2)
-    changed = round(float((diff > 10).mean()), 4)
-    gray = b.mean(axis=2)
-    ring = max(1, gray.shape[0] // 40)
-    edge = float(np.mean([gray[:ring].mean(), gray[-ring:].mean(),
-                          gray[:, :ring].mean(), gray[:, -ring:].mean()]))
-    return {"changed": changed, "edge_luma": round(edge, 2)}
+    changed = None
+    edge = None
+    if diffs and all(f is not None for f in diffs):
+        a, b = diffs[0].astype("float32"), diffs[1].astype("float32")
+        diff = np.abs(a - b).mean(axis=2)
+        changed = round(float((diff > 10).mean()), 4)
+        gray = b.mean(axis=2)
+        ring = max(1, gray.shape[0] // 40)
+        edge = float(np.mean([gray[:ring].mean(), gray[-ring:].mean(),
+                              gray[:, :ring].mean(), gray[:, -ring:].mean()]))
+    if not layouts:
+        return {"changed": changed, "edge_luma": None if edge is None else round(edge, 2),
+                "content_fraction": None, "edge_flatness": None, "bars_px": {}}
+    worst = min(layouts, key=lambda x: x["content_fraction"])
+    return {"changed": changed, "edge_luma": None if edge is None else round(edge, 2),
+            "content_fraction": worst["content_fraction"],
+            "edge_flatness": round(max(float(x["edge_flatness"]) for x in layouts), 4),
+            "bars_px": worst["bars_px"], "layout_frames": len(layouts)}
 
 
 # --------------------------------------------------------------------------
@@ -601,17 +722,23 @@ def archive_queries(concepts: dict, text: str) -> list[str]:
          ["man recording video on phone", "people watching phone video", "creator speaking to camera"]),
         ({"road", "street", "walk", "alone"},
          ["man walking alone street", "people walking city road", "pedestrians crossing urban street"]),
+        ({"nation", "constitution"},
+         ["Indian national flag rally", "India republic day parade crowd", "Indian citizens flag procession"]),
     ]
+    hit_groups = [phrases for group, phrases in phrase_groups if subjects & group]
     queries = []
-    for group, phrases in phrase_groups:
-        if subjects & group:
-            queries.extend(phrases)
+    # take one phrase from each matching meaning group first, so a later meaning
+    # (for example nation/constitution) is not hidden by the first group
+    for i in range(3):
+        for phrases in hit_groups:
+            if i < len(phrases):
+                queries.append(phrases[i])
     if not queries:
         visual = [cid for cid in nouns if cid not in ABSTRACT_CONCEPTS]
         if visual:
             subject = visual[0].replace("_", " ")
             queries.extend([f"{subject} people working", f"{subject} city street", f"{subject} public office"])
-    return list(dict.fromkeys(queries))[:3]
+    return list(dict.fromkeys(queries))[:4]
 
 
 SCREEN_WORDS = ("वीडियो", "फ़ोन", "फोन", "मोबाइल", "स्क्रीन", "कंप्यूटर", "इंटरनेट",
@@ -693,27 +820,31 @@ def frame_features(path: Path, samples: int = 4) -> dict:
 
 
 def frame_check(path: Path, text: str, concepts: dict) -> dict:
-    """Drop a clip whose own frames clearly do not match the sentence it illustrates."""
+    """Drop a clip whose own frames do not match the sentence, or that has real bars."""
     feat = frame_features(path)
     if not feat.get("ok"):
         return {**feat, "pass": False}
     if not feat.get("frames"):
         return {**feat, "pass": True, "reason": "frame probe skipped"}
+    geo = frame_layout(path)
+    for key in ("content_fraction", "edge_flatness", "bars_px", "frame_change"):
+        feat[key] = geo.get(key)
     bright = float(feat.get("brightness") or 0)
     contrast = float(feat.get("contrast") or 0)
     motion = float(feat.get("motion") or 0)
     if bright < 18 or bright > 245 or contrast < 22:
         return {**feat, "pass": False,
                 "reason": f"frames are blank or flat (brightness {bright:.0f}, contrast {contrast:.0f})"}
-    if bright < 45:
-        # a very dark clip changes too little of a dark keyed frame: the
-        # full-frame gate measures the change and fails it as if it had bars
+    content = feat.get("content_fraction")
+    flat = float(feat.get("edge_flatness") or 0)
+    change = float(feat.get("frame_change") or 0)
+    if content is None:
         return {**feat, "pass": False,
-                "reason": f"frames are too dark for a full-frame insert (brightness {bright:.0f})"}
-    dark_share = float(feat.get("dark_share") or 0)
-    if dark_share > 0.08:
+                "reason": "frame layout could not be measured (content fraction missing)"}
+    if float(content) < CONTENT_MIN:
         return {**feat, "pass": False,
-                "reason": f"frames are mostly dark ({dark_share:.0%} near black): the full-frame insert would look like bars"}
+                "reason": (f"letterbox or bars: content fraction {float(content):.2f} is below "
+                           f"{CONTENT_MIN:.2f} (edge flatness {flat:.2f}, frame change {change:.2f})")}
     if not feat.get("still") and motion < 0.8:
         return {**feat, "pass": False,
                 "reason": f"frames do not move ({motion:.2f} mean difference): a still image in a video wrapper"}
@@ -722,11 +853,13 @@ def frame_check(path: Path, text: str, concepts: dict) -> dict:
     if wants_screen and not feat.get("still") and feat.get("faces", 0) == 0 and feat.get("screens", 0) == 0 and motion < 2.5:
         return {**feat, "pass": False,
                 "reason": "sentence names a screen, phone or video, but the frames show no face, no screen and little motion"}
-    return {**feat, "pass": True, "reason": "frames show picture, motion and subject"}
+    return {**feat, "pass": True,
+            "reason": (f"frames show picture, motion and subject (content {float(content):.2f}, "
+                       f"edge flatness {flat:.2f}, frame change {change:.2f})")}
 
 
 def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
-            rejections: list | None = None) -> dict | None:
+            rejections: list | None = None, exclude: set | None = None) -> dict | None:
     """One asset for one slot: a folder asset if any, else the best free clip, then a still.
 
     The fit rule runs before a download: an item whose own name cannot prove three
@@ -747,12 +880,49 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
     def reject(asset: dict, verdict: dict, stage: str) -> None:
         if rejections is None:
             return
+        seen = verdict.get("frame_check") or {}
         rejections.append({"title": asset.get("title"), "provider": asset.get("provider"),
                            "kind": asset.get("kind"), "at": stage,
                            "matched": verdict.get("matched"), "score": verdict.get("score", verdict.get("fit")),
                            "breakdown": verdict.get("breakdown", []),
+                           "content_fraction": seen.get("content_fraction"),
+                           "edge_flatness": seen.get("edge_flatness"),
+                           "frame_change": seen.get("frame_change"),
+                           "frame_check": seen or None,
                            "reason": verdict.get("reason")})
 
+    # cache first: re-score clips already downloaded to this project's library
+    if trace is not None:
+        trace.append({"query": "local library cache", "source": "cache", "cached": len(cached_assets(root))})
+    cached = [a for a in cached_assets(root)
+              if "https://" in str(a.get("url") or "") and a.get("kind") == "video"]
+    cached.sort(key=lambda a: fit_item(a, concepts, None)["fit"], reverse=True)
+    for asset in cached:
+        asset_id = str(asset.get("source") or asset.get("path") or asset.get("title") or "")
+        if exclude and asset_id in exclude:
+            continue
+        verdict = fit_item(asset, concepts, None)
+        if not verdict["ok"]:
+            reject(asset, verdict, "title")
+            continue
+        rel = relevance(asset, verdict, text)
+        if not rel["ok"]:
+            reject(asset, {**verdict, "reason": rel["reason"]}, "relevance")
+            continue
+        path = Path(str(asset.get("path") or ""))
+        media = probe_media(path) if path.is_file() else None
+        if not usable(media):
+            continue
+        verdict = fit_item(asset, concepts, media)
+        seen = frame_check(path, text, concepts)
+        if seen.get("pass"):
+            return {**asset, "path": str(path), "query": "cache", "media": media,
+                    "fit": verdict["fit"], "score": verdict["score"],
+                    "score_breakdown": verdict["breakdown"], "matched": verdict["matched"],
+                    "required": verdict["threshold"], "reason": verdict["reason"],
+                    "reason_why": "names " + ", ".join(verdict["matched"]),
+                    "frame_check": seen, "relevance": rel}
+        reject(asset, {**verdict, "reason": seen.get("reason"), "frame_check": seen}, "frames")
     for query in queries:
         wants_space = any(w in query.lower() for w in SPACE_WORDS)
         found = [a for a in search_videos(query, 8)
@@ -770,6 +940,9 @@ def resolve(slot: dict, local: list, root: Path, aspect: str, trace: list,
             except Exception as exc:  # noqa: BLE001 - a category lookup must not stop the edit
                 log(f"WARN category search failed: {exc}")
         for asset in found:
+            asset_id = str(asset.get("source") or asset.get("path") or asset.get("title") or "")
+            if exclude and asset_id in exclude:
+                continue
             verdict = fit_item(asset, concepts, None)
             if not verdict["ok"]:
                 reject(asset, verdict, "title")
@@ -1003,7 +1176,8 @@ def credits_text(items: list, video: str, check: dict | None = None) -> str:
 
 
 def analyze_picks(root: Path, plan: dict, transcript: dict, duration: float, count: int,
-                  topic: str | None = None, dry_run: bool = False) -> dict:
+                  topic: str | None = None, dry_run: bool = False,
+                  exclude_ids: set | None = None, exclude_spans: list | None = None) -> dict:
     """Search and pick the b-roll slots only. No video is written here."""
     out_cfg = plan.get("output") or {}
     rect = frame_rect(int(out_cfg.get("width") or 1920), int(out_cfg.get("height") or 1080))
@@ -1014,11 +1188,16 @@ def analyze_picks(root: Path, plan: dict, transcript: dict, duration: float, cou
             slot["hits"] = [*slot.get("hits", []), f"explicit topic: {topic}"]
     inserts, unresolved, rejected = [], [], []
     queries_used = []
-    used_ids: set = set()
+    used_ids: set = set(exclude_ids or set())
     for slot in slots:
+        if exclude_spans and any(float(slot["start"]) < float(e) and float(s) < float(slot["end"])
+                                 for s, e in exclude_spans):
+            skipped.append({"text": slot.get("text"), "why": "slot already covered by a saved pick"})
+            continue
         trace: list = []
         asset = resolve({**slot, "hits": [topic] if topic else slot["hits"]},
-                        local, root, out_cfg.get("aspect", "16:9"), trace, rejected)
+                        local, root, out_cfg.get("aspect", "16:9"), trace, rejected,
+                        exclude=used_ids)
         queries_used.extend(item["query"] for item in trace if item.get("query"))
         if not asset:
             unresolved.append({"start": slot["start"], "text": slot["text"], "why": "no asset matched",
@@ -1100,7 +1279,10 @@ def main(argv=None) -> int:
                         rejected.append({"title": ins.get("title"), "provider": ins.get("provider"),
                                          "kind": ins.get("kind"), "at": "frames",
                                          "matched": ins.get("matched"), "score": ins.get("score"),
-                                         "breakdown": [], "reason": seen.get("reason")})
+                                         "breakdown": [], "content_fraction": seen.get("content_fraction"),
+                                         "edge_flatness": seen.get("edge_flatness"),
+                                         "frame_change": seen.get("frame_change"),
+                                         "frame_check": seen, "reason": seen.get("reason")})
                         log(f"WARN saved b-roll pick rejected: {seen.get('reason')} ({ins.get('title')})")
                         continue
                     ins["frame_check"] = seen
@@ -1111,6 +1293,7 @@ def main(argv=None) -> int:
                 # every saved pick failed its frame check: search for a clip that passes
                 import stock as _stock  # noqa: E402 - local helper
                 from _robust import mask_secrets  # noqa: E402 - local helper
+                _stock.reset_failures()
                 try:
                     picks = analyze_picks(root, plan, transcript, duration, count, topic=topic,
                                           dry_run=args.dry_run)
@@ -1122,9 +1305,41 @@ def main(argv=None) -> int:
                     stock_failed = True
                 inserts = picks["inserts"]
                 unresolved = picks["unresolved"]
+                rejected = [*rejected, *picks["rejected"]]
                 queries_used, slots, skipped = picks["queries"], picks["slots"], picks["skipped"]
                 if slots and not inserts and _stock.failures() and not args.dry_run:
                     stock_failed = True
+            if inserts and len(inserts) < count:
+                # saved picks cover only part of the storyboard: search the free slots
+                import stock as _stock  # noqa: E402 - local helper
+                from _robust import mask_secrets  # noqa: E402 - local helper
+                _stock.reset_failures()
+                have_ids = {str(i.get("source") or i.get("path") or i.get("title") or "") for i in inserts}
+                have_spans = [(float(i.get("start") or i.get("in") or 0),
+                               float(i.get("end") or i.get("out") or 0)) for i in inserts]
+                try:
+                    extra = analyze_picks(root, plan, transcript, duration, count, topic=topic,
+                                          dry_run=args.dry_run, exclude_ids=have_ids,
+                                          exclude_spans=have_spans)
+                except Exception as exc:  # noqa: BLE001 - stock outage must not stop the edit
+                    log(f"WARN b-roll search failed: {mask_secrets(str(exc))[:160]}; "
+                        "continuing with the saved picks")
+                    extra = None
+                if extra:
+                    for cand in extra["inserts"]:
+                        cid = str(cand.get("source") or cand.get("path") or cand.get("title") or "")
+                        cs, ce = float(cand.get("start") or cand.get("in") or 0), float(cand.get("end") or cand.get("out") or 0)
+                        if cid in have_ids or any(cs < e and s < ce for s, e in have_spans):
+                            continue
+                        inserts.append(cand)
+                        have_ids.add(cid)
+                        have_spans.append((cs, ce))
+                    unresolved.extend(extra["unresolved"])
+                    rejected.extend(extra["rejected"])
+                    queries_used.extend(extra["queries"])
+                    skipped.extend(extra["skipped"])
+                    if extra["slots"] and not extra["inserts"] and _stock.failures() and not args.dry_run:
+                        stock_failed = True
         else:
             import stock as _stock  # noqa: E402 - local helper
             from _robust import mask_secrets  # noqa: E402 - local helper
@@ -1202,6 +1417,22 @@ def main(argv=None) -> int:
             ins["coverage"] = ({} if args.dry_run else
                                frame_coverage(out_path, float(ins["start"]), float(ins["dur"]),
                                               width, height))
+        frame_reports = []
+        for ins in inserts:
+            fc, cov = ins.get("frame_check") or {}, ins.get("coverage") or {}
+            frame_reports.append({"status": "insert", "title": ins.get("title"),
+                                  "at": round(float(ins.get("start") or 0), 2),
+                                  "content_fraction": cov.get("content_fraction", fc.get("content_fraction")),
+                                  "edge_flatness": cov.get("edge_flatness", fc.get("edge_flatness")),
+                                  "frame_change": cov.get("changed"),
+                                  "frame_change_clip": fc.get("frame_change")})
+        for r in rejected:
+            if r.get("content_fraction") is not None or r.get("frame_check"):
+                frame_reports.append({"status": "rejected", "title": r.get("title"), "at": r.get("at"),
+                                      "content_fraction": r.get("content_fraction"),
+                                      "edge_flatness": r.get("edge_flatness"),
+                                      "frame_change": r.get("frame_change"),
+                                      "reason": r.get("reason")})
         items = credit_items(inserts)
         stock = {} if args.dry_run else unsplash_check()
         manifest = work / "broll.json"
@@ -1212,7 +1443,7 @@ def main(argv=None) -> int:
                 "count": len(inserts), "requested": count, "duration": round(duration, 3),
                 "run_queries": list(dict.fromkeys(queries_used)),
                 "fit_threshold": MIN_FIT_SCORE,
-                "rejected_candidates": rejected,
+                "rejected_candidates": rejected, "frame_reports": frame_reports,
                 "width": width, "height": height, "frame": rect,
                 "hero_count": hero_used,
                 "share": round(share, 4),
@@ -1241,9 +1472,9 @@ def main(argv=None) -> int:
                           "stock sources reachable (b-roll is optional)")
         run.add_check("broll_share", "pass" if share <= MAX_SHARE else "fail",
                       round(share * 100, 1), f"<= {MAX_SHARE * 100:.0f}% of the video")
-        fills = [i for i in inserts if (i.get("coverage") or {}).get("changed") is not None]
-        full = all(float(i["coverage"]["changed"]) >= 0.90 and float(i["coverage"]["edge_luma"]) >= 8
-                   and i["rect"]["w"] == width and i["rect"]["h"] == height for i in fills)
+        fills = [i for i in inserts if (i.get("coverage") or {}).get("content_fraction") is not None]
+        full = bool(inserts) and all(float(i["coverage"]["content_fraction"]) >= CONTENT_MIN
+                                     and i["rect"]["w"] == width and i["rect"]["h"] == height for i in fills)
         if not inserts:
             # nothing was placed (storyboard said no, or the sources did not match):
             # there is no frame to measure, and the broll gate above already warns
@@ -1253,8 +1484,16 @@ def main(argv=None) -> int:
                           "every insert covers >= 90% of the frame, no bars")
         else:
             run.add_check("broll_full_frame", "pass" if (fills and full) else "fail",
+                          [{"content_fraction": i["coverage"].get("content_fraction"),
+                            "edge_flatness": i["coverage"].get("edge_flatness"),
+                            "frame_changed": i["coverage"].get("changed")} for i in fills],
+                          "every insert covers >= 90% of the frame with real content, no bars")
+            changed_vals = [float(i["coverage"]["changed"]) for i in fills
+                            if i["coverage"].get("changed") is not None]
+            run.add_check("broll_frame_change",
+                          "pass" if changed_vals and min(changed_vals) >= 0.90 else "warn",
                           [i["coverage"].get("changed") for i in fills],
-                          "every insert covers >= 90% of the frame, no bars")
+                          "signal only: share of pixels changed from the presenter frame")
         run.add_check("broll_hero_layout", "pass" if hero_used <= 1 else "fail", hero_used,
                       "0 or 1 hero insert per video")
         run.add_check("broll_credits", "pass" if not missing_credit else "fail",

@@ -32,13 +32,20 @@ KEY_NAMES = ("UNSPLASH_ACCESS_KEY", "PEXELS_API_KEY", "PIXABAY_API_KEY",
 _STALE_KEYS: list = []   # env vars .env replaced: reported, never printed
 _PAUSED: set = set()     # sources paused for this run after a rate limit or failure
 _FAILURES: list = []     # source names that failed this run (network, key, limit)
+_CALLS: dict = {}        # per-source request count in this run
 _MISSING_LOGGED: set = set()
+PER_SOURCE_CALLS = 8     # hard cap per source per run: no retry loops
+_PROVIDER_OF = {"search_coverr": "coverr", "search_pexels": "pexels", "search_pixabay": "pixabay",
+                "search_nasa_videos": "nasa", "search_nasa": "nasa", "search_wikimedia_videos": "wikimedia",
+                "search_wikimedia": "wikimedia", "search_wikimedia_category": "wikimedia",
+                "search_unsplash": "unsplash", "search_openverse": "openverse"}
 
 
 def reset_failures() -> None:
-    """Start a fresh search: clears the per-run pause and failure list."""
+    """Start a fresh search: clears the per-run pause, call counters and failure list."""
     _PAUSED.clear()
     _FAILURES.clear()
+    _CALLS.clear()
 
 
 def failures() -> list:
@@ -54,20 +61,46 @@ def _missing_key(provider: str) -> None:
 
 
 def _guarded(fn, *args):
-    """Call one source; a rate limit pauses it for this run, never a retry loop."""
+    """Call one source; a rate limit pauses it for an hour, never a retry loop."""
     label = getattr(fn, "__name__", "search")
+    provider = _PROVIDER_OF.get(label, label)
     if label in _PAUSED:
         return []
+    if _CALLS.get(label, 0) >= PER_SOURCE_CALLS:
+        log(f"WARN stock: {label} reached its per-run limit ({PER_SOURCE_CALLS} calls): skipped")
+        return []
+    try:
+        root = project_root()
+        state = source_state(root, provider)
+        if float(state.get("sleep_until", 0)) > time.time():
+            _PAUSED.add(label)
+            log(f"WARN stock: {provider} is paused for one hour after a rate limit: skipped")
+            return []
+    except Exception:  # noqa: BLE001 - a missing state file must not stop the search
+        root = None
+    _CALLS[label] = _CALLS.get(label, 0) + 1
     try:
         return fn(*args)
     except urllib.error.HTTPError as exc:
         _FAILURES.append(label)
-        if exc.code == 429:
+        if exc.code in (401, 429):
             _PAUSED.add(label)
-            log(f"WARN stock: {label} rate limited (HTTP 429): source paused for this run, no retry loop")
-        elif exc.code in (401, 403):
+            if root is not None:
+                try:
+                    state = source_state(root, provider)
+                    state["sleep_until"] = time.time() + 3600
+                    state.setdefault("sleeps", []).append(
+                        {"at": int(time.time()), "seconds": 3600, "reason": f"HTTP {exc.code}"})
+                    _save_source_state(root, provider, state)
+                except Exception:  # noqa: BLE001
+                    pass
+            if exc.code == 429:
+                log(f"WARN stock: {label} rate limited (HTTP 429): source paused for one hour, no retry loop")
+            else:
+                log(f"WARN stock: {label} said HTTP {exc.code} (bad or missing key): source paused for one hour, no retry loop")
+        elif exc.code == 403:
             _PAUSED.add(label)
-            log(f"WARN stock: {label} said HTTP {exc.code} (bad or missing key): source paused for this run")
+            log(f"WARN stock: {label} said HTTP 403 (bad or missing key): source paused for this run")
         else:
             log(f"WARN stock: {label} failed (HTTP {exc.code}): skipped")
         return []
@@ -160,6 +193,37 @@ def library(root: Path) -> Path:
     return root / "edit" / "library" / "broll"
 
 
+def cached_assets(root: Path) -> list:
+    """Downloaded files in the local b-roll library, ready to re-score without a request."""
+    lib = library(root)
+    index_path = lib / "index.json"
+    if not index_path.is_file():
+        return []
+    index = read_json(index_path, {"files": {}})
+    out = []
+    for url, entry in (index.get("files") or {}).items():
+        name = str(entry.get("name") or "")
+        path = lib / name
+        if not name or not path.is_file() or path.stat().st_size <= 1024:
+            continue
+        provider = entry.get("provider")
+        spec = SOURCES.get(str(provider or ""), {})
+        kind = entry.get("kind") or ("video" if path.suffix.lower() in VIDEO_EXT else "image")
+        out.append({"provider": provider, "kind": kind,
+                    "title": entry.get("title") or path.stem,
+                    "url": url, "path": str(path),
+                    "source": entry.get("source"), "width": None, "height": None,
+                    "creator": entry.get("creator"),
+                    "license": entry.get("license") or spec.get("license"),
+                    "license_url": entry.get("license_url") or spec.get("license_url"),
+                    "url_status": entry.get("url_status"),
+                    "credit_required": spec.get("credit_required", True),
+                    "license_note": spec.get("license_note", ""),
+                    "categories": [], "description": "", "tags": [], "category": "",
+                    "orientation": "landscape", "cached": True})
+    return out
+
+
 def fetch_cached(asset: dict, root: Path, timeout: int = 120) -> Path | None:
     """Use the local cache first, then download and cache a missing asset."""
     url = asset.get("url")
@@ -224,7 +288,8 @@ def fetch_cached(asset: dict, root: Path, timeout: int = 120) -> Path | None:
     index.setdefault("files", {})[url] = {
         "name": name, "bytes": dest.stat().st_size, "provider": asset.get("provider"),
         "title": asset.get("title"), "creator": asset.get("creator"),
-        "license": asset.get("license"), "source": asset.get("source"),
+        "license": asset.get("license"), "license_url": asset.get("license_url"),
+        "source": asset.get("source"), "url_status": asset.get("url_status"),
         "kind": asset.get("kind"), "fetched": dest.stat().st_mtime,
     }
     write_json(index_path, index)
