@@ -653,6 +653,9 @@ def frame_features(path: Path, samples: int = 4) -> dict:
         p95 = float(np.percentile(small[0], 95))
         contrast = p95 - p5
         motion = float(np.mean([np.mean(cv2.absdiff(a, b)) for a, b in zip(small, small[1:])])) if len(small) > 1 else 0.0
+        # share of near-black pixels: on a dark keyed background these pixels do
+        # not change, so the full-frame gate reads them as bars
+        dark_share = float(np.mean([float((g < 26).mean()) for g in small]))
         cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
         faces = 0
         screens = 0
@@ -674,6 +677,7 @@ def frame_features(path: Path, samples: int = 4) -> dict:
                     screens += 1
         return {"ok": True, "frames": len(frames), "brightness": round(bright, 1),
                 "contrast": round(contrast, 1), "motion": round(motion, 2),
+                "dark_share": round(dark_share, 3),
                 "faces": int(faces), "screens": int(screens)}
     except Exception as exc:  # noqa: BLE001 - a frame probe must not break the pick
         return {"ok": True, "frames": 0, "note": f"frame probe skipped: {exc}"}
@@ -697,6 +701,10 @@ def frame_check(path: Path, text: str, concepts: dict) -> dict:
         # full-frame gate measures the change and fails it as if it had bars
         return {**feat, "pass": False,
                 "reason": f"frames are too dark for a full-frame insert (brightness {bright:.0f})"}
+    dark_share = float(feat.get("dark_share") or 0)
+    if dark_share > 0.08:
+        return {**feat, "pass": False,
+                "reason": f"frames are mostly dark ({dark_share:.0%} near black): the full-frame insert would look like bars"}
     if motion < 0.8:
         return {**feat, "pass": False,
                 "reason": f"frames do not move ({motion:.2f} mean difference): a still image in a video wrapper"}
