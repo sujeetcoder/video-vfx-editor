@@ -30,49 +30,53 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_j
                     record_stage, run_cmd, work_dir, write_json)
 
 KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh")
+LIBRARY_VERSION = 3     # bump when a synth recipe changes: cached wavs rebuild
 # type -> (seconds, lavfi source). Envelopes use afade, never volume expressions:
 # the expression form evaluates t before the first frame and logs NaN.
 LIBRARY = {
-    # air moving past: pink noise swept by an envelope, peaks at 0.18 s
-    "whoosh": (0.55, "anoisesrc=color=pink:duration=0.55:amplitude=0.9,"
-                     "highpass=f=350,lowpass=f=7000,"
-                     "afade=t=in:st=0:d=0.18:curve=tri,afade=t=out:st=0:d=0.55:curve=tri"),
-    # build-up: sine that climbs 160 -> 680 Hz while the level swells
-    "riser": (1.10, "aevalsrc=exprs='0.30*sin(2*PI*(160+520*t)*t)':d=1.1:s=48000,"
-                    "afade=t=in:st=0:d=1.0:curve=exp,afade=t=out:st=1.05:d=0.05"),
-    # body thump plus a short click transient, with a little room on the tail
-    "impact": (0.70, "aevalsrc=exprs='0.85*sin(2*PI*62*t)*exp(-8*t)"
-                     "+0.30*sin(2*PI*1500*t)*exp(-55*t)':d=0.7:s=48000,"
-                     "aecho=0.7:0.5:18:0.2"),
-    # a tiny marker under a word
-    "click": (0.06, "aevalsrc=exprs='0.55*sin(2*PI*2400*t)*exp(-80*t)':d=0.06:s=48000"),
-    # mouth pop: 520 Hz falling fast
-    "pop": (0.12, "aevalsrc=exprs='0.6*sin(2*PI*(520-1800*t)*t)*exp(-26*t)':d=0.12:s=48000"),
-    # brighter, shorter air for picture transitions
-    "swoosh": (0.40, "anoisesrc=color=white:duration=0.40:amplitude=0.9,"
-                     "highpass=f=1200,lowpass=f=9000,"
-                     "afade=t=in:st=0:d=0.08:curve=tri,afade=t=out:st=0:d=0.40:curve=tri,"
-                     "aecho=0.6:0.4:12:0.15"),
+    # air moving past: fast pink-noise slap with a punchy short attack
+    "whoosh": (0.50, "anoisesrc=color=pink:duration=0.50:amplitude=0.98,"
+                     "highpass=f=220,lowpass=f=7200,"
+                     "afade=t=in:st=0:d=0.06:curve=tri,afade=t=out:st=0:d=0.50:curve=tri,"
+                     "aecho=0.8:0.3:8:0.10,volume=4.5"),
+    # build-up: sine that climbs 180 -> 820 Hz while the level swells
+    "riser": (1.00, "aevalsrc=exprs='0.42*sin(2*PI*(180+640*t)*t)':d=1.0:s=48000,"
+                    "afade=t=in:st=0:d=0.85:curve=exp,afade=t=out:st=0.95:d=0.05"),
+    # body thump plus a bright transient: a hard, audible key-word hit
+    "impact": (0.62, "aevalsrc=exprs='0.95*sin(2*PI*54*t)*exp(-7*t)"
+                     "+0.42*sin(2*PI*118*t)*exp(-22*t)"
+                     "+0.38*sin(2*PI*2400*t)*exp(-70*t)':d=0.62:s=48000,"
+                     "aecho=0.7:0.45:16:0.16"),
+    # a tiny bright marker under a word
+    "click": (0.05, "aevalsrc=exprs='0.70*sin(2*PI*2800*t)*exp(-85*t)':d=0.05:s=48000"),
+    # mouth pop: brighter falling pluck
+    "pop": (0.11, "aevalsrc=exprs='0.60*sin(2*PI*(760-3200*t)*t)*exp(-34*t)':d=0.11:s=48000"),
+    # brighter, shorter air for picture transitions / cards
+    "swoosh": (0.36, "anoisesrc=color=white:duration=0.36:amplitude=0.98,"
+                     "highpass=f=900,lowpass=f=10000,"
+                     "afade=t=in:st=0:d=0.05:curve=tri,afade=t=out:st=0:d=0.36:curve=tri,"
+                     "aecho=0.7:0.35:10:0.13,volume=2.0"),
 }
 
 # --- placement policy -------------------------------------------------------
-MIN_GAP = 0.8            # two effects never sit closer than this
+MIN_GAP = 0.6            # two effects never sit closer than this
 MIN_PER_SECONDS = 10.0   # density gate: at least one effect every 10 s
-MAX_PER_SECONDS = 8.0    # ...and never more than one every 8 s
+MAX_PER_SECONDS = 3.0    # ...and never more than one every 3 s
 EMPHASIS_EVERY = 12.0    # one word accent per 12 s: more reads as a tic
 CUT_PAUSE = 0.75         # a whoosh only on a cut that also ends a phrase
 GAP_ON_VOICE_DB = -3.0   # extra cut when the effect lands on a spoken word
 # The old mix sat effects at -14 / -20 dB and the user could not hear them. The new
-# mix is +4 dB: the effect is clearly there, still under the voice.
-BASE_GAIN_DB = -10.0
-LOW_GAIN_DB = -16.0
+# mix starts +8 dB up and is trimmed to about 1 dB under the voice RMS.
+BASE_GAIN_DB = -6.0
+LOW_GAIN_DB = -11.0
 BASELINE_DB = -14.0          # what the previous mix used, per level
 LOW_BASELINE_DB = -20.0
 MIN_RAISE_DB = 3.0           # the gate: at least 3 dB louder than the old mix
-# Effect peak vs the DELIVERED voice level at that moment. The top of the band
-# is 0 dB, not +0.5: the same rule says the effect never rises above the voice,
-# so the trim and the gate must agree on where the ceiling is.
-AUDIBLE_DB = (-13.0, 0.0)
+# Effect peak vs the DELIVERED voice RMS at that moment. The top of the band is
+# 0 dB: the effect never rises above the voice RMS; -5 dB is the quietest a
+# clearly audible accent may sit. The trim aims for -1 dB.
+AUDIBLE_DB = (-5.0, 0.0)
+AUDIBLE_TARGET_DB = -1.5
 PAUSE_MIN = 1.2          # a pause this long earns a riser
 OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
 
@@ -96,13 +100,18 @@ def synth(path: Path, kind: str, sr: int = 48000) -> Path:
 
 
 def ensure_library(work: Path, dry_run: bool = False) -> dict:
-    """Every type on disk once; cached across runs."""
+    """Every type on disk once; cached across runs, rebuilt when the recipe changes."""
     out = {}
+    stamp = work / "library.json"
+    old = int((read_json(stamp, {}) or {}).get("version") or 0) if stamp.is_file() else 0
+    rebuild = old != LIBRARY_VERSION
     for kind in KINDS:
         p = work / f"{kind}.wav"
-        if not p.is_file() and not dry_run:
+        if (rebuild or not p.is_file()) and not dry_run:
             synth(p, kind)
         out[kind] = p
+    if rebuild and not dry_run:
+        write_json(stamp, {"version": LIBRARY_VERSION, "kinds": list(KINDS)})
     return out
 
 
@@ -166,12 +175,36 @@ def motion_peaks(video: Path, fps: int = 10, limit: int = 6, width: int = 96, he
     return sorted(peaks, key=lambda p: p["t"])
 
 
-def sentence_groups(words: list) -> list:
-    """Split the word list after sentence punctuation, keeping each group whole."""
+def sentence_groups(words: list, segments: list | None = None) -> list:
+    """Split the word list into sentences.
+
+    Punctuation wins when the recogniser wrote it. ASR word lists often have no
+    punctuation at all; then the transcript's own segments define the sentences,
+    so every sentence still earns its emphasis instead of the whole video being
+    one long group.
+    """
+    marks = ("।", ".", "?", "!", "॥")
+    has_punct = any(str(w.get("w", "")).strip().endswith(marks) for w in words)
+    if segments and not has_punct:
+        groups, seen = [], set()
+        for seg in segments:
+            a = float(seg.get("s", seg.get("start", 0)) or 0)
+            b = float(seg.get("e", seg.get("end", a + 1)) or a + 1)
+            grp = [w for w in words
+                   if a - 0.05 <= float(w.get("s", w.get("start", 0)) or 0) < b + 0.05
+                   and id(w) not in seen]
+            if grp:
+                groups.append(grp)
+                seen.update(id(w) for w in grp)
+        rest = [w for w in words if id(w) not in seen]
+        if rest:
+            groups.append(rest)
+        if groups:
+            return groups
     groups, cur = [], []
     for w in words:
         cur.append(w)
-        if str(w.get("w", "")).strip().endswith(("।", ".", "?", "!", "॥")):
+        if str(w.get("w", "")).strip().endswith(marks):
             groups.append(cur)
             cur = []
     if cur:
@@ -187,7 +220,8 @@ def on_voice(t: float, words: list) -> dict | None:
 
 
 def place_plan(duration: float, words: list, cuts: list, motion: list,
-               levels: list | None = None) -> list:
+               levels: list | None = None, segments: list | None = None,
+               cards: list | None = None) -> list:
     """Decide every placement. Pure: same input, same output, so it can be reviewed."""
     cands = []
     for cut in cuts or []:
@@ -195,8 +229,8 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         if not (0.4 < t < duration - 0.3):
             continue
         if cut.get("used"):
-            cands.append({"time": t, "type": "swoosh", "prio": 100,
-                          "reason": f"transition {cut.get('type')} at cut {cut.get('index')}"})
+            cands.append({"time": t, "type": "whoosh", "prio": 100,
+                          "reason": f"transition whoosh for {cut.get('type')} at cut {cut.get('index')}"})
         elif float(cut.get("pause") or 0) >= CUT_PAUSE:
             # a whoosh on every breath trim is the classic amateur tell: only
             # cuts that also end a phrase get one
@@ -210,13 +244,47 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
             if 0.4 < at < duration - 0.3:
                 cands.append({"time": round(at, 3), "type": "riser", "prio": 70,
                               "reason": f"long pause of {gap:.1f}s before the next line"})
-    if levels and len(levels) == len(words):
-        for group in sentence_groups(words):
-            loud = max(group, key=lambda w: levels[words.index(w)])
-            at = float(loud.get("s", 0))
-            if 0.4 < at < duration - 0.3:
-                cands.append({"time": round(at, 3), "type": "pop", "prio": 60,
-                              "reason": f"emphasis: '{loud.get('w')}' is the loudest word in its sentence"})
+    groups = sentence_groups(words, segments)
+    level_of = {id(w): float(lv) for w, lv in zip(words, levels or [])}
+    key_at = None
+    if levels and len(levels) == len(words) and words:
+        # one hard hit on the key word of the strongest line
+        key_group = max(groups, key=lambda g: sum(level_of.get(id(w), 0.0) for w in g) / max(len(g), 1))
+        # keep the hit clear of every cut and card so the mix never drops it
+        blocks = [float(c.get("out_time", c.get("time", 0)) or 0) for c in (cuts or [])]
+        blocks += [float(c.get("start") or 0) for c in (cards or [])]
+        ranked_key = sorted(key_group, key=lambda w: level_of.get(id(w), 0.0), reverse=True)
+        key_word = None
+        for w in ranked_key:
+            t = float(w.get("s", w.get("start", 0)) or 0)
+            if 0.4 < t < duration - 0.3 and all(abs(t - b) >= MIN_GAP for b in blocks):
+                key_word = w
+                break
+        key_at = float(key_word.get("s", key_word.get("start", 0)) or 0) if key_word else None
+        if key_word is not None:
+            cands.append({"time": round(key_at, 3), "type": "impact", "prio": 80,
+                          "reason": f"impact on key word '{key_word.get('w')}' of the strongest line"})
+        else:
+            key_at = None
+        for group in groups:
+            # the emphasis pop keeps its own moment: never the same slot as the impact
+            eligible = []
+            for w in group:
+                t = float(w.get("s", w.get("start", 0)) or 0)
+                if 0.4 < t < duration - 0.3 and (key_at is None or abs(t - key_at) >= MIN_GAP):
+                    eligible.append(w)
+            if not eligible:
+                continue
+            loud = max(eligible, key=lambda w: level_of.get(id(w), 0.0))
+            at = float(loud.get("s", loud.get("start", 0)) or 0)
+            cands.append({"time": round(at, 3), "type": "pop", "prio": 60,
+                          "reason": f"emphasis: '{loud.get('w')}' is the loudest word in its sentence"})
+    # a pop lands as each motion card appears
+    for card in cards or []:
+        at = float(card.get("start") or 0)
+        if 0.4 < at < duration - 0.3:
+            cands.append({"time": round(at, 3), "type": "pop", "prio": 85,
+                          "reason": f"pop on the {card.get('type') or 'motion'} card"})
     for peak in motion or []:
         t = float(peak["t"])
         if 0.4 < t < duration - 0.3:
@@ -225,14 +293,15 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
 
     # keep the strongest candidate inside MIN_GAP, then hold the density band
     cands.sort(key=lambda c: (-c["prio"], c["time"]))
-    kept, times, last_pop = [], [], -99.0
+    kept, times, last_emphasis_pop = [], [], -99.0
     for c in cands:
         if any(abs(c["time"] - t) < MIN_GAP for t in times):
             continue
-        if c["type"] == "pop" and (c["time"] - last_pop) < EMPHASIS_EVERY:
-            continue
-        if c["type"] == "pop":
-            last_pop = c["time"]
+        # spacing applies to spoken emphasis only; a card pop must never be dropped
+        if c["type"] == "pop" and c.get("prio", 0) <= 60:
+            if (c["time"] - last_emphasis_pop) < EMPHASIS_EVERY:
+                continue
+            last_emphasis_pop = c["time"]
         kept.append(c)
         times.append(c["time"])
     # Fill sparse intervals on an even, quiet cadence. When possible, place the
@@ -282,36 +351,56 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
     return out
 
 
-def important_line(words: list, levels: list | None) -> float | None:
+def important_line(words: list, levels: list | None, segments: list | None = None) -> float | None:
     """Start of the sentence the speaker says loudest: the most important line."""
-    groups = sentence_groups(words)
+    groups = sentence_groups(words, segments)
     if not groups:
         return None
+    level_of = {id(w): float(lv) for w, lv in zip(words, levels or [])}
     best, best_score = None, -1.0
     for group in groups:
-        scores = [levels[words.index(w)] for w in group if levels and w in words]
+        scores = [level_of.get(id(w)) for w in group if id(w) in level_of]
         score = (sum(scores) / len(scores)) if scores else len(group) / 10.0
         if score > best_score:
             best, best_score = group, score
     if not best:
         return None
-    return round(float(best[0].get("s", 0)), 3)
+    return round(float(best[0].get("s", best[0].get("start", 0)) or 0), 3)
 
 
 def rms_at(wav: Path, t: float, window: float = 0.4, sr: int = 16000) -> float | None:
-    """Voice RMS right where an effect lands, in dBFS."""
+    """Voice RMS right where an effect lands, in dBFS.
+
+    Reads the PCM frames through the wave module: np.fromfile on a .wav also
+    reads the 44-byte RIFF header as audio, which made the first window look
+    up to 1.7 dB louder than it is.
+    """
     try:
+        import wave
         import numpy as np
     except ImportError:
         return None
     if not Path(wav).is_file():
         return None
-    data = np.fromfile(str(wav), dtype="<i2").astype("float32") / 32768.0
-    a = max(0, int((t - window / 2) * sr))
-    b = min(len(data), int((t + window / 2) * sr))
-    if b <= a:
+    try:
+        with wave.open(str(wav), "rb") as wf:
+            rate = wf.getframerate()
+            channels = wf.getnchannels()
+            frames = wf.getnframes()
+            if wf.getsampwidth() != 2:
+                return None
+            a = max(0, int((t - window / 2) * rate))
+            b = min(frames, int((t + window / 2) * rate))
+            if b <= a:
+                return None
+            wf.setpos(a)
+            raw = wf.readframes(b - a)
+        data = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
+        if channels > 1:
+            data = data.reshape(-1, channels).mean(axis=1)
+    except (OSError, wave.Error):
         return None
-    rms = float(np.sqrt(np.mean(data[a:b] ** 2)))
+    rms = float(np.sqrt(np.mean(data ** 2))) if len(data) else 0.0
     return round(20 * float(np.log10(max(rms, 1e-6))), 2)
 
 
@@ -364,12 +453,12 @@ def quieter_slot(p: dict, lib: dict, voice_wav: Path, ref, offset, floor_gain: f
             t = round(float(p["time"]) + sign * step, 3)
             if t < 0.2:
                 continue
-            raw = rms_at(voice_wav, t, window=2.0)
+            raw = rms_at(voice_wav, t, window=0.5)
             if raw is None:
                 continue
             voice = raw + float(offset) if offset is not None else (ref if ref is not None else raw)
             for extra in (0.0, 1.0, 2.0, 3.0, 4.0):
-                gain = round(min(0.0, float(floor_gain) + extra), 1)
+                gain = round(min(12.0, float(floor_gain) + extra), 1)
                 if round(peak + gain, 2) <= round(float(voice), 2):
                     return t, gain
     return None
@@ -393,7 +482,7 @@ def audibility(placements: list, lib: dict, voice_wav: Path,
         if p["type"] not in cache:
             cache[p["type"]] = peak_db(Path(wav))
         peak = cache[p["type"]]
-        raw = rms_at(voice_wav, float(p["time"]), window=2.0)
+        raw = rms_at(voice_wav, float(p["time"]), window=0.5)
         if peak is None or raw is None:
             continue
         if offset is not None:
@@ -501,11 +590,15 @@ def main(argv=None) -> int:
                     info = read_json(cand, {})
                     break
         words_path = art.get("asr")
-        words = read_json(words_path, {}).get("words", []) if words_path and Path(words_path).is_file() else []
+        transcript = read_json(words_path, {}) if words_path and Path(words_path).is_file() else {}
+        words = transcript.get("words", [])
+        segments = transcript.get("segments") or []
         if not words:
             w2 = work_dir(root, f"p-{path.stem}") / "words.json"
             if w2.is_file():
-                words = read_json(w2, {}).get("words", [])
+                transcript = read_json(w2, {}) or {}
+                words = transcript.get("words", [])
+                segments = transcript.get("segments") or []
         if not words:
             raise InvalidInput("no transcript for the sfx planner",
                                fix=f'python scripts/asr.py "{path}" --lang hi --json')
@@ -515,7 +608,16 @@ def main(argv=None) -> int:
             levels = [] if args.dry_run else word_levels(path, words, work)
             peaks = [] if args.dry_run else motion_peaks(path)
             plan = read_json((state.get("artifacts") or {}).get("plan"), {}) or {}
-            placements = place_plan(duration, words, info.get("cuts") or [], peaks, levels)
+            # the cards the graphics stage will show: a pop lands on each one
+            cards = []
+            try:
+                from _motioncards import build_cards
+                kinds = list((plan.get("graphics") or {}).get("cards") or [])
+                cards = build_cards(transcript, duration, kinds=kinds or None)
+            except Exception as exc:  # noqa: BLE001 - cards are an optional accent
+                log(f"WARN sfx: card plan not built: {exc}")
+            placements = place_plan(duration, words, info.get("cuts") or [], peaks, levels,
+                                    segments=segments, cards=cards)
             # the mix reads these wavs; a plan without them is a silent plan
             lib = {} if args.dry_run else ensure_library(work)
 
@@ -523,16 +625,17 @@ def main(argv=None) -> int:
             silence = []
             hold = float((plan.get("audio") or {}).get("silence_before_line") or 0.0)
             if hold > 0:
-                at = important_line(words, levels)
+                at = important_line(words, levels, segments)
                 if at and at - hold > 0.5:
                     silence = [{"start": round(at - hold, 3), "end": round(at, 3), "before": at,
                                 "why": "the profile holds a beat of silence before the key line"}]
-                    placements.append({"time": at, "type": "impact", "gain_db": BASE_GAIN_DB,
-                                       "baseline_db": BASELINE_DB,
-                                       "raise_db": round(BASE_GAIN_DB - BASELINE_DB, 1),
-                                       "overlaps_voice": True,
-                                       "reason": "low impact as the key line starts, after the silence"})
-                    placements.sort(key=lambda p: p["time"])
+                    if not any(abs(float(p["time"]) - at) < MIN_GAP for p in placements):
+                        placements.append({"time": at, "type": "impact", "gain_db": BASE_GAIN_DB,
+                                           "baseline_db": BASELINE_DB,
+                                           "raise_db": round(BASE_GAIN_DB - BASELINE_DB, 1),
+                                           "overlaps_voice": True,
+                                           "reason": "low impact as the key line starts, after the silence"})
+                        placements.sort(key=lambda p: p["time"])
             stat = density(placements, duration)
             missing = sorted({p["type"] for p in placements} - set(lib))
             voice_wav = work / "voice.wav"
@@ -543,7 +646,7 @@ def main(argv=None) -> int:
             aud = [] if args.dry_run else audibility(placements, lib, voice_wav, ref, offset)
             # trim each effect into the audible band: up if it is buried, down if it
             # reaches the voice. Three passes are enough; the band is 13.5 dB wide.
-            for _ in range(3):
+            for _ in range(4):
                 moves = [r for r in aud
                          if r["delta_db"] > AUDIBLE_DB[1] or r["delta_db"] < AUDIBLE_DB[0]]
                 if not moves:
@@ -554,10 +657,10 @@ def main(argv=None) -> int:
                     if p is None:
                         continue
                     floor = float(p.get("baseline_db") or BASELINE_DB) + MIN_RAISE_DB
-                    want = -6.0 if row["delta_db"] < AUDIBLE_DB[0] else -9.0
+                    want = AUDIBLE_TARGET_DB
                     gain = float(p["gain_db"]) + (want - float(row["delta_db"]))
                     if gain >= floor:
-                        p["gain_db"] = round(min(0.0, gain), 1)
+                        p["gain_db"] = round(max(-24.0, min(12.0, gain)), 1)
                     else:
                         # going down would fall under the old mix: move the effect
                         moved = quieter_slot(p, lib, voice_wav, ref, offset, floor)
@@ -566,9 +669,11 @@ def main(argv=None) -> int:
                             log(f"moved {p['type']} to {moved[0]:.2f}s: the voice was too loud at "
                                 f"{row['time']:.2f}s for {MIN_RAISE_DB:.0f} dB above the old mix")
                         else:
-                            p["gain_db"] = round(min(0.0, max(gain, floor)), 1)
+                            p["gain_db"] = round(max(-24.0, min(12.0, max(gain, floor))), 1)
                 aud = audibility(placements, lib, voice_wav, ref, offset)
             placements.sort(key=lambda p: p["time"])
+            for p in placements:
+                p["raise_db"] = round(float(p["gain_db"]) - float(p.get("baseline_db") or BASELINE_DB), 1)
             out_path = work / "sfx-plan.json"
             if not args.dry_run:
                 write_json(out_path, {"schema": 1, "duration": round(duration, 3),
