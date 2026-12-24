@@ -284,19 +284,43 @@ def face_boxes(path: Path, times: list, width: int, height: int) -> list:
     return out
 
 
+def ass_style_has_box(text: str) -> bool:
+    """True when an ASS style uses BorderStyle 4 (libass filled box behind text).
+
+    A caption must never carry a box or a band. BorderStyle 1 is outline + shadow;
+    only the soft halo and the thin outline around the glyphs are allowed.
+    """
+    for ln in (text or "").splitlines():
+        if not ln.startswith("Style:"):
+            continue
+        fields = ln.split(",")
+        if len(fields) > 15:
+            try:
+                if int(fields[15].strip()) == 4:
+                    return True
+            except ValueError:
+                continue
+    return False
+
+
 def build_ass(lines, width: int, height: int, style: dict, position: str = "bottom",
               lang: str = "hi", resolution=None) -> str:
-    """ASS captions: a dark bar, a per-word karaoke highlight and a 0.15 s pop-in."""
+    """ASS captions: soft dark halo, thin outline, highlight and a pop-in, no box.
+
+    A blurred dark copy sits on layer 0 (glyph alpha fully transparent, dark
+    outline blurred) so text stays readable over bright and dark footage without
+    any rectangular band. Layer 1 holds the crisp karaoke line.
+    """
     res_x, res_y = resolution or (width, height)
     font_size = caption_font_px(res_x, res_y, style["size_pct"])
     margin_pct = float(style.get("margin_bottom_pct") or 0.16)
     margin_v = int(res_y * (margin_pct if position == "bottom" else POSITION_MARGIN[position]))
     align = POSITION_ALIGN[position]
     font = DEVANAGARI_FONT if lang in ("hi", "hinglish") else style["font"]
-    backing = style.get("backing") or {}
-    pad = int(backing.get("padding") or 0)
     pop_ms = int(style.get("pop_ms") or 150)
     pop_scale = int(style.get("pop_scale") or 88)
+    outline = int(style.get("outline") or 3)
+    shadow = int(style.get("shadow") or 1)
     header = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -310,12 +334,9 @@ def build_ass(lines, width: int, height: int, style: dict, position: str = "bott
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        # BorderStyle 1 only: outline and soft shadow, never a filled box
         f"Style: VFE,{font},{font_size},{style['primary']},{style['highlight']},&H00101010,&H80000000,"
-        f"{style['bold']},0,0,0,100,100,0,0,1,{style['outline']},{style['shadow']},{align},"
-        f"{int(res_x * 0.06)},{int(res_x * 0.06)},{margin_v},1",
-        # VBOX: border style 4 draws a filled box in OutlineColour; the text is invisible
-        f"Style: VBOX,{font},{font_size},&H00000000,&H00000000,{backing.get('colour', '&H4D000000')},"
-        f"&H00000000,0,0,0,0,100,100,0,0,4,{pad},0,{align},"
+        f"{style['bold']},0,0,0,100,100,0,0,1,{outline},{shadow},{align},"
         f"{int(res_x * 0.06)},{int(res_x * 0.06)},{margin_v},1",
         "",
         "[Events]",
@@ -326,15 +347,14 @@ def build_ass(lines, width: int, height: int, style: dict, position: str = "bott
         start = float(line[0].get("s", 0))
         end = float(line[-1].get("e", start + 0.6))
         words_txt = [w["w"].upper() if style.get("upper") else w["w"] for w in line]
-        if pad > 0:
-            # the bar sits on layer 0 with invisible text, so layer 1 keeps a clean outline
-            events.append(f"Dialogue: 0,{ass_ts(start)},{ass_ts(end)},VBOX,,0,0,0,,"
-                          f"{{\\1a&HFF&}}{' '.join(words_txt)}")
+        pop = f"{{\\fscx{pop_scale}\\fscy{pop_scale}\\t(0,{pop_ms},\\fscx100\\fscy100)}}"
+        # layer 0: soft dark halo (text invisible, dark outline blurred) - no rectangle
+        halo = (f"{{\\1a&HFF&\\3a&H96&\\3c&H000000&\\bord{outline + 2}\\shad0\\blur2.4}}")
+        events.append(f"Dialogue: 0,{ass_ts(start)},{ass_ts(end)},VFE,,0,0,0,,{halo}{pop}{' '.join(words_txt)}")
         pieces = []
         for w in line:
             dur = max(int(round((float(w.get("e", 0)) - float(w.get("s", 0))) * 100)), 8)
             pieces.append(f"{{\\k{dur}}}{w['w'].upper() if style.get('upper') else w['w']}")
-        pop = f"{{\\fscx{pop_scale}\\fscy{pop_scale}\\t(0,{pop_ms},\\fscx100\\fscy100)}}"
         if len(line) == 1:
             # One word per line: karaoke paints the sung word in the primary
             # colour, so the single word carries the highlight colour itself.
@@ -470,7 +490,9 @@ def main(argv=None) -> int:
             path, [float(line[0].get("s", 0)) + 0.6 for line in lines[::3]], width, height)
         # a detector answers with small false boxes too; a real face is big
         faces = [f for f in faces if f["h"] >= height * 0.10 and f["w"] >= width * 0.05]
-        pad = int((style.get("backing") or {}).get("padding") or 0)
+        # backing is kept in the preset schema for old plans, but captions never
+        # draw a box or band: padding is always zero
+        pad = 0
         margin_pct = float(style.get("margin_bottom_pct") or 0.16)
 
         def rects_for(where: str) -> list:
@@ -519,7 +541,8 @@ def main(argv=None) -> int:
                 "face_overlap_px": overlap_px, "outside_safe": len(outside),
                 "masked_words": masked_words,
                 "animated_lines": animated, "pop_ms": int(style.get("pop_ms") or 150),
-                "cards_cut": cards_cut,
+                "cards_cut": cards_cut, "no_box": True, "ass": str(ass),
+                "backing": "none", "backing_padding": 0,
                 "highlight": style["highlight"], "primary": style["primary"],
                 "lines": [{"start": float(line[0].get("s", 0)),
                           "end": float(line[-1].get("e", 0)),

@@ -1,6 +1,6 @@
 {
   "name": "minimal",
-  "description": "Small clean white words, no bar, gentle highlight",
+  "description": "Clean white words, soft halo and outline, no box or bar",
   "font": "Inter",
   "size_pct": 0.074,
   "bold": 0,
@@ -11,7 +11,7 @@
   "outline": 3,
   "shadow": 1,
   "backing": {
-    "colour": "&H4D000000",
+    "colour": "&H00000000",
     "padding": 0
   },
   "pop_ms": 150,

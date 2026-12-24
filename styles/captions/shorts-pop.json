@@ -1,6 +1,6 @@
 {
   "name": "shorts-pop",
-  "description": "Bold white words, orange word highlight, dark bar behind the line",
+  "description": "Bold white words, orange word highlight, soft halo and outline, no box",
   "font": "Inter",
   "size_pct": 0.076,
   "bold": -1,
@@ -9,10 +9,10 @@
   "highlight": "&H0000D7FF",
   "inactive_alpha": "&H48",
   "outline": 3,
-  "shadow": 1,
+  "shadow": 2,
   "backing": {
-    "colour": "&H4D000000",
-    "padding": 8
+    "colour": "&H00000000",
+    "padding": 0
   },
   "pop_ms": 150,
   "pop_scale": 88,

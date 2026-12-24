@@ -1,6 +1,6 @@
 {
   "name": "bold-yellow",
-  "description": "Heavy white words with a yellow highlight and a dark bar",
+  "description": "Heavy white words with a yellow highlight, soft halo and outline, no box",
   "font": "Inter",
   "size_pct": 0.078,
   "bold": -1,
@@ -11,8 +11,8 @@
   "outline": 4,
   "shadow": 2,
   "backing": {
-    "colour": "&H4D000000",
-    "padding": 10
+    "colour": "&H00000000",
+    "padding": 0
   },
   "pop_ms": 150,
   "pop_scale": 85,
