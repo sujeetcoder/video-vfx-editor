@@ -127,3 +127,14 @@ def test_build_graph_opens_and_closes_every_window():
     assert graph.count("zoompan=z='1.0000+") == 2        # stills reuse camera.py's move, not a copy
     # every insert covers the whole frame: overlay at 0,0, no panel rect
     assert graph.count("overlay=x=0:y=0") == 2
+
+
+def test_hero_circle_uses_the_mask_alpha_not_its_luma():
+    # the hero mask is white everywhere with the circle only in alpha; merging
+    # the raw RGBA input made an opaque square instead of a circle
+    inserts = [{"start": 1.0, "dur": 3.5, "kind": "video", "layout": "hero-circle",
+                "hero": {"size": 576, "mask_input": 2}}]
+    graph, label = build_graph(inserts, 1280, 720, 30)
+    assert "[2:v]format=rgba,alphaextract[mk1]" in graph
+    assert "[th1][mk1]alphamerge[cir1]" in graph
+    assert label == "v1"

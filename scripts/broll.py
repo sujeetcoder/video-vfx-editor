@@ -1049,7 +1049,10 @@ def build_graph(inserts: list, width: int, height: int, fps: int) -> tuple[str, 
             parts.append(f"[0:v]trim=start={start:.3f}:end={start + dur:.3f},setpts=PTS-STARTPTS,"
                          f"scale={size}:{size}:force_original_aspect_ratio=increase,"
                          f"crop={size}:{size},setsar=1,fps={fps},format=rgba[th{i}]")
-            parts.append(f"[{mask_idx}:v]format=rgba[mk{i}]")
+            # alphamerge reads the mask's LUMA, not its alpha: extract alpha first
+            # (the mask is white everywhere with the circle only in alpha, so
+            # merging the raw RGBA input gave an opaque square, not a circle)
+            parts.append(f"[{mask_idx}:v]format=rgba,alphaextract[mk{i}]")
             parts.append(f"[th{i}][mk{i}]alphamerge[cir{i}]")
             expr = hero_x_expr(width, size, dur)
             parts.append(f"[bg{i}][cir{i}]overlay=x='{expr}':y={yc}:shortest=1[eof{i}]")
@@ -1383,7 +1386,8 @@ def main(argv=None) -> int:
             soft = mask_softness(mask)
             hero["layout"] = "hero-circle"
             hero["hero"] = {"size": size, "mask": str(mask), "mask_input": None,
-                            "mask_softness": soft, "ease_s": 0.4, "travel": "centre -> left"}
+                            "mask_softness": soft, "ease_s": 0.4, "travel": "centre -> left",
+                            "motion_source": "camera output: slow per-shot move continues inside the circle"}
             hero_used = 1
             log(f"hero insert at {hero['start']:.2f}s: circle {size}px, "
                 f"soft edge {soft['edge_pixels']} px")
