@@ -90,7 +90,14 @@ def apply_profile(plan: dict, profile: dict) -> dict:
     audio["silence_before_line"] = float(profile["silence_before_line"])
     broll = out.setdefault("broll", {})
     broll["hero"] = int(profile["hero_broll"])
-    out["transition"] = {"length": 0.5, "type": profile.get("transition") or "slide"}
+    try:
+        from transitions import TRANSITION_POOL
+        pool = list(TRANSITION_POOL)
+    except Exception:  # noqa: BLE001 - keep the plan readable if the helper is missing
+        pool = ["slide", "slide-right", "slide-up", "slide-down", "zoom",
+                "dissolve", "whip-left", "whip-right", "light-leak"]
+    out["transition"] = {"length": 0.30, "type": "mixed", "pool": pool,
+                         "seed": None}
     return out
 
 

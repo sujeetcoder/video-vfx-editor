@@ -16,7 +16,9 @@ on Windows.
 from __future__ import annotations
 
 import argparse
+import random
 import sys
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,17 +28,23 @@ from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffprobe_json, ffmpeg_bin, project_root,  # noqa: E402
                     read_json, record_stage, run_cmd, work_dir, write_json)
 
-# --- the palette: every used look MOVES the outgoing shot; no subtle dissolves ---
+# --- the palette: every used look is a real moving transition ---
 TRANSITIONS = {
-    "slide": {"xfade": "slideleft", "label": "slide: the outgoing shot travels left"},
-    "zoom": {"xfade": "zoomin", "label": "zoom: the outgoing shot pushes in"},
+    "slide": {"xfade": "slideleft", "label": "slide left: the outgoing shot travels left"},
+    "slide-right": {"xfade": "slideright", "label": "slide right: the outgoing shot travels right"},
     "slide-up": {"xfade": "slideup", "label": "slide up: the outgoing shot travels up"},
+    "slide-down": {"xfade": "slidedown", "label": "slide down: the outgoing shot travels down"},
+    "zoom": {"xfade": "zoomin", "label": "zoom punch-in: the outgoing shot pushes in"},
+    "dissolve": {"xfade": "dissolve", "label": "cross dissolve"},
+    "whip-left": {"xfade": "smoothleft", "label": "whip pan left"},
+    "whip-right": {"xfade": "smoothright", "label": "whip pan right"},
     "light-leak": {"xfade": "fadewhite", "label": "soft light flash"},
 }
+TRANSITION_POOL = tuple(TRANSITIONS)
 
-# The gate: a transition must be seen. 0.45-0.6 s, 0.5 s by default.
-MIN_LEN, MAX_LEN = 0.45, 0.60
-TARGET_LEN = 0.50
+# The gate: a quick transition must be seen. 0.29-0.30 s, seeded mix per cut.
+MIN_LEN, MAX_LEN = 0.29, 0.30
+TARGET_LEN = 0.29
 SENTENCE_MIN_GAP = 2.5             # never two transitions closer than this
 PHRASE_PAUSE = 0.75                # a silence this long is a phrase break, not a trim
 HANDLE_MIN = 0.25                  # each side needs this much source to blend
@@ -50,13 +58,25 @@ SENTENCE_END = ("।", ".", "?", "!", "॥")
 # pure helpers (unit tested)
 # --------------------------------------------------------------------------
 def duration_for(strength: float) -> float:
-    """0.5 s for a topic change, a little more for a big one, always inside the gate."""
-    # 0.5 s by default; a big change may reach 0.6 s; never under 0.45 s
-    length = TARGET_LEN + (MAX_LEN - TARGET_LEN) * 2 * max(0.0, min(0.5, float(strength)))
+    """0.29-0.30 s: short, visible, always inside the gate."""
+    length = TARGET_LEN + (MAX_LEN - MIN_LEN) * max(0.0, min(1.0, float(strength)))
     return round(min(MAX_LEN, max(MIN_LEN, length)), 3)
 
 
-def choose(kind: str, strength: float, since_previous: float | None) -> dict:
+def next_type(rng: random.Random, last: str | None, counts: dict) -> str:
+    """Seeded balanced picker: never the same type twice in a row.
+
+    Among the types that are not the previous one, pick from the least used
+    group (tie broken by the seed), so a long video uses every look about evenly.
+    """
+    pool = [t for t in TRANSITION_POOL if t != last]
+    low = min(counts.get(t, 0) for t in pool)
+    choices = [t for t in pool if counts.get(t, 0) == low]
+    return rng.choice(choices)
+
+
+def choose(kind: str, strength: float, since_previous: float | None,
+           pick: str | None = None) -> dict:
     """The one decision function: returns used/type/length/reason for a cut."""
     if kind is None:
         return {"used": False, "type": None, "length": 0.0,
@@ -64,15 +84,24 @@ def choose(kind: str, strength: float, since_previous: float | None) -> dict:
     if since_previous is not None and since_previous < SENTENCE_MIN_GAP:
         return {"used": False, "type": None, "length": 0.0,
                 "reason": f"only {since_previous:.1f}s since the last transition (min {SENTENCE_MIN_GAP:.1f}s)"}
-    return {"used": True, "type": kind, "length": duration_for(strength),
-            "reason": REASONS[kind]}
+    chosen = pick if pick in TRANSITIONS else kind
+    reason = REASONS.get(kind) or REASONS["slide"]
+    if pick and pick != kind:
+        reason += f"; type {pick} picked from the seeded mix"
+    return {"used": True, "type": chosen, "length": duration_for(strength),
+            "reason": reason}
 
 
 REASONS = {
-    "slide": "the framing moves across the cut: a slide makes that move visible",
-    "slide-up": "the framing moves across the cut: a slide makes that move visible",
-    "zoom": "a topic ends here: the outgoing shot pushes in through the join",
+    "slide": "the framing or light moves across the cut: a moving transition makes that change visible",
+    "slide-up": "the framing or light moves across the cut: a moving transition makes that change visible",
+    "zoom": "a topic ends here: a moving transition carries the join",
     "light-leak": "background or light changes across the cut",
+    "dissolve": "a soft bridge across the join, picked from the seeded mix",
+    "whip-left": "a fast pan across the join",
+    "whip-right": "a fast pan across the join",
+    "slide-right": "the outgoing shot travels right",
+    "slide-down": "the outgoing shot travels down",
 }
 
 
@@ -253,6 +282,7 @@ def main(argv=None) -> int:
     parser.add_argument("input", help="the cut from cut.py")
     parser.add_argument("--cuts", default=None, help="cut.json (default: beside the input)")
     parser.add_argument("--max-len", type=float, default=MAX_LEN)
+    parser.add_argument("--seed", type=int, default=None, help="seed for the mixed transition order")
     parser.add_argument("--no-render", action="store_true", help="decide only, write the plan")
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
@@ -287,7 +317,13 @@ def main(argv=None) -> int:
         # cut.json holds SOURCE times, so the frames to compare come from the source
         src_video = Path(plan.get("source") or path)
 
-        # 1. measure every cut, 2. decide, 3. size the handles
+        # 1. measure every cut, 2. decide, 3. pick a seeded mixed type per used cut
+        seed = (args.seed if args.seed is not None else
+                int((plan.get("transition") or {}).get("seed") or
+                    zlib.crc32(f"{src_video}|{duration}|{out_cfg.get('width')}x{out_cfg.get('height')}".encode())))
+        rng = random.Random(seed)
+        type_counts: dict = {t: 0 for t in TRANSITION_POOL}
+        last_used_type = None
         cuts, used, prev_at = [], [], None
         for i in range(len(segments) - 1):
             t = float(segments[i][1])
@@ -301,13 +337,12 @@ def main(argv=None) -> int:
             # a transcript, when one is already on disk, confirms it with punctuation
             brk = pause >= PHRASE_PAUSE or sentence_end_at(words, t)
             kind, strength = classify(marks, brk)
-            # the profile names the look; the measurement only says which cut earns one
-            wanted = str((plan.get("transition") or {}).get("type") or "")
-            if kind and wanted in TRANSITIONS:
-                kind = wanted
             since = (t - prev_at) if prev_at is not None else None
-            decision = choose(kind, strength, since)
+            pick = next_type(rng, last_used_type, type_counts) if kind else None
+            decision = choose(kind, strength, since, pick=pick)
             reason = decision["reason"]
+            if decision["used"] and pick:
+                reason += f"; mixed type {pick} ({TRANSITIONS[pick]['label']})"
             if decision["used"] and brk:
                 reason += f" (the speaker paused {pause:.1f}s across the cut)"
             cut = {"index": i + 1, "time": round(t, 3), "pause": round(pause, 3),
@@ -315,7 +350,9 @@ def main(argv=None) -> int:
                    "type": decision["type"], "length": float(decision["length"]),
                    "reason": reason, "sentence_break": brk, "marks": marks}
             if cut["used"]:
-                cut["length"] = round(min(float(args.max_len), cut["length"]), 3)
+                cut["length"] = round(min(float(args.max_len), max(MIN_LEN, cut["length"])), 3)
+                type_counts[cut["type"]] = type_counts.get(cut["type"], 0) + 1
+                last_used_type = cut["type"]
                 prev_at = t
             cuts.append(cut)
             used.append(cut["used"])
@@ -350,12 +387,15 @@ def main(argv=None) -> int:
         if not args.dry_run:
             window = probe_transition_windows(out_path, cuts, timeline)
         used_lengths = [round(float(c["length"]), 3) for c in cuts if c["used"]]
+        used_types = [c["type"] for c in cuts if c["used"]]
 
         report = {"schema": 1, "source": str(path), "output": str(out_path),
                   "fps": fps, "size": [width, height], "duration_out": round(total, 3),
                   "min_len": MIN_LEN, "max_len": float(args.max_len),
                   "count_used": sum(1 for c in cuts if c["used"]),
                   "count_cuts": len(cuts),
+                  "seed": seed, "pool": list(TRANSITION_POOL),
+                  "types": used_types, "unique_types": len(set(used_types)),
                   "lengths": used_lengths,
                   "shortest": round(min(used_lengths), 3) if used_lengths else 0.0,
                   "longest": round(max((c["length"] for c in cuts if c["used"]), default=0.0), 3),

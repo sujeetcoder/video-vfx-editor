@@ -28,6 +28,6 @@
   "hero_broll": 1,
   "bw_beats": 0.35,
   "silence_before_line": 0.5,
-  "transition": "slide",
+  "transition": "mixed",
   "min_silence": 0.9
 }
