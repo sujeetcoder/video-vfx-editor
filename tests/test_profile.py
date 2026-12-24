@@ -12,6 +12,8 @@ from _profile import (KEYS, apply_profile, available_profiles, load_profile,  # 
                       motion_preset, shot_seconds)
 from _motioncards import build_cards  # noqa: E402
 from transitions import MAX_LEN, MIN_LEN, duration_for  # noqa: E402
+from camera import (SHOT_ZOOM_MAX, SHOT_ZOOM_MIN, assign_shot_moves,  # noqa: E402
+                    build_shot_graph, shot_boundaries)
 
 TYPES = {"tutorial", "documentary", "awareness", "motivational", "product", "news"}
 
@@ -83,6 +85,24 @@ def test_a_punch_zoom_is_written_into_the_graph():
 def test_transition_length_is_always_seen():
     for strength in (-1, 0, 0.2, 0.5, 1, 5):
         assert MIN_LEN <= duration_for(strength) <= MAX_LEN
+
+
+def test_per_shot_moves_cover_cuts_and_stay_in_range():
+    words = [{"w": "पहला", "s": 0.5, "e": 1.0}, {"w": "वाक्य।", "s": 1.0, "e": 1.5},
+             {"w": "दूसरा", "s": 6.0, "e": 6.5}]
+    bounds = shot_boundaries(20.0, cuts=[5.0, 11.0], words=words)
+    assert bounds[0] == 0.0 and bounds[-1] == 20.0
+    assert 5.0 in bounds and 11.0 in bounds and 6.0 in bounds
+    shots = assign_shot_moves(bounds, seed=3)
+    assert len(shots) >= 4
+    moves = [s["preset"] for s in shots]
+    assert all(a != b for a, b in zip(moves, moves[1:]))
+    assert len(set(moves)) >= 3
+    for s in shots:
+        assert SHOT_ZOOM_MIN <= s["zoom_start"] <= SHOT_ZOOM_MAX
+        assert SHOT_ZOOM_MIN <= s["zoom_end"] <= SHOT_ZOOM_MAX
+    graph, label = build_shot_graph(shots, 1920, 1080, 30)
+    assert label == "v" and "zoompan" in graph and f"concat=n={len(shots)}" in graph
 
 
 def test_profile_cards_filter_the_motion_graphics():

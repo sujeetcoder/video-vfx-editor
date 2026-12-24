@@ -150,15 +150,30 @@ def report_gates(state: dict, duration: float) -> list:
         used, longest = int(tr.get("count_used") or 0), float(tr.get("longest") or 0.0)
         window = tr.get("window") or {}
         lengths = [float(x) for x in (tr.get("lengths") or [])]
-        low = float(tr.get("min_len") or 0.45)
-        high = float(tr.get("max_len") or 0.60)
+        low = float(tr.get("min_len") or 0.29)
+        high = float(tr.get("max_len") or 0.30)
         inside = bool(lengths) and all(low - 1e-6 <= x <= high + 1e-6 for x in lengths)
         out.append({"id": "transition_count", "status": "pass", "value": used,
                     "target": f"{tr.get('count_cuts')} cuts reviewed", "fix": None})
         out.append({"id": "transition_length", "status": "pass" if inside else "fail",
                     "value": f"{min(lengths)}-{max(lengths)}" if lengths else 0.0,
                     "target": f"between {low} and {high} s",
-                    "fix": None if inside else "set MIN_LEN/MAX_LEN in transitions.py to 0.45/0.60"})
+                    "fix": None if inside else "set MIN_LEN/MAX_LEN in transitions.py to 0.29/0.30"})
+        cuts_used = [c for c in (tr.get("cuts") or []) if c.get("used")]
+        types = [str(c.get("type")) for c in cuts_used]
+        unique = sorted(set(types))
+        variety_ok = len(types) >= 3 and len(unique) >= 3
+        out.append({"id": "transition_variety", "status": "pass" if variety_ok else "fail",
+                    "value": {"used": len(types), "unique": len(unique), "types": types},
+                    "target": "at least 3 different transition types used, no two same in a row",
+                    "fix": None if variety_ok else
+                    "the seeded picker needs at least 3 used cuts with different types"})
+        repeat_free = all(a != b for a, b in zip(types, types[1:]))
+        out.append({"id": "transition_no_repeat",
+                    "status": "pass" if repeat_free else "fail",
+                    "value": {"sequence": types, "seed": tr.get("seed")},
+                    "target": "no transition type repeats back to back",
+                    "fix": None if repeat_free else "next_type must exclude the previous used type"})
         for key, label in (("black", "transition_black"), ("frozen", "transition_freeze")):
             v = int(window.get(key) or 0)
             out.append({"id": label, "status": "pass" if v == 0 else "fail", "value": v,
@@ -192,6 +207,33 @@ def report_gates(state: dict, duration: float) -> list:
                     "target": f"peak {AUDIBLE_DB[0]:.0f}..{AUDIBLE_DB[1]:.0f} dB vs the voice, never over it",
                     "fix": None if audible and under else
                     "re-run sfx.py design; it pulls back an effect that measured over the voice"})
+        types = sorted({str(p.get("type")) for p in places})
+        variety_ok = len(types) >= 2
+        out.append({"id": "sfx_variety", "status": "pass" if variety_ok else "fail",
+                    "value": {"types": types, "count": len(places)},
+                    "target": "at least 2 different designed sounds (whoosh, impact, pop)",
+                    "fix": None if variety_ok else
+                    "do not let the density cap drop key-word impacts and card pops"})
+        delivery_path = ((state.get("stages") or {}).get("audio") or {}).get("delivery")
+        if delivery_path and Path(delivery_path).is_file():
+            ddata = read_json(Path(delivery_path), {})
+            drows = ddata.get("rows") or []
+            lifts = sorted(float(r.get("lift_mean_db") or 0.0) for r in drows)
+            median_lift = lifts[len(lifts) // 2] if lifts else 0.0
+            dv = [float(r["delta_db"]) for r in drows if r.get("delta_db") is not None]
+            audio_rows = [r for r in drows if r.get("delta_db") is not None]
+            under = bool(audio_rows) and all(float(r["sfx_peak_db"]) <= float(r["voice_rms_db"])
+                                             for r in audio_rows)
+            in_band = bool(dv) and all(AUDIBLE_DB[0] - 0.25 <= v <= AUDIBLE_DB[1] for v in dv)
+            delivered_ok = bool(drows) and median_lift >= 0.05 and under and in_band
+            out.append({"id": "sfx_delivered", "status": "pass" if delivered_ok else "fail",
+                        "value": {"rows": len(drows), "median_mean_lift_db": round(median_lift, 2),
+                                  "mean_lift_db": [round(float(r.get("lift_mean_db") or 0.0), 2) for r in drows],
+                                  "sfx_vs_voice_db": [round(v, 2) for v in dv],
+                                  "under_voice": under},
+                        "target": "measured on the final mix: SFX adds mean energy (median >= 0.05 dB) and stays under voice",
+                        "fix": None if delivered_ok else
+                        "check audio.py delivery log and the sfx gain in sfx.py"})
         silence = sfx.get("silence") or []
         if silence:
             measured = measure_silence(state, silence)
@@ -219,6 +261,46 @@ def measure_silence(state: dict, windows: list) -> float | None:
         if hit:
             levels.append(float(hit.group(1)))
     return max(levels) if levels else None
+
+
+def tail_verdict(video_end: float, audio_end: float, last5_mean_db: float | None,
+                 tol: float = 0.15, floor: float = -45.0) -> dict:
+    """Pass/fail rule for the audio tail: reaches the last video frame and is not silent."""
+    gap = round(float(audio_end) - float(video_end), 3)
+    reaches = float(audio_end) >= float(video_end) - float(tol)
+    audible = last5_mean_db is not None and float(last5_mean_db) > float(floor)
+    return {"ok": bool(reaches and audible), "gap_s": gap,
+            "reaches_last_frame": bool(reaches), "last5_mean_db": last5_mean_db,
+            "non_silent": bool(audible)}
+
+
+def audio_tail_gate(path: Path, tol: float = 0.15, floor: float = -45.0) -> list:
+    """Audio stream runs to the last video frame and the last 5 s carry real sound."""
+    from audio import stream_ends  # noqa: E402 - local helper
+    try:
+        ends = stream_ends(path)
+    except Exception as exc:  # noqa: BLE001 - unreadable file is a failure to report
+        return [{"id": "audio_tail", "status": "fail", "value": str(exc)[:120],
+                 "target": "audio reaches the last video frame, last 5 s not silent",
+                 "fix": "re-run export.py and check the audio stream"}]
+    if not ends.get("audio"):
+        return [{"id": "audio_tail", "status": "fail", "value": ends,
+                 "target": "audio reaches the last video frame, last 5 s not silent",
+                 "fix": "the render has no audio stream; re-run audio.py"}]
+    secs = min(5.0, max(0.5, float(ends.get("video") or 5.0)))
+    rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "info",
+                       "-sseof", f"-{secs:.2f}", "-i", str(path), "-vn", "-af", "volumedetect",
+                       "-f", "null", "-"], timeout=600)
+    hit = re.search(r"mean_volume:\s*(-?[\d.]+) dB", out or "")
+    last_db = float(hit.group(1)) if hit else None
+    verdict = tail_verdict(ends.get("video", 0.0), ends.get("audio", 0.0), last_db, tol, floor)
+    return [{"id": "audio_tail", "status": "pass" if verdict["ok"] else "fail",
+             "value": {"video_end_s": ends.get("video"), "audio_end_s": ends.get("audio"),
+                       "gap_s": verdict["gap_s"], "last5_mean_db": last_db,
+                       "non_silent": verdict["non_silent"]},
+             "target": f"audio ends within {tol:.2f} s of picture; last 5 s > {floor:.0f} dB",
+             "fix": None if verdict["ok"] else
+             "audio.py pads a short track; check the export stream mapping and music/SFX tail"}]
 
 
 FIXTURE = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "hindi_30_words.json"
@@ -329,7 +411,71 @@ def caption_gates(state: dict) -> list:
                    "value": f"{animated} lines, pop {pop_ms} ms",
                    "target": "per-word highlight + <= 200 ms pop-in",
                    "fix": None if ok else "check highlight and pop_ms in the preset file"})
+    # no black box, no semi-transparent band: checked in the preset and in the ASS
+    from caption import ass_style_has_box  # noqa: E402 - local helper
+    pad = int(((preset.get("backing") or {}).get("padding") if loaded else 999) or 0)
+    ass_path = data.get("ass")
+    ass_text = Path(ass_path).read_text(encoding="utf-8", errors="replace") \
+        if ass_path and Path(ass_path).is_file() else ""
+    boxed = bool(ass_text and ass_style_has_box(ass_text))
+    vbox = "Style: VBOX" in ass_text
+    no_box = bool(loaded and pad == 0 and data.get("no_box") is not False and not boxed and not vbox)
+    checks.append({"id": "caption_no_box", "status": "pass" if no_box else "fail",
+                   "value": {"preset": data.get("preset"), "backing_padding": pad,
+                             "box_style": boxed or vbox, "backing": data.get("backing")},
+                   "target": "no filled box or band behind captions, only outline and soft halo",
+                   "fix": None if no_box else "set backing padding 0 in styles/captions and re-run caption.py"})
     return checks
+
+
+def camera_gates(state: dict) -> list:
+    """Every presenter shot must move: planned numbers and measured on the render."""
+    stage = (state.get("stages") or {}).get("camera") or {}
+    side = stage.get("sidecar")
+    if not side or not Path(side).is_file():
+        art = (state.get("artifacts") or {}).get("camera")
+        side = str(Path(art).with_suffix(".json")) if art else None
+    if not side or not Path(side).is_file():
+        return [{"id": "presenter_motion", "status": "warn", "value": "no camera sidecar",
+                 "target": "every presenter shot moves inside zoom 1.0-1.08",
+                 "fix": "run camera.py after transitions.py"}]
+    data = read_json(Path(side), {}) or {}
+    if data.get("mode") != "per-shot":
+        return [{"id": "presenter_motion", "status": "warn",
+                 "value": f"mode {data.get('mode') or 'unknown'}",
+                 "target": "every presenter shot moves inside zoom 1.0-1.08",
+                 "fix": "run camera.py without --preset so each shot gets a small move"}]
+    shots = data.get("shots") or []
+    bad_range, planned_static = [], []
+    for s in shots:
+        zs, ze = float(s.get("zoom_start") or 0), float(s.get("zoom_end") or 0)
+        if not (1.0 - 1e-6 <= zs <= 1.08 + 1e-6 and 1.0 - 1e-6 <= ze <= 1.08 + 1e-6):
+            bad_range.append(s.get("index"))
+        if abs(ze - zs) < 0.02 and s.get("x_dir") == "center" and s.get("y_dir") == "center":
+            planned_static.append(s.get("index"))
+    measured = [s for s in shots if s.get("measured")]
+    static_measured = [s.get("index") for s in measured if not s["measured"].get("moving")]
+    ok = bool(shots) and not bad_range and not planned_static and not static_measured
+    status = "pass" if ok else "fail"
+    if ok and not measured:
+        status = "warn"
+    zooms = [round(float(s.get("zoom_start") or 0), 3) for s in shots] + \
+            [round(float(s.get("zoom_end") or 0), 3) for s in shots]
+    return [{"id": "presenter_motion", "status": status,
+             "value": {"shots": len(shots), "moves": [s.get("preset") for s in shots],
+                       "zoom_range": [min(zooms), max(zooms)] if zooms else None,
+                       "planned_static": planned_static, "out_of_range": bad_range,
+                       "measured_static": static_measured,
+                       "measured_shots": len(measured),
+                       "measured": [{"i": s.get("index"),
+                                     "scale_delta": (s.get("measured") or {}).get("scale_delta"),
+                                     "shift_px": (s.get("measured") or {}).get("shift_px"),
+                                     "moving": (s.get("measured") or {}).get("moving")}
+                                    for s in shots]},
+             "target": "no presenter shot static: each shot moves inside zoom 1.0-1.08",
+             "fix": None if status == "pass" else
+             ("re-run camera.py; every shot needs a small move" if status == "fail" else
+              "OpenCV found no trackable features; the planned move still runs")}]
 
 
 def textbehind_gates(state: dict) -> list:
@@ -581,13 +727,19 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
         "no clip used twice in one video",
         "read used_ids in broll.json; a repeated clip must be dropped")
     if hero:
-        soft = ((hero[0].get("hero") or {}).get("mask_softness") or {})
-        size = int((hero[0].get("hero") or {}).get("size") or 0)
+        hh = hero[0].get("hero") or {}
+        soft = hh.get("mask_softness") or {}
+        size = int(hh.get("size") or 0)
         ok_mask = bool(soft.get("soft")) and size >= int(height * 0.5)
         add("hero_mask_soft", ok_mask,
             {"edge_px": soft.get("edge_pixels"), "size": size},
             "anti-aliased circle, >= 2 soft alpha steps, not larger than the frame",
             "raise --soft in circle_mask() or check the mask PNG")
+        add("hero_circle_motion", bool(hh.get("motion_source")) and size <= height,
+            {"travel": hh.get("travel"), "ease_s": hh.get("ease_s"),
+             "motion_source": hh.get("motion_source")},
+            "presenter in a clean circle, keyframed centre-left travel, camera move inside",
+            "re-run broll.py with broll.hero=1 in the plan")
     # credits: one item per insert, a licence each, and a URL that answers
     items = credits.get("items") or []
     paired = len(items) == len(inserts)
@@ -693,6 +845,7 @@ def main(argv=None) -> int:
             }
             checks = evaluate(result, result["loudness"], result["black"], result["freeze"],
                               result["caption_report"], plan, sidecar)
+            checks += audio_tail_gate(p)
             manifest_path, credits_path = find_broll(state)
             if manifest_path and credits_path:
                 checks += broll_gates(p, read_json(manifest_path, {}), read_json(credits_path, {}),
@@ -700,6 +853,7 @@ def main(argv=None) -> int:
             checks += report_gates(state, duration)
             checks += caption_gates(state)
             checks += matte_gates(state)
+            checks += camera_gates(state)
             checks += textbehind_gates(state)
             checks += motion_gates(state)
             checks += bleep_gates(state, p)

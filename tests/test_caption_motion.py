@@ -50,15 +50,26 @@ def test_three_or_four_words_and_under_thirty_chars():
         assert caption.line_width(line) <= 30
 
 
-def test_ass_has_a_highlight_a_pop_and_a_bar():
+def test_ass_has_a_highlight_a_pop_and_no_box():
     style = caption.load_preset("shorts-pop")
     line = words(("भारत", 0.0, 0.4), ("में", 0.4, 0.8), ("भ्रष्टाचार", 0.8, 1.5))
     ass = caption.build_ass([line], 1920, 1080, style, "bottom", "hi")
-    assert "Style: VBOX" in ass
+    assert "Style: VBOX" not in ass
+    assert not caption.ass_style_has_box(ass)
+    assert chr(92) + "blur" in ass                      # soft dark halo, not a box
     assert chr(92) + "k40" in ass                     # per-word karaoke timing
     assert "fscx88" in ass and chr(92) + "t(0,150," in ass   # 0.15 s pop-in
     assert "Dialogue: 0," in ass and "Dialogue: 1," in ass
     assert "Noto Sans Devanagari" in ass
+
+
+def test_every_preset_has_no_backing_box():
+    for name in caption.available_presets():
+        data = caption.load_preset(name)
+        assert int((data.get("backing") or {}).get("padding") or 0) == 0, name
+        ass = caption.build_ass([words(("शब्द", 0.0, 0.5))], 1920, 1080, data, "bottom", "hi")
+        assert not caption.ass_style_has_box(ass), name
+        assert "VBOX" not in ass, name
 
 
 def test_caption_rect_stays_inside_the_safe_area():

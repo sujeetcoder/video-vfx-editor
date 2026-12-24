@@ -7,18 +7,42 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import random  # noqa: E402
+
+from audio import pad_chain  # noqa: E402
+from check import tail_verdict  # noqa: E402
 from sfx import LIBRARY, density, place_plan  # noqa: E402
-from transitions import (MIN_LEN, build_graph, choose, classify, duration_for,  # noqa: E402
-                         handles)
+from transitions import (MAX_LEN, MIN_LEN, TRANSITION_POOL, build_graph, choose,  # noqa: E402
+                         classify, duration_for, handles, next_type)
 
 
 # --- transitions ----------------------------------------------------------
 def test_length_stays_inside_the_gate():
-    assert duration_for(-5) == 0.50      # a topic change always gets 0.5 s
-    assert duration_for(0.0) == 0.50
-    assert duration_for(1.0) == 0.60
-    assert duration_for(99) == 0.60
-    assert 0.45 <= MIN_LEN < 0.60
+    assert duration_for(-5) == 0.29      # a topic change is always 0.29-0.30 s
+    assert duration_for(0.0) == 0.29
+    assert duration_for(1.0) == 0.30
+    assert duration_for(99) == 0.30
+    assert 0.29 <= MIN_LEN < MAX_LEN <= 0.30
+
+
+def test_mixed_picker_is_seeded_balanced_and_never_repeats():
+    def run(seed, n=45):
+        rng = random.Random(seed)
+        counts = {t: 0 for t in TRANSITION_POOL}
+        seq, last = [], None
+        for _ in range(n):
+            t = next_type(rng, last, counts)
+            seq.append(t)
+            counts[t] += 1
+            last = t
+        return seq, counts
+
+    seq, counts = run(42)
+    assert len(set(seq)) >= 3
+    assert all(a != b for a, b in zip(seq, seq[1:]))
+    assert max(counts.values()) - min(counts.values()) <= 1
+    assert run(42)[0] == seq
+    assert run(43)[0] != seq
 
 
 def test_small_silence_trim_gets_no_transition():
@@ -89,7 +113,7 @@ def test_placement_covers_cuts_pauses_and_emphasis():
     levels[17] = 9.0  # loudest word of its sentence
     plan = place_plan(60.0, words, cuts, [{"t": 22.0, "score": 4.0}], levels)
     kinds = {p["type"] for p in plan}
-    assert "swoosh" in kinds and "whoosh" in kinds and "riser" in kinds and "pop" in kinds
+    assert {"whoosh", "riser", "pop", "impact"} <= kinds
     assert all(p["reason"] for p in plan)
     times = [p["time"] for p in plan]
     assert times == sorted(times)
@@ -117,5 +141,28 @@ def test_effects_on_a_word_are_ducked():
     cuts = [{"index": 1, "out_time": 4.3, "used": False, "type": None, "pause": 1.0}]
     plan = place_plan(30.0, words, cuts, [], None)
     assert plan and plan[0]["overlaps_voice"] is True
-    assert plan[0]["gain_db"] < -10.0          # ducked under the voice, still audible
+    assert -12.0 < plan[0]["gain_db"] < -6.0   # ducked under the voice, clearly there
     assert plan[0]["raise_db"] >= 3.0          # and louder than the old mix
+
+
+def test_cards_and_key_word_get_pop_and_impact():
+    words = _words(20, step=1.0, dur=0.6)
+    levels = [1.0] * len(words)
+    levels[18] = 9.0
+    cards = [{"type": "lower-third", "start": 0.3, "end": 3.0},
+             {"type": "end-card", "start": 16.0, "end": 19.0}]
+    plan = place_plan(20.0, words, [], [], levels, cards=cards)
+    kinds = {p["type"] for p in plan}
+    assert "impact" in kinds
+    assert any(p["type"] == "pop" and "card" in p["reason"] for p in plan)
+    segs = [{"s": 0, "e": 5}, {"s": 5, "e": 10}, {"s": 10, "e": 15}]
+    plan2 = place_plan(20.0, words, [], [], levels, segments=segs)
+    assert sum(1 for p in plan2 if p["type"] == "pop") >= 2
+
+
+def test_audio_tail_pad_and_verdict():
+    chain = pad_chain("loudnorm=I=-14", 12.5)
+    assert "apad=whole_dur=12.500" in chain and "atrim=start=0:end=12.500" in chain
+    assert tail_verdict(10.0, 10.0, -20.0)["ok"] is True
+    assert tail_verdict(10.0, 8.0, -20.0)["ok"] is False
+    assert tail_verdict(10.0, 10.0, -60.0)["ok"] is False
