@@ -14,9 +14,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan  # noqa: E402
-from _contract import add_common, log, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root,  # noqa: E402
-                    read_json, record_stage, run_cmd, work_dir)
+from _contract import InvalidInput, add_common, log, stage  # noqa: E402
+from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, project_root,  # noqa: E402
+                    read_json, record_stage, run_cmd, work_dir, write_json)
 
 DEHUM_FREQS = (50, 60, 100, 120)
 
@@ -115,6 +115,44 @@ def parse_loudnorm(out: str) -> dict:
     return data
 
 
+def stream_ends(path: Path) -> dict:
+    """Video and audio stream end times from ffprobe, in seconds."""
+    info = ffprobe_json(path)
+    streams = info.get("streams") or []
+    fmt_dur = float((info.get("format") or {}).get("duration") or 0)
+    video = max([float(s.get("duration") or 0) for s in streams
+                 if s.get("codec_type") == "video"] + [0.0])
+    audio = max([float(s.get("duration") or 0) for s in streams
+                 if s.get("codec_type") == "audio"] + [0.0])
+    return {"video": round(video or fmt_dur, 3), "audio": round(audio or fmt_dur, 3),
+            "format": round(fmt_dur, 3)}
+
+
+def pad_chain(chain: str, video_duration: float) -> str:
+    """Make the voice reach the last video frame: pad a short source, trim a long one.
+
+    A source whose audio stream stops seconds before the picture is the cause of
+    missing end audio: every later stage copies that short track. Padding here,
+    before the mix, keeps speech, bed, effects and limiter on the full timeline.
+    """
+    if video_duration <= 0:
+        return chain
+    return (f"{chain},apad=whole_dur={video_duration:.3f},"
+            f"atrim=start=0:end={video_duration:.3f}")
+
+
+def _window_levels(path: Path, t: float, span: float = 0.5) -> dict:
+    """Peak and mean level of a short window in a real audio stream (volumedetect)."""
+    start = max(0.0, float(t) - span / 2.0)
+    rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "info",
+                       "-ss", f"{start:.3f}", "-t", f"{span:.3f}", "-i", str(path),
+                       "-vn", "-af", "volumedetect", "-f", "null", "-"], timeout=300)
+    mean = re.search(r"mean_volume:\s*(-?[\d.]+) dB", out or "")
+    peak = re.search(r"max_volume:\s*(-?[\d.]+) dB", out or "")
+    return {"mean_db": round(float(mean.group(1)), 2) if mean else None,
+            "peak_db": round(float(peak.group(1)), 2) if peak else None}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Clean and normalise audio")
     add_common(parser)
@@ -157,6 +195,14 @@ def main(argv=None) -> int:
         chain2 = build_chain(denoise=not args.no_denoise, dehum=True, deess=True,
                              highpass=int((plan.get("audio") or {}).get("highpass", 80)),
                              loudness=target, true_peak=tp, measured=measured)
+        # the audio must reach the last video frame, even when the source track is short
+        ends = {} if args.dry_run else stream_ends(path)
+        video_dur = float(ends.get("video") or 0.0)
+        if video_dur > 0:
+            if float(ends.get("audio") or 0.0) + 0.05 < video_dur:
+                log(f"audio: source audio ends {video_dur - float(ends.get('audio') or 0):.2f}s "
+                    f"before the picture; padding it to {video_dur:.2f}s")
+            chain2 = pad_chain(chain2, video_dur)
 
         # the planned effects live on the finished timeline; place them here so the
         # loudness and true-peak gates are measured on the real delivery
@@ -235,11 +281,57 @@ def main(argv=None) -> int:
                    str(out_path)]
         run_cmd(cmd, dry_run=args.dry_run, timeout=7200, check=not args.dry_run)
 
+        heard = None if args.dry_run else measure_lufs(out_path)
+        delivery_path = None
         if not args.dry_run:
             state = ensure_edit(root)
+            delivery = []
+            if sfx_plan:
+                # measure the real mix on the delivered file against a delivered
+                # voice(+bed)-only reference rendered through the same chain.
+                from sfx import peak_db  # noqa: E402 - local helper
+                ref_path = work / "sfx-voice-ref.wav"
+                ref_graph = extras_graph(chain2, [], tp_lin, bed_db, music=bool(music))
+                ref_cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path)]
+                if music:
+                    ref_cmd += ["-stream_loop", "-1", "-i", str(bed)]
+                ref_cmd += ["-filter_complex", ref_graph, "-map", "[a]",
+                            "-c:a", "pcm_s24le", "-ar", "48000", str(ref_path)]
+                run_cmd(ref_cmd, dry_run=args.dry_run, timeout=3600, check=True)
+                peaks: dict = {}
+                for p in sfx_plan:
+                    voice = _window_levels(ref_path, float(p["time"]))
+                    after = _window_levels(out_path, float(p["time"]))
+                    if voice.get("peak_db") is None or voice.get("mean_db") is None or after.get("peak_db") is None:
+                        continue
+                    kind = p["type"]
+                    if kind not in peaks:
+                        peaks[kind] = peak_db(lib_dir / f"{kind}.wav")
+                    wav_peak = peaks[kind]
+                    voice_rms = float(voice["mean_db"])
+                    voice_peak = float(voice["peak_db"])
+                    sfx_peak = round(float(wav_peak) + float(p.get("gain_db", 0.0)), 2) if wav_peak is not None else None
+                    delivery.append({
+                        "time": float(p["time"]), "type": kind,
+                        "gain_db": float(p.get("gain_db", 0.0)),
+                        "voice_rms_db": round(voice_rms, 2), "voice_peak_db": round(voice_peak, 2),
+                        "after_peak_db": after["peak_db"], "after_mean_db": after["mean_db"],
+                        "wav_peak_db": wav_peak, "sfx_peak_db": sfx_peak,
+                        "delta_db": round(sfx_peak - voice_rms, 2) if sfx_peak is not None else None,
+                        "lift_mean_db": round(float(after["mean_db"]) - voice_rms, 2),
+                        "lift_peak_db": round(float(after["peak_db"]) - voice_peak, 2),
+                    })
+                try:
+                    ref_path.unlink()
+                except OSError:
+                    pass
+                delivery_path = lib_dir / "sfx-delivery.json"
+                write_json(delivery_path, {"source": str(path), "output": str(out_path),
+                                           "rows": delivery,
+                                           "true_peak_target": float((plan.get("output") or {}).get("true_peak", -1.0))})
             record_stage(root, state, "audio", out_path, target_lufs=target, sfx=len(sfx_plan),
-                         bleeps=len(bleep_items))
-        heard = None if args.dry_run else measure_lufs(out_path)
+                         bleeps=len(bleep_items),
+                         delivery=str(delivery_path) if delivery_path else None)
         on_target = heard is not None and abs(heard - target) <= 1.0
         run.add_check("loudness_target", "pass" if on_target else "warn",
                       f"{heard} LUFS" if heard is not None else "not measured",
