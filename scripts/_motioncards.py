@@ -137,8 +137,9 @@ def build_cards(transcript: dict, duration: float, title: str | None = None,
                       "why": "the credit of the b-roll on screen is a source"})
 
     if title and duration > 8 and "end-card" in allowed:
-        start = round(max(0.0, duration - 3.1), 2)
-        end = round(min(duration - 0.25, start + 2.7), 2)
+        # full 3.0 s so the 3D hold leaves enough time to read the Hindi title
+        start = round(max(0.0, duration - 3.25), 2)
+        end = round(min(duration - 0.25, start + 3.0), 2)
         cards.append({"type": "end-card", "start": start, "end": end,
                       "text": title, "kicker": "", "why": "closing card with the video title"})
 

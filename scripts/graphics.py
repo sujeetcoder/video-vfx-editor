@@ -121,8 +121,9 @@ def main(argv=None) -> int:
                     kinds = [k for k in kinds if k != "key-claim"] or None
                 # a source card needs a real source: the credit of the b-roll on screen
                 source = None
-                broll_json = Path((state.get("artifacts") or {}).get("broll") or "").with_name("broll.json")
-                if broll_json.is_file():
+                broll_art = (state.get("artifacts") or {}).get("broll")
+                broll_json = Path(broll_art).with_name("broll.json") if broll_art else None
+                if broll_json and broll_json.is_file():
                     first = (read_json(broll_json, {}).get("inserts") or [None])[0]
                     if first:
                         source = (f"\u0938\u094d\u0930\u094b\u0924: {first.get('creator') or 'unknown'} / "
