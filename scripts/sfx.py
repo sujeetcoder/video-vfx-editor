@@ -453,7 +453,7 @@ def quieter_slot(p: dict, lib: dict, voice_wav: Path, ref, offset, floor_gain: f
             t = round(float(p["time"]) + sign * step, 3)
             if t < 0.2:
                 continue
-            raw = rms_at(voice_wav, t, window=0.5)
+            raw = rms_at(voice_wav, t, window=2.0)
             if raw is None:
                 continue
             voice = raw + float(offset) if offset is not None else (ref if ref is not None else raw)
@@ -462,6 +462,40 @@ def quieter_slot(p: dict, lib: dict, voice_wav: Path, ref, offset, floor_gain: f
                 if round(peak + gain, 2) <= round(float(voice), 2):
                     return t, gain
     return None
+
+
+def delivered_voice_wav(path: Path, plan: dict, work: Path, target: float) -> Path | None:
+    """Render the voice through the same chain audio.py will use for delivery.
+
+    The raw RMS plus a loudness offset is not the delivered level: denoise deepens
+    pauses and two-pass loudnorm changes the local level. Measuring the real chain
+    keeps the SFX trim aligned with the delivered mix.
+    """
+    try:
+        from audio import build_chain, pad_chain, parse_loudnorm, stream_ends  # noqa: E402
+        tp = float((plan.get("output") or {}).get("true_peak", -1.0)) - 0.8
+        hp = int((plan.get("audio") or {}).get("highpass", 80))
+        base = build_chain(denoise=True, dehum=True, deess=True, highpass=hp,
+                           loudness=target, true_peak=tp)
+        rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "info",
+                           "-i", str(path), "-map", "0:a:0",
+                           "-af", base + ":print_format=json", "-f", "null", "-"], timeout=3600)
+        if rc != 0:
+            return None
+        measured = parse_loudnorm(out or "")
+        chain2 = build_chain(denoise=True, dehum=True, deess=True, highpass=hp,
+                             loudness=target, true_peak=tp, measured=measured or None)
+        ends = stream_ends(path)
+        if float(ends.get("video") or 0.0) > 0:
+            chain2 = pad_chain(chain2, float(ends["video"]))
+        wav = work / "voice-delivered.wav"
+        run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                 "-vn", "-af", chain2, "-ar", "48000", "-c:a", "pcm_s16le", str(wav)],
+                timeout=3600, check=True)
+        return wav if wav.is_file() and wav.stat().st_size > 1000 else None
+    except Exception as exc:  # noqa: BLE001 - keep the design path working
+        log(f"WARN sfx: delivered voice reference failed: {exc}")
+        return None
 
 
 def audibility(placements: list, lib: dict, voice_wav: Path,
@@ -482,7 +516,7 @@ def audibility(placements: list, lib: dict, voice_wav: Path,
         if p["type"] not in cache:
             cache[p["type"]] = peak_db(Path(wav))
         peak = cache[p["type"]]
-        raw = rms_at(voice_wav, float(p["time"]), window=0.5)
+        raw = rms_at(voice_wav, float(p["time"]), window=2.0)
         if peak is None or raw is None:
             continue
         if offset is not None:
@@ -638,11 +672,18 @@ def main(argv=None) -> int:
                         placements.sort(key=lambda p: p["time"])
             stat = density(placements, duration)
             missing = sorted({p["type"] for p in placements} - set(lib))
-            voice_wav = work / "voice.wav"
+            raw_voice = work / "voice.wav"
             target = float((plan.get("output") or {}).get("loudness", -14.0))
             src_lufs = None if args.dry_run else measure_lufs(path)
-            ref = None if args.dry_run else voice_reference(voice_wav, src_lufs, target)
-            offset = None if (args.dry_run or src_lufs is None) else round(target - float(src_lufs), 2)
+            delivered = None if args.dry_run else delivered_voice_wav(path, plan, work, target)
+            if delivered is not None:
+                voice_wav = delivered
+                ref = rms_at(voice_wav, 0.0, window=1.0)
+                offset = 0.0
+            else:
+                voice_wav = raw_voice
+                ref = None if args.dry_run else voice_reference(raw_voice, src_lufs, target)
+                offset = None if (args.dry_run or src_lufs is None) else round(target - float(src_lufs), 2)
             aud = [] if args.dry_run else audibility(placements, lib, voice_wav, ref, offset)
             # trim each effect into the audible band: up if it is buried, down if it
             # reaches the voice. Three passes are enough; the band is 13.5 dB wide.

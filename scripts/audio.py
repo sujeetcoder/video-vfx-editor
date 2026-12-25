@@ -142,15 +142,27 @@ def pad_chain(chain: str, video_duration: float) -> str:
 
 
 def _window_levels(path: Path, t: float, span: float = 0.5) -> dict:
-    """Peak and mean level of a short window in a real audio stream (volumedetect)."""
+    """Peak and mean level of a window in a real audio stream, to 0.001 dB.
+
+    astats prints six decimals, while volumedetect prints one: a short pop that
+    adds 0.08 dB to a 0.5 s window must not round to zero or 0.1.
+    """
     start = max(0.0, float(t) - span / 2.0)
     rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "info",
                        "-ss", f"{start:.3f}", "-t", f"{span:.3f}", "-i", str(path),
-                       "-vn", "-af", "volumedetect", "-f", "null", "-"], timeout=300)
-    mean = re.search(r"mean_volume:\s*(-?[\d.]+) dB", out or "")
-    peak = re.search(r"max_volume:\s*(-?[\d.]+) dB", out or "")
-    return {"mean_db": round(float(mean.group(1)), 2) if mean else None,
-            "peak_db": round(float(peak.group(1)), 2) if peak else None}
+                       "-vn", "-af", "astats=metadata=0:reset=0", "-f", "null", "-"], timeout=300)
+    tail = (out or "").rsplit("Overall", 1)[-1]
+    mean = re.search(r"RMS level dB:\s*(-?[\d.]+)", tail)
+    peak = re.search(r"Peak level dB:\s*(-?[\d.]+)", tail)
+    if not mean or not peak:
+        rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "info",
+                           "-ss", f"{start:.3f}", "-t", f"{span:.3f}", "-i", str(path),
+                           "-vn", "-af", "volumedetect", "-f", "null", "-"], timeout=300)
+        m1 = re.search(r"mean_volume:\s*(-?[\d.]+) dB", out or "")
+        m2 = re.search(r"max_volume:\s*(-?[\d.]+) dB", out or "")
+        mean, peak = m1, m2
+    return {"mean_db": round(float(mean.group(1)), 3) if mean else None,
+            "peak_db": round(float(peak.group(1)), 3) if peak else None}
 
 
 def main(argv=None) -> int:
@@ -299,27 +311,50 @@ def main(argv=None) -> int:
                             "-c:a", "pcm_s24le", "-ar", "48000", str(ref_path)]
                 run_cmd(ref_cmd, dry_run=args.dry_run, timeout=3600, check=True)
                 peaks: dict = {}
+                spans: dict = {}
                 for p in sfx_plan:
-                    voice = _window_levels(ref_path, float(p["time"]))
-                    after = _window_levels(out_path, float(p["time"]))
-                    if voice.get("peak_db") is None or voice.get("mean_db") is None or after.get("peak_db") is None:
-                        continue
+                    t0 = float(p["time"])
                     kind = p["type"]
+                    if kind not in spans:
+                        import wave
+                        try:
+                            with wave.open(str(lib_dir / f"{kind}.wav"), "rb") as wf:
+                                dur = wf.getnframes() / float(wf.getframerate() or 48000)
+                        except Exception:  # noqa: BLE001 - keep the default window
+                            dur = 0.5
+                        # a short pop lives inside 0.25 s; a 0.5 s window would
+                        # dilute its added energy with pure voice
+                        spans[kind] = round(max(0.25, min(0.5, dur)), 2)
+                    lift_span = spans[kind]
+                    # speaker level over 2 s (a pause still refers to the voice),
+                    # lift over a window matched to the effect on both files
+                    voice = _window_levels(ref_path, t0, span=2.0)
+                    ref_short = _window_levels(ref_path, t0, span=lift_span)
+                    after = _window_levels(out_path, t0, span=lift_span)
+                    if (voice.get("mean_db") is None or ref_short.get("mean_db") is None
+                            or ref_short.get("peak_db") is None or after.get("mean_db") is None
+                            or after.get("peak_db") is None):
+                        continue
                     if kind not in peaks:
                         peaks[kind] = peak_db(lib_dir / f"{kind}.wav")
                     wav_peak = peaks[kind]
                     voice_rms = float(voice["mean_db"])
-                    voice_peak = float(voice["peak_db"])
+                    ref_mean = float(ref_short["mean_db"])
+                    ref_peak = float(ref_short["peak_db"])
+                    after_mean = float(after["mean_db"])
+                    after_peak = float(after["peak_db"])
                     sfx_peak = round(float(wav_peak) + float(p.get("gain_db", 0.0)), 2) if wav_peak is not None else None
                     delivery.append({
-                        "time": float(p["time"]), "type": kind,
+                        "time": t0, "type": kind,
                         "gain_db": float(p.get("gain_db", 0.0)),
-                        "voice_rms_db": round(voice_rms, 2), "voice_peak_db": round(voice_peak, 2),
+                        "voice_rms_db": round(voice_rms, 2), "voice_peak_db": round(ref_peak, 2),
+                        "voice_window_s": 2.0, "lift_window_s": lift_span,
+                        "ref_window_mean_db": round(ref_mean, 3),
                         "after_peak_db": after["peak_db"], "after_mean_db": after["mean_db"],
                         "wav_peak_db": wav_peak, "sfx_peak_db": sfx_peak,
                         "delta_db": round(sfx_peak - voice_rms, 2) if sfx_peak is not None else None,
-                        "lift_mean_db": round(float(after["mean_db"]) - voice_rms, 2),
-                        "lift_peak_db": round(float(after["peak_db"]) - voice_peak, 2),
+                        "lift_mean_db": round(after_mean - ref_mean, 3),
+                        "lift_peak_db": round(after_peak - ref_peak, 3),
                     })
                 try:
                     ref_path.unlink()
