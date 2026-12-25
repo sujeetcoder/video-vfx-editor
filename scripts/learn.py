@@ -59,7 +59,7 @@ def _resolve_reference(root, video, dry_run: bool = False):
         return raw, path, info
     path = Path(raw).expanduser()
     if not path.is_file():
-        raise InvalidInput(f"reference video not found: {video}",
+        raise InvalidInput(f"reference video not found: {path.resolve()}",
                            fix="pass a path to a video file or a link, for example: python scripts/forge.py learn ref.mp4")
     return str(path.resolve()), path.resolve(), None
 

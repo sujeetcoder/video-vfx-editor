@@ -312,6 +312,23 @@ What the tool now does on bad input or a bad day:
 - Corrupt `plan.json`/state JSON: exits 6 with `... is not valid JSON (line N)`
   and tells you to delete it and re-run the stage.
 
+## Full paths in results
+
+Every file path the skill prints or writes is the **full absolute path on the
+user's machine**. Resolve relative paths against the project root (or the repo
+root) with `Path.resolve()` and keep the platform's separators; never hand-build
+them. For example, the final video is reported as:
+
+`D:\master_folder_coding\video-vfx-editor\edit\full_runs\tutorial-real\edit\out\run-20261224-105756-tutorial\audio-youtube.mp4`
+
+not as a shortened relative path. This rule covers the `output` and every
+`artifacts` entry in a stage's JSON envelope, the forge run summary and handoff,
+stage logs, error messages that name a file, the gate report and `evidence.json`,
+evidence and frame file lists, the pytest log path line, and the panel
+`/api/state` paths and download links. The shared helper is `full_path(root, rel)`
+in `scripts/_paths.py`; the docs in `SKILL.md` tell the agent to keep every path
+in its final result or report absolute too.
+
 ## Honesty notes
 
 - Clip scores measure hook, pace and self-containedness — **not virality**.

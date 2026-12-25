@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 
 from _contract import InvalidInput
-from _paths import read_json
+from _paths import full_path, read_json
 
 PROFILE_DIR = Path(__file__).resolve().parent.parent / "styles" / "profiles"
 KEYS = ("name", "cut_rhythm", "shot_len", "push_in", "punch_in", "caption_preset",
@@ -177,9 +177,17 @@ def _safe_json(path: Path) -> dict:
         return {}
 
 
+def _shown_source(source):
+    if (isinstance(source, str) and source
+            and not source.lower().startswith(("http://", "https://"))
+            and ("/" in source or "\\" in source)):
+        return full_path(PROFILE_DIR.parent.parent, source)
+    return source
+
+
 def list_profiles(folder: Path | None = None) -> list:
     """Every profile: name, built-in or learned, source, date, plus file paths."""
-    folder = _folder(folder)
+    folder = Path(folder) if folder else PROFILE_DIR
     entries = []
     for name in _profile_names(folder):
         path = folder / f"{name}.json"
@@ -195,7 +203,7 @@ def list_profiles(folder: Path | None = None) -> list:
             date = prof_src.get("learned_at") or src_block.get("learned_at") or meta.get("learned_at")
             sha = prof_src.get("hash") or src_block.get("hash") or meta.get("source_sha1")
             entries.append({
-                "name": name, "kind": "learned", "source": source, "date": date, "hash": sha,
+                "name": name, "kind": "learned", "source": _shown_source(source), "date": date, "hash": sha,
                 "video_kind": meta.get("kind"), "topic": meta.get("topic"),
                 "file": str(path), "meta": str(meta_path) if meta_path.is_file() else None,
                 "summary": str(summary_path) if summary_path.is_file() else None,

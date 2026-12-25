@@ -95,7 +95,8 @@ python scripts/clips.py --from-plan --json
 ```
 
 `clips.py` writes `clip_NN.mp4` + `.srt` + `.jpg` + `.json` + `manifest.json` +
-`review.html` under `edit/out/run-<id>/`. `--rules` gives a deterministic
+`review.html` under the run output folder, for example
+`D:\master_folder_coding\video-vfx-editor\edit\out\run-<id>\`. `--rules` gives a deterministic
 fallback ranking. This measures clip strength, **not virality** — say so.
 
 ## 4. What to read, and only when
@@ -129,10 +130,20 @@ fallback ranking. This measures clip strength, **not virality** — say so.
   verbatim to the user, per OS.
 - `--dry-run` prints every FFmpeg command and writes nothing.
 - `--device auto|cpu|cuda|mps` (env `VFE_DEVICE`). GPU OOM retries once on CPU.
+- **Every file path in a result, report, gate table or evidence list is the full
+  absolute path on the user's machine** (resolve with `Path.resolve()`; keep the
+  platform's own separators, for example
+  `D:\master_folder_coding\video-vfx-editor\edit\full_runs\tutorial-real\edit\out\run-20261224-105756-tutorial\audio-youtube.mp4`).
+  Never print a shortened relative path or a relative script path in a result or
+  report. This covers envelope `output` and every `artifacts` entry, the forge
+  run summary and handoff, stage logs, error messages naming a file, the gate
+  report and `evidence.json`, evidence/frame file lists, the panel `/api/state`
+  paths and download links, and the pytest log path line.
 - **Every reply that completes or advances an edit ends with the final video
-  path**, on its own line: `final video: <path>`. `forge.py status` prints it, and
-  `forge.py run --json` returns it as the last artifact. Never make the user hunt
-  through `edit/out/`.
+  path**, on its own line: `final video: <full absolute path>`, for example
+  `final video: D:\master_folder_coding\video-vfx-editor\edit\full_runs\tutorial-real\edit\out\run-20261224-105756-tutorial\audio-youtube.mp4`.
+  `forge.py status` prints it, and `forge.py run --json` returns it as the last
+  artifact. Never make the user hunt through a relative folder.
 
 ## 6. Device policy (do not re-derive)
 
@@ -367,6 +378,7 @@ python install/update.py --apply --agent all --global --json   # and re-link age
 - No silent fallbacks: warn, error with a fix, or ask.
 - Keep `edit/` out of version control; never commit media, models, node_modules.
 - Finish a turn with: what was produced, which gates ran (with numbers), what
-  was not tested, and the exact next command.
+  was not tested, and the exact next command. Every file path in that reply is
+  the full absolute path on the user's machine, never shortened.
 - Keep the skill itself current with `install/update.py`; this is the only
   supported way to change the installed code.

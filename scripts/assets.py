@@ -93,7 +93,7 @@ def probe_asset(path: Path) -> dict:
         try:
             info = ffprobe_json(path)
         except Exception:  # noqa: BLE001 - an unreadable asset must not kill the scan
-            log(f"WARN could not probe {path.name}")
+            log(f"WARN could not probe {path.resolve()}")
             return entry
         fmt, stream = info.get("format") or {}, {}
         for s in info.get("streams") or []:
@@ -109,11 +109,11 @@ def probe_asset(path: Path) -> dict:
 def scan(folder: Path, limit: int = 500) -> dict:
     """Every file under `folder` with its role; the main video is resolved last."""
     if not folder.is_dir():
-        raise InvalidInput(f"not a folder: {folder}", fix="pass the directory holding the shoot")
+        raise InvalidInput(f"not a folder: {folder.resolve()}", fix="pass the directory holding the shoot")
     files = [p for p in sorted(folder.rglob("*"))
              if p.is_file() and p.name.lower() not in SKIP_NAMES and not p.name.startswith(".")]
     if len(files) > limit:
-        raise InvalidInput(f"{len(files)} files in {folder.name}",
+        raise InvalidInput(f"{len(files)} files in {folder.resolve()}",
                            fix=f"keep the folder under {limit} assets or pass the video itself")
     assets, notes = [], []
     for path in files:

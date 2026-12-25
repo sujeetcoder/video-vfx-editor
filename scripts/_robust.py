@@ -37,7 +37,7 @@ def path_notes(path) -> list:
 
 def check_readable(path, what: str = "input file"):
     """Raise InvalidInput with a plain line when the file is missing or unreadable."""
-    p = Path(str(path).strip().strip('"').strip("'")).expanduser()
+    p = Path(str(path).strip().strip('"').strip("'")).expanduser().resolve()
     if not p.exists():
         raise InvalidInput(
             f"{what} not found: {p}",
@@ -77,11 +77,11 @@ def input_checks(path, info: dict) -> dict:
              "warnings": [str], "notes": [str]}.
     """
     checks, warnings, notes = [], [], []
-    p = Path(path)
+    p = Path(path).expanduser().resolve()
     notes += path_notes(p)
     streams = info.get("streams") or []
     if not streams and "has_audio" not in info:
-        raise InvalidInput(f"cannot read any stream from {p.name}",
+        raise InvalidInput(f"cannot read any stream from {p}",
                            fix="the file may be corrupt or not a video; try another file",
                            doc="references/troubleshooting.md#corrupt-input")
     duration = float(info.get("duration") or 0.0)
@@ -93,11 +93,11 @@ def input_checks(path, info: dict) -> dict:
     has_audio = bool(info.get("has_audio")) if "has_audio" in info else bool(astreams)
     fatal = None
     if not has_video:
-        fatal = InvalidInput(f"{p.name} has no video stream",
+        fatal = InvalidInput(f"{p} has no video stream",
                              fix="pick a video file with a picture (MP4/MOV/MKV)")
     if fatal is None and not has_audio:
         fatal = InvalidInput(
-            f"{p.name} has no audio stream",
+            f"{p} has no audio stream",
             fix="add speech audio, or pick a video with sound (captions, ASR and SFX need audio)",
             doc="references/troubleshooting.md#corrupt-input",
         )
@@ -108,11 +108,11 @@ def input_checks(path, info: dict) -> dict:
                        "value": f"{len(astreams) or 1} audio stream(s)" if has_audio else "unknown",
                        "target": ">= 1 audio stream", "fix": None})
     if fatal is None and duration <= 0:
-        fatal = InvalidInput(f"cannot read the duration of {p.name}",
+        fatal = InvalidInput(f"cannot read the duration of {p}",
                              fix="the file may be corrupt; re-export it or pick another file")
     if fatal is None and duration < MIN_SECONDS:
         fatal = InvalidInput(
-            f"{p.name} is only {duration:.1f} s long - too short to edit",
+            f"{p} is only {duration:.1f} s long - too short to edit",
             fix=f"use a video of at least {MIN_SECONDS:.0f} s ({SHORT_WARN_SECONDS:.0f} s or more works best)",
         )
         checks.append({"id": "duration_short", "status": "fail", "value": round(duration, 2),

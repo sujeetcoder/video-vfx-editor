@@ -15,8 +15,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _contract import add_common, log, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, project_root,  # noqa: E402
-                    read_json, record_stage, run_cmd, work_dir)
+from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, full_path,  # noqa: E402
+                    project_root, read_json, record_stage, run_cmd, work_dir)
 
 DEFAULT_GATES = {
     "loudness_tolerance": 1.0,
@@ -1020,7 +1020,7 @@ def main(argv=None) -> int:
             sidecar_path = p.with_suffix(".json")
             sidecar = read_json(sidecar_path, {}) if sidecar_path.is_file() else {}
             result = {
-                "path": str(p),
+                "path": full_path(root, p),
                 "duration": round(duration, 3),
                 "width": int(video.get("width") or 0),
                 "height": int(video.get("height") or 0),
@@ -1070,11 +1070,20 @@ def main(argv=None) -> int:
                artifacts=[r["path"] for r in reports],
                next_cmd=None if not fails else "read the fix lines and re-run the failing stage")
         if not args.json:
-            for r in reports:
-                print(f"{Path(r['path']).name}: {sum(1 for c in r['checks'] if c['status'] == 'pass')} pass / "
-                      f"{sum(1 for c in r['checks'] if c['status'] == 'warn')} warn / "
-                      f"{sum(1 for c in r['checks'] if c['status'] == 'fail')} fail")
+            for line in gate_report_lines(reports, root):
+                print(line)
     return 0
+
+
+def gate_report_lines(reports: list, root) -> list:
+    """One summary line per checked file, with the full absolute file path."""
+    lines = []
+    for r in reports:
+        passed = sum(1 for c in r.get("checks") or [] if c.get("status") == "pass")
+        warned = sum(1 for c in r.get("checks") or [] if c.get("status") == "warn")
+        failed = sum(1 for c in r.get("checks") or [] if c.get("status") == "fail")
+        lines.append(f"{full_path(root, r.get('path'))}: {passed} pass / {warned} warn / {failed} fail")
+    return lines
 
 
 def _fps(value) -> float:

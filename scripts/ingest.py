@@ -27,18 +27,18 @@ def ingest_local(src: Path, root) -> dict:
     if not src.is_file():
         raise InvalidInput(f"not a file: {src}", fix="pass an existing media file")
     if src.stat().st_size == 0:
-        raise InvalidInput(f"{src.name} is 0 bytes",
+        raise InvalidInput(f"{src.resolve()} is 0 bytes",
                            fix="re-export or re-download the file",
                            doc="references/troubleshooting.md#corrupt-input")
     key = sha1_file(src)[:8]
     work = work_dir(root, f"i-{key}")
     meta = work / "ingest.json"
     if meta.is_file():
-        log(f"cached ingest for {src.name} ({key})")
+        log(f"cached ingest for {src.resolve()} ({key})")
         return _load(meta)
     probe = ffprobe_json(src)
     if not probe.get("streams"):
-        raise InvalidInput(f"{src.name} has no readable streams",
+        raise InvalidInput(f"{src.resolve()} has no readable streams",
                            fix="the container may be corrupt; try remuxing with ffmpeg -i in -c copy out")
     streams = probe.get("streams") or []
     vinfo = next((s for s in streams if s.get("codec_type") == "video"), {})
@@ -140,7 +140,7 @@ def main(argv=None) -> int:
             write_json(work_dir(root, "assets") / "assets.json", manifest)
             data = ingest_local(Path(manifest["roles"]["video"]), root)
             data["assets"] = manifest["roles"]
-            log(f"folder: {len(manifest['assets'])} assets, main video {Path(data['path']).name}")
+            log(f"folder: {len(manifest['assets'])} assets, main video {Path(data['path']).resolve()}")
         elif is_url(first):
             if len(args.inputs) > 1:
                 raise InvalidInput("ingest one URL at a time", fix="run ingest.py once per link")

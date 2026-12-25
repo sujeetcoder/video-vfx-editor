@@ -60,6 +60,53 @@ def out_dir(root, run_id: str) -> Path:
     return p
 
 
+def full_path(root, rel) -> str:
+    """Absolute platform path for a file or folder, resolved with Path.resolve()."""
+    if rel is None:
+        return ""
+    s = str(rel).strip()
+    if not s:
+        return ""
+    if s.lower().startswith(("http://", "https://")):
+        return s
+    p = Path(s).expanduser()
+    if p.is_absolute():
+        return str(p.resolve())
+    base = Path(root).expanduser() if root is not None else Path.cwd()
+    if not base.is_absolute():
+        base = base.resolve()
+    return str((base / p).resolve())
+
+
+def _abs_state_values(root, state: dict) -> tuple[dict, bool]:
+    """Resolve file path fields written into state.json; URLs stay as they are."""
+    changed = False
+    src = state.get("source")
+    if isinstance(src, str) and src and not src.lower().startswith(("http://", "https://")):
+        fixed = full_path(root, src)
+        if fixed != src:
+            state["source"] = fixed
+            changed = True
+    artifacts = state.get("artifacts") or {}
+    for key, value in list(artifacts.items()):
+        if isinstance(value, str) and value and not value.lower().startswith(("http://", "https://")):
+            fixed = full_path(root, value)
+            if fixed != value:
+                artifacts[key] = fixed
+                changed = True
+    for entry in (state.get("stages") or {}).values():
+        if not isinstance(entry, dict):
+            continue
+        for key in ("artifact", "manifest", "credits", "report", "sidecar", "source"):
+            value = entry.get(key)
+            if isinstance(value, str) and value and not value.lower().startswith(("http://", "https://")):
+                fixed = full_path(root, value)
+                if fixed != value:
+                    entry[key] = fixed
+                    changed = True
+    return state, changed
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
@@ -162,8 +209,12 @@ def ensure_edit(root, run_id: str | None = None, job: str = "edit", source: str 
         state = read_json(state_path, {})
         if state.get("schema") != SCHEMA_VERSION:
             migrated = migrate_state(state)
+            migrated, _changed = _abs_state_values(root, migrated)
             write_json(state_path, migrated)
             return migrated
+        state, changed = _abs_state_values(root, state)
+        if changed:
+            write_json(state_path, state)
         return state
     state = new_state(run_id, source, job)
     write_json(state_path, state)
@@ -174,6 +225,7 @@ def ensure_edit(root, run_id: str | None = None, job: str = "edit", source: str 
 def save_state(root, state: dict) -> Path:
     state["updated"] = now_iso()
     state["schema"] = SCHEMA_VERSION
+    state, _changed = _abs_state_values(root, state)
     return write_json(edit_dir(root) / "state.json", state)
 
 
@@ -195,8 +247,9 @@ def migrate_state(state: dict) -> dict:
 def record_stage(root, state: dict, name: str, artifact=None, status: str = "done", **extra) -> dict:
     entry = {"status": status, "at": now_iso()}
     if artifact:
-        entry["artifact"] = str(artifact)
-        state.setdefault("artifacts", {})[name] = str(artifact)
+        artifact = full_path(root, artifact)
+        entry["artifact"] = artifact
+        state.setdefault("artifacts", {})[name] = artifact
     entry.update(extra)
     state.setdefault("stages", {})[name] = entry
     state["stage"] = name
@@ -303,7 +356,7 @@ class Lock:
                         f" or delete {self.path} if the previous run died",
                     doc="references/troubleshooting.md#stale-lock",
                 )
-            log(f"WARN breaking stale lock {self.path.name}: {reason}")
+            log(f"WARN breaking stale lock {self.path.resolve()}: {reason}")
             self.path.unlink(missing_ok=True)
         atomic_write_text(self.path, json.dumps({**self.owner, "name": self.name}, indent=2) + "\n")
         return self

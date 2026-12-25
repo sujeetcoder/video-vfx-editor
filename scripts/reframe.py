@@ -230,7 +230,7 @@ def main(argv=None) -> int:
             if not args.dry_run:
                 cmd_path.write_text(crop_commands(positions), encoding="utf-8", newline="\n")
             using_sendcmd = True
-            log(f"crop path: {len(positions)} keyframes -> {cmd_path.name}")
+            log(f"crop path: {len(positions)} keyframes -> {cmd_path.resolve()}")
             graph = (f"[0:v]sendcmd=f={filter_path(cmd_path)},"
                      f"crop={cam['crop_w']}:{cam['crop_h']}:x=0:y=0[base]")
         else:
@@ -239,7 +239,7 @@ def main(argv=None) -> int:
         graph_path = work / f"reframe-{tag}.filter"
         if not args.dry_run:
             graph_path.write_text(graph, encoding="utf-8", newline="\n")
-        log(f"filtergraph {len(graph)} chars -> {graph_path.name}")
+        log(f"filtergraph {len(graph)} chars -> {graph_path.resolve()}")
         cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                filter_script_flag(), str(graph_path), "-map", "[v]", "-map", "0:a?",
                *encoder_args(dev["encoder"], 19), "-c:a", "aac", "-b:a", "192k",

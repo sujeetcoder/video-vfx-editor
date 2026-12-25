@@ -2,10 +2,15 @@
 
 **Read this when** you are a fresh model picking up someone else's project.
 
-1. `python scripts/forge.py resume --json` prints and writes `edit/handoff.md`
-   (<=1.5k tokens): project, job, style, DONE list, NOW stage, last error, exact
-   NEXT command, only the files you need.
-2. Read only the files listed. Do not re-read the whole repo.
+1. `python scripts/forge.py resume --json` prints and writes the handoff file
+   (`edit/handoff.md` under the project's edit folder; the handoff prints its own
+   full absolute path and every path it lists is absolute too) (<=1.5k tokens):
+   project, job, style, DONE list, NOW stage, last error, exact NEXT command,
+   only the files you need.
+2. Read only the files listed. Do not re-read the whole repo. Report every file
+   path as the full absolute path on the user's machine (for example
+   `D:\master_folder_coding\video-vfx-editor\edit\full_runs\tutorial-real\edit\out\run-20261224-105756-tutorial\audio-youtube.mp4`),
+   never a shortened relative path.
 3. Do not re-ask intake questions: they are in `edit/decisions.md`.
 4. Do not hand-edit `plan.json`; re-run `plan.py` with the new answer.
 5. Three failures on one stage → stop and ask the user.

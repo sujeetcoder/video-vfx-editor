@@ -12,6 +12,7 @@ import re
 import sys
 import time
 import traceback
+from pathlib import Path
 
 _SECRET_ENV_RE = re.compile(r"(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)", re.I)
 _MASK_PATTERNS = (
@@ -130,6 +131,72 @@ def _stringify(value):
     return value
 
 
+_PATH_KEYS = {
+    "path", "file", "meta", "summary", "profile", "output", "artifact", "artifacts",
+    "source", "source_file", "source_path", "frame", "frames", "profile_file",
+    "summary_file", "files", "dir", "folder", "manifest", "credits", "log", "report",
+    "storyboard", "captions", "final", "final_video",
+}
+_REL_TOP_DIRS = {"edit", "scripts", "styles", "tests", "assets", "references", "packs",
+                 "install", "evals", "motion3d", "node_modules", ".claude-plugin"}
+_OPAQUE_KEYS = {"fix", "fixes", "detail", "target", "next", "doc", "error", "title",
+                "message", "summary_text", "text"}
+
+
+def _looks_like_path(value: str) -> bool:
+    s = str(value or "").strip()
+    if not s or s.startswith(("<", "http://", "https://", "data:")):
+        return False
+    if re.match(r"^[A-Za-z]:[\\/]", s) or s.startswith(("\\\\", "/")):
+        return True
+    if any(c in s for c in "/\\"):
+        parts = re.split(r"[\\/]", s)
+        if parts[0].lower() in _REL_TOP_DIRS:
+            return True
+        name = parts[-1]
+        if " " not in name and re.search(r"\.[A-Za-z0-9]{1,6}$", name):
+            return True
+    return False
+
+
+def _abs_path_field(root, value, key: str = ""):
+    from _paths import full_path
+    if isinstance(value, str):
+        if not value:
+            return value
+        if key == "source" and not _looks_like_path(value):
+            return value
+        return full_path(root, value)
+    if isinstance(value, list):
+        return [_abs_path_field(root, v, key) for v in value]
+    if isinstance(value, dict):
+        return _abs_output(root, value)
+    if isinstance(value, Path):
+        return full_path(root, value)
+    return value
+
+
+def _abs_output(root, value):
+    from _paths import full_path
+    if isinstance(value, str):
+        return full_path(root, value) if _looks_like_path(value) else value
+    if isinstance(value, list):
+        return [_abs_output(root, v) for v in value]
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k in _PATH_KEYS:
+                out[k] = _abs_path_field(root, v, k)
+            elif k in _OPAQUE_KEYS:
+                out[k] = v
+            else:
+                out[k] = _abs_output(root, v)
+        return out
+    if isinstance(value, Path):
+        return full_path(root, value)
+    return value
+
+
 class StageRun:
     """Context manager that owns the envelope and the process exit code."""
 
@@ -196,7 +263,16 @@ class StageRun:
             return EXIT_FAILED_CHECK
         return EXIT_OK
 
+    def _root_for_paths(self) -> Path:
+        try:
+            from _paths import project_root
+            return Path(project_root(getattr(self.args, "project", None)))
+        except Exception:  # noqa: BLE001 - an envelope must still print
+            return Path.cwd().resolve()
+
     def envelope(self) -> dict:
+        from _paths import full_path
+        root = self._root_for_paths()
         err = self.error.as_dict() if self.error else None
         if err is None and self.status == "fail" and self.checks:
             bad = [c for c in self.checks if c["status"] == "fail"]
@@ -208,12 +284,14 @@ class StageRun:
                     "doc": TROUBLESHOOTING,
                     "retryable": True,
                 }
+        artifacts = [full_path(root, a) if isinstance(a, (str, Path)) and str(a) else a
+                     for a in self.artifacts]
         return _stringify(
             {
                 "status": self.status,
                 "stage": self.stage_name,
-                "output": self.output,
-                "artifacts": self.artifacts,
+                "output": _abs_output(root, self.output),
+                "artifacts": artifacts,
                 "checks": self.checks,
                 "next": self.next_cmd,
                 "error": err,

@@ -18,8 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _contract import (FailedCheck, InvalidInput, MissingCapability, NeedsUserInput,  # noqa: E402
                        SkillError, add_common, log, stage)
-from _paths import (Lock, append_decision, edit_dir, ensure_edit, pid_alive,  # noqa: E402
-                    project_root, read_json, record_stage, save_state, stage_done, write_json)
+from _paths import (Lock, append_decision, edit_dir, ensure_edit, full_path, is_url,  # noqa: E402
+                    pid_alive, project_root, read_json, record_stage, save_state, stage_done,
+                    write_json)
 
 EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "sfx",
                "storyboard", "camera", "chroma", "broll", "grade", "textbehind", "captions",
@@ -144,38 +145,45 @@ def stage_command(state: dict, name: str) -> str:
     return base
 
 
-def final_output(state: dict) -> str | None:
+def final_output(state: dict, root=None) -> str | None:
     """The artifact a user should open: the export (or the clip batch when that is the job)."""
     art = state.get("artifacts", {})
-    return art.get("export") or art.get("clips")
+    value = art.get("export") or art.get("clips")
+    if not value:
+        return None
+    return full_path(root, value) if root is not None else value
 
 
 def brief(state: dict, root: Path) -> str:
     done = [s for s in stages_for(state) if stage_done(state, s)]
     nxt = next_stage(state)
     art = state.get("artifacts", {})
+    src = state.get("source")
+    shown_src = src if isinstance(src, str) and is_url(src) else full_path(root, src)
+    final = final_output(state, root)
     lines = [
         "# HANDOFF",
         "",
-        f"project: {root}",
+        f"project: {full_path(root, '.')}",
         f"run: {state.get('run_id')} | job: {state.get('job')} | stage: {state.get('stage')} | device: {state.get('device')}",
-        f"source: {state.get('source')}",
+        f"source: {shown_src}",
         "",
         "## DONE",
         *(f"- {s}" for s in done),
         "",
-        *( [f"## FINAL\n{final_output(state)}"] if final_output(state) else [] ),
+        *( [f"## FINAL\n{final}"] if final else [] ),
         "## NOW",
         f"stage: {nxt}" if nxt else "all stages done — run check.py and report",
         f"NEXT: {stage_command(state, nxt) if nxt else 'python scripts/check.py --json'}",
         "",
         "## FILES TO READ",
-        *[f"- {k}: {v}" for k, v in sorted(art.items()) if k in (nxt or "", "plan", "intake", "probe")],
+        *[f"- {k}: {full_path(root, v)}" for k, v in sorted(art.items()) if k in (nxt or "", "plan", "intake", "probe")],
         "",
         "## RULES",
-        "- don't re-ask intake questions already in edit/decisions.md",
-        "- don't edit plan.json by hand; re-run plan.py",
+        f"- don't re-ask intake questions already in {full_path(root, 'edit/decisions.md')}",
+        f"- don't edit plan.json by hand; re-run {full_path(root, 'scripts/plan.py')}",
         "- 3 failures on one stage -> ask the user",
+        "- every path you report is the full absolute path on this machine",
     ]
     errs = state.get("errors") or []
     if errs:
@@ -379,15 +387,16 @@ def main(argv=None) -> int:
 
         if cmd == "init":
             state["job"] = args.job
-            state["source"] = args.source
+            shown_source = args.source if is_url(args.source) else full_path(root, args.source)
+            state["source"] = shown_source
             state["params"]["preset"] = args.preset
             state["params"]["profile"] = getattr(args, "profile", None)
             state["stages"] = {}
-            state["artifacts"] = {"ingest": args.source}
+            state["artifacts"] = {"ingest": shown_source}
             state["run_id"] = run_stamp(args.profile)
             state["errors"] = []
             save_state(root, state)
-            append_decision(root, f"init job={args.job} source={args.source} preset={args.preset or '-'}")
+            append_decision(root, f"init job={args.job} source={shown_source} preset={args.preset or '-'}")
             run.ok(output=str(edit_dir(root) / "state.json"),
                    artifacts=[str(edit_dir(root) / "state.json")],
                    next_cmd=stage_command(state, "ingest"))
@@ -414,7 +423,7 @@ def main(argv=None) -> int:
                 save_state(root, state)
             final, failure = do_run(state, root, args)
             nxt = next_stage(final)
-            rendered = final_output(final)
+            rendered = final_output(final, root)
             run.ok(output=str(edit_dir(root) / "state.json"),
                    artifacts=[rendered] if rendered else [],
                    next_cmd=stage_command(final, nxt) if nxt else None)
@@ -426,7 +435,7 @@ def main(argv=None) -> int:
         elif cmd == "status":
             done = [s for s in stages_for(state) if stage_done(state, s)]
             run.device = state.get("device") or run.device
-            final = final_output(state)
+            final = final_output(state, root)
             run.ok(output=f"{len(done)}/{len(stages_for(state))} stages",
                    artifacts=[str(edit_dir(root) / "state.json")] + ([final] if final else []),
                    next_cmd=stage_command(state, next_stage(state)) if next_stage(state) else None)
@@ -455,6 +464,7 @@ def main(argv=None) -> int:
                                       device=getattr(args, "device", None))
             final, failure = do_run(state, root, step)
             sb_path = (final.get("artifacts") or {}).get("storyboard")
+            sb_path = full_path(root, sb_path) if sb_path else sb_path
             run.ok(output=sb_path or str(edit_dir(root) / "state.json"),
                    artifacts=[sb_path] if sb_path else [],
                    next_cmd="python scripts/forge.py captions --json")
@@ -474,7 +484,7 @@ def main(argv=None) -> int:
             fails = [c for c in checks if c["status"] == "fail"]
             warns = [c for c in checks if c["status"] == "warn"]
             if not args.json:
-                print(f"video-vfx-editor doctor - project {root}")
+                print(f"video-vfx-editor doctor - project {full_path(root, '.')}")
                 print("-" * 92)
                 print(format_table(checks))
                 print("-" * 92)
@@ -531,7 +541,7 @@ def main(argv=None) -> int:
                         elif res.get("renamed"):
                             print(f"profile name '{res.get('requested_name')}' is taken; saved as: {res['name']}")
                         print(f"profile saved as: {res['name']}")
-                        print(f"profile: {res['profile']}")
+                        print(f"profile: {full_path(root, res['profile'])}")
 
         elif cmd == "profiles":
             from _profile import (format_profile_table, list_profiles,  # noqa: E402
@@ -576,6 +586,7 @@ def main(argv=None) -> int:
                                       device=getattr(args, "device", None))
             final, failure = do_run(state, root, step)
             review_path = (final.get("artifacts") or {}).get("captions")
+            review_path = full_path(root, review_path) if review_path else review_path
             run.ok(output=review_path or str(edit_dir(root) / "state.json"),
                    artifacts=[review_path] if review_path else [],
                    next_cmd="python scripts/forge.py render --json")
@@ -590,14 +601,14 @@ def main(argv=None) -> int:
         elif cmd == "render":
             from _storyboard import load_storyboard  # noqa: E402 - local helper
             sb_path = (state.get("artifacts") or {}).get("storyboard")
-            if not sb_path or not Path(sb_path).is_file():
+            if not sb_path or not Path(full_path(root, sb_path)).is_file():
                 raise InvalidInput("no storyboard yet",
                                    fix="run: python scripts/forge.py plan --json, check the storyboard, then render")
             load_storyboard(root, state, required=True)  # a bad row stops before any render
             step = argparse.Namespace(until=None, dry_run=getattr(args, "dry_run", False),
                                       device=getattr(args, "device", None))
             final, failure = do_run(state, root, step)
-            rendered = final_output(final)
+            rendered = final_output(final, root)
             nxt = next_stage(final)
             run.ok(output=str(edit_dir(root) / "state.json"),
                    artifacts=[rendered] if rendered else [],
@@ -650,7 +661,7 @@ def main(argv=None) -> int:
                     print("no locks to clear")
 
         elif cmd == "approve":
-            plan_path = Path(state.get("artifacts", {}).get("plan", ""))
+            plan_path = Path(full_path(root, state.get("artifacts", {}).get("plan", "")))
             plan = read_json(plan_path, {}) if plan_path.is_file() else {}
             cands = plan.get("candidates") or []
             if not cands:

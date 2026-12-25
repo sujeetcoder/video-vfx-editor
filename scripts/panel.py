@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _contract import InvalidInput, SkillError, add_common, log, mask_secrets  # noqa: E402
 from _robust import read_text_checked  # noqa: E402
-from _paths import ensure_edit, project_root, save_state  # noqa: E402
+from _paths import ensure_edit, full_path, project_root, save_state  # noqa: E402
 from _review import format_row as rv_format_row  # noqa: E402
 from _review import parse_review  # noqa: E402
 from _storyboard import (CARD_KINDS, format_row as sb_format_row,  # noqa: E402
@@ -91,8 +91,9 @@ def _invalidate_from(panel: "Panel", from_stage: str) -> list:
 def apply_storyboard_updates(panel: "Panel", updates: dict) -> dict:
     state = panel.state()
     art = state.get("artifacts") or {}
-    path = Path(art.get("storyboard") or "")
-    if not art.get("storyboard") or not path.is_file():
+    raw = art.get("storyboard")
+    path = Path(full_path(panel.root, raw)) if raw else None
+    if not path or not path.is_file():
         raise InvalidInput("no storyboard file yet",
                            fix="run: python scripts/forge.py plan --json  (or finish the analysis first)")
     text = read_text_checked(path, "storyboard file")
@@ -132,10 +133,10 @@ def apply_storyboard_updates(panel: "Panel", updates: dict) -> dict:
 def storyboard_rows(panel: "Panel") -> dict:
     state = panel.state()
     art = state.get("artifacts") or {}
-    path = Path(art.get("storyboard") or "")
-    out = {"path": str(path) if art.get("storyboard") else None, "exists": False,
-           "rows": [], "error": None}
-    if not art.get("storyboard") or not path.is_file():
+    raw = art.get("storyboard")
+    path = Path(full_path(panel.root, raw)) if raw else None
+    out = {"path": str(path) if path else None, "exists": False, "rows": [], "error": None}
+    if not path or not path.is_file():
         return out
     out["exists"] = True
     try:
@@ -177,8 +178,9 @@ def storyboard_rows(panel: "Panel") -> dict:
 def apply_caption_updates(panel: "Panel", updates: list) -> dict:
     state = panel.state()
     art = state.get("artifacts") or {}
-    path = Path(art.get("captions") or "")
-    if not art.get("captions") or not path.is_file():
+    raw = art.get("captions")
+    path = Path(full_path(panel.root, raw)) if raw else None
+    if not path or not path.is_file():
         raise InvalidInput("no caption review file yet",
                            fix="press Make captions first (python scripts/forge.py captions --json)")
     text = read_text_checked(path, "caption review file")
@@ -220,10 +222,10 @@ def apply_caption_updates(panel: "Panel", updates: list) -> dict:
 def caption_rows(panel: "Panel") -> dict:
     state = panel.state()
     art = state.get("artifacts") or {}
-    path = Path(art.get("captions") or "")
-    out = {"path": str(path) if art.get("captions") else None, "exists": False,
-           "rows": [], "error": None}
-    if not art.get("captions") or not path.is_file():
+    raw = art.get("captions")
+    path = Path(full_path(panel.root, raw)) if raw else None
+    out = {"path": str(path) if path else None, "exists": False, "rows": [], "error": None}
+    if not path or not path.is_file():
         return out
     out["exists"] = True
     try:
@@ -269,8 +271,10 @@ class Panel:
         art = self.state().get("artifacts") or {}
         for key in ("check", "export"):
             p = art.get(key)
-            if p and Path(p).is_file():
-                return str(p)
+            if p:
+                full = full_path(self.root, p)
+                if Path(full).is_file():
+                    return full
         return None
 
     def validate_ready(self) -> None:
@@ -352,7 +356,7 @@ class Panel:
                              "ended": time.time(), "failed_gates": failed, "warn_gates": warns,
                              "final_video": final if status == "ok" else None, "error": err})
 
-    def snapshot(self) -> dict:
+    def snapshot(self, base_url: str | None = None) -> dict:
         state = self.state()
         params = state.get("params") or {}
         with self._lock:
@@ -363,14 +367,16 @@ class Panel:
             if job.get("running") and job.get("started"):
                 job["elapsed_s"] = round(time.time() - float(job["started"]), 1)
         final = self.final_video()
+        base = (base_url or "").rstrip("/")
         return {
-            "project": str(self.root), "run_id": state.get("run_id"), "job_type": state.get("job"),
+            "project": full_path(self.root, "."), "run_id": state.get("run_id"),
+            "job_type": state.get("job"),
             "profile": params.get("profile"), "profiles": list_profiles(),
             "stage": state.get("stage"),
             "storyboard": storyboard_rows(self),
             "captions": caption_rows(self),
             "final_video": {"path": final, "exists": bool(final),
-                            "url": "/media/final" if final else None},
+                            "url": f"{base}/media/final" if final else None},
             "job": job,
         }
 
@@ -430,7 +436,8 @@ class Handler(BaseHTTPRequestHandler):
                 html = HTML_PATH.read_bytes()
                 self._send(200, html, "text/html; charset=utf-8")
             elif url.path == "/api/state":
-                self._json(200, self.panel.snapshot())
+                host = self.headers.get("Host") or f"127.0.0.1:{self.server.server_port}"
+                self._json(200, self.panel.snapshot(base_url=f"http://{host}"))
             elif url.path == "/media/final":
                 self._media(url)
             elif url.path == "/favicon.ico":

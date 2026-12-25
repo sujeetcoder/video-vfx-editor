@@ -344,7 +344,7 @@ def measure_reference(path, dry_run: bool = False) -> dict:
     """All measurements for one reference video, with honest confidence values."""
     import cv2
     import numpy as np
-    path = Path(path)
+    path = Path(path).expanduser().resolve()
     if not path.is_file():
         raise InvalidInput(f"reference video not found: {path}",
                            fix="pass a path to a video file: python scripts/forge.py learn <video> --name <profile>")
@@ -353,12 +353,12 @@ def measure_reference(path, dry_run: bool = False) -> dict:
         return {}
     duration = float(info["duration_s"])
     if duration <= 0:
-        raise InvalidInput(f"cannot read the duration of {path.name}",
+        raise InvalidInput(f"cannot read the duration of {path}",
                            fix="the file may be corrupt; pick another reference video")
     raw_cuts = detect_cuts(path, duration)
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
-        raise InvalidInput(f"cannot open {path.name} in the video reader",
+        raise InvalidInput(f"cannot open {path} in the video reader",
                            fix="pick a normal mp4/mov file")
     # keep a candidate only when the upper picture (not the caption band) changes
     # and shots stay at least 0.45 s apart: word-by-word captions must not count as cuts
@@ -449,7 +449,7 @@ def measure_reference(path, dry_run: bool = False) -> dict:
                         "lines": lines, "band": band})
     nsamp = len(samples)
     if nsamp == 0:
-        raise InvalidInput(f"no frames could be read from {path.name}", fix="pick another reference video")
+        raise InvalidInput(f"no frames could be read from {path}", fix="pick another reference video")
 
     # colour look
     sats = [s["saturation"] for s in samples]

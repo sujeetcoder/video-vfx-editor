@@ -275,10 +275,8 @@ def main(argv=None) -> int:
         plan = build_plan(root, path, words, wordlist_file, work)
         plan["source"] = str(path)
         plan["transcript"] = str(words_path)
-        try:
-            shown = wordlist_file.relative_to(root).as_posix()
-        except ValueError:
-            shown = str(wordlist_file)
+        from _paths import full_path
+        shown = full_path(root, wordlist_file)
         hits = plan["hits"]
         if hits:
             line = (f"bleep: {len(hits)} hit(s) against {len(wl)} words in {shown}: " +
