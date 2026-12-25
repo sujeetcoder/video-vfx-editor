@@ -20,7 +20,8 @@ from _paths import read_json
 
 ROW_FORMAT = "id | start | end | keep | kind | text"
 EXAMPLE = "card-1 | 00:00:00,600 | 00:00:03,400 | yes | lower-third | Your title here"
-CARD_KINDS = ("lower-third", "stat-callout", "end-card", "key-claim", "source-card")
+CARD_KINDS = ("lower-third", "stat-callout", "end-card", "key-claim", "source-card",
+              "stat-card", "phrase", "diagram", "icon")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _TIME_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})[,.](\d{3})$")
 

@@ -82,6 +82,16 @@ def test_caption_rect_stays_inside_the_safe_area():
     assert rect["x"] >= int(1920 * 0.06)
 
 
+def test_a_small_false_face_beside_a_real_face_is_dropped():
+    real = {"t": 61.04, "x": 510, "y": 30, "w": 456, "h": 456}
+    hand = {"t": 61.04, "x": 796, "y": 702, "w": 192, "h": 192}
+    two_real = {"t": 10.0, "x": 100, "y": 100, "w": 300, "h": 300}
+    two_real_b = {"t": 10.0, "x": 900, "y": 120, "w": 280, "h": 280}
+    kept = caption.filter_face_boxes([real, hand, two_real, two_real_b])
+    assert real in kept and two_real in kept and two_real_b in kept
+    assert hand not in kept
+
+
 def test_face_overlap_is_measured_in_pixels():
     band = {"x": 600, "y": 800, "w": 600, "h": 80}
     assert caption.rect_overlap(band, {"x": 610, "y": 790, "w": 100, "h": 100}) > 0

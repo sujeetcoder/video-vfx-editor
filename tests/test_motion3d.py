@@ -12,17 +12,20 @@ import _motion3d as m3d  # noqa: E402
 import check  # noqa: E402
 
 
-def test_pick_3d_keeps_lower_third_flat_and_caps_at_three():
+def test_pick_3d_keeps_lower_third_flat_and_all_scene_types_3d():
     cards = [
         {"type": "lower-third", "start": 0.2, "end": 3.0},
-        {"type": "key-claim", "start": 30.0, "end": 32.6},
-        {"type": "stat-callout", "start": 10.0, "end": 12.5},
+        {"type": "phrase", "start": 30.0, "end": 32.6},
+        {"type": "stat-card", "start": 10.0, "end": 12.5},
+        {"type": "diagram", "start": 14.0, "end": 17.0},
+        {"type": "icon", "start": 18.0, "end": 21.0},
+        {"type": "source-card", "start": 22.0, "end": 25.0},
         {"type": "end-card", "start": 70.0, "end": 72.7},
     ]
     flat, big = m3d.pick_3d(cards)
     assert [c["type"] for c in flat] == ["lower-third"]
-    assert [c["type"] for c in big] == ["key-claim", "stat-callout", "end-card"]
-    many = [{"type": "end-card", "start": i * 5.0, "end": i * 5.0 + 2} for i in range(5)]
+    assert [c["type"] for c in big] == ["phrase", "stat-card", "diagram", "icon", "source-card", "end-card"]
+    many = [{"type": "end-card", "start": i * 5.0, "end": i * 5.0 + 2} for i in range(m3d.MAX_3D + 2)]
     flat, big = m3d.pick_3d(many)
     assert len(big) == m3d.MAX_3D and len(flat) == 2
 

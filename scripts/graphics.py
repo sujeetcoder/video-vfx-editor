@@ -87,51 +87,66 @@ def main(argv=None) -> int:
         vf_parts, inputs = [], []
 
         if args.from_transcript:
-            from _motioncards import build_cards, cards_ass  # noqa: E402 - small, local
+            from _motioncards import cards_ass  # noqa: E402 - small, local
             from _storyboard import load_storyboard  # noqa: E402 - local helper
+            from _scenes import scene_plan, broll_summary  # noqa: E402 - scene picker
             art = state.get("artifacts") or {}
+            plan = read_json(art.get("plan"), {}) if art.get("plan") else {}
             sb_rows, sb_data = load_storyboard(root, state)
             three_off = False
+            picked = None
+            inserts, requested = broll_summary(state, plan)
             if sb_rows is not None:
-                # the approved storyboard names each card's text, times and keep flag
+                # the approved storyboard names each scene's text, times, layout and keep flag
                 meta = {c.get("id"): c for c in (sb_data.get("cards") or [])}
                 cards = []
+                log_rows = []
                 for r in sb_rows:
                     info = meta.get(r["id"])
                     if not info or not r["keep"]:
                         continue
-                    cards.append({"type": info.get("type") or r["kind"], "start": r["start"],
-                                  "end": r["end"], "text": r["text"],
-                                  "kicker": info.get("kicker") or "", "why": info.get("why") or ""})
+                    card = dict(info)
+                    card.update({"type": info.get("type") or r["kind"], "start": r["start"],
+                                 "end": r["end"], "text": r["text"],
+                                 "kicker": info.get("kicker") or "",
+                                 "why": info.get("why") or info.get("reason") or ""})
+                    if not card.get("placement"):
+                        card["placement"] = "full" if card["type"] in ("stat-card", "end-card") else "inset"
+                    cards.append(card)
+                    log_rows.append({"type": card["type"], "start": card["start"], "end": card["end"],
+                                     "placement": card["placement"], "sentence": card.get("sentence"),
+                                     "reason": card.get("reason") or card.get("why"),
+                                     "text": card["text"], "kicker": card["kicker"],
+                                     "detail": card.get("detail") or {}, "trace": card.get("trace")})
                 if not cards:
                     raise InvalidInput("the storyboard removed every motion card",
                                        fix="keep at least one card row (keep: yes) in the storyboard")
                 td_ids = {t.get("id") for t in (sb_data.get("three_d") or [])}
                 three_off = any(r["id"] in td_ids and not r["keep"] for r in sb_rows)
+                picked = {"log": sb_data.get("scene_log") or log_rows,
+                          "coverage_pct": sb_data.get("coverage_pct"),
+                          "coverage_limit_pct": sb_data.get("coverage_limit_pct", 20.0),
+                          "empty_broll_slots": sb_data.get("empty_broll_slots", 0),
+                          "empty_slot_required": sb_data.get("empty_slot_required", 1),
+                          "profile_limit_s": sb_data.get("profile_limit_s", 5.0),
+                          "broll_requested": sb_data.get("broll_requested", requested),
+                          "broll_found": sb_data.get("broll_found", len(inserts))}
             else:
                 asr_path = art.get("review") or art.get("asr")
                 transcript = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
                 if not transcript.get("words"):
                     raise InvalidInput("no transcript for the motion cards",
                                        fix="run scripts/asr.py on the cut first")
-                plan = read_json((state.get("artifacts") or {}).get("plan"), {}) or {}
-                kinds = list((plan.get("graphics") or {}).get("cards") or []) or None
-                if kinds and (state.get("artifacts") or {}).get("textbehind"):
-                    # the key claim is already a big text plate behind the presenter
-                    kinds = [k for k in kinds if k != "key-claim"] or None
-                # a source card needs a real source: the credit of the b-roll on screen
-                source = None
-                broll_art = (state.get("artifacts") or {}).get("broll")
-                broll_json = Path(broll_art).with_name("broll.json") if broll_art else None
-                if broll_json and broll_json.is_file():
-                    first = (read_json(broll_json, {}).get("inserts") or [None])[0]
-                    if first:
-                        source = (f"\u0938\u094d\u0930\u094b\u0924: {first.get('creator') or 'unknown'} / "
-                                  f"{first.get('provider')} \u2014 {first.get('license')}")
-                cards = build_cards(transcript, duration, args.title, kinds=kinds, source=source)
+                prof = (plan.get("profile") or {}).get("numbers") or {}
+                picked = scene_plan(transcript, duration, args.title, profile=prof, plan=plan,
+                                    broll_inserts=inserts, broll_requested=requested)
+                cards = picked["scenes"]
                 if not cards:
                     raise InvalidInput("the transcript named no beat for a card",
                                        fix="pass --title, or skip --from-transcript")
+                for card in cards:
+                    log(f"scene {card['type']} [{card['placement']}] {card['start']:.2f}-{card['end']:.2f}s: "
+                        f"{card['reason']}")
             font = ("Noto Sans Devanagari"
                     if any("\u0900" <= ch <= "\u097f" for ch in "".join(c["text"] for c in cards))
                     else "Inter")
@@ -146,13 +161,13 @@ def main(argv=None) -> int:
             if big and not args.dry_run and renderer(root):
                 frames_root = work / "motion3d"
                 for i, card in enumerate(big):
-                    card_dir = frames_root / f"{i + 1}-{card['type']}"
+                    card_dir = frames_root / f"{i + 1}-{card['type']}-{card.get('placement', 'inset')}"
                     try:
                         marker = render_card(root, card, card_dir, fonts=fonts_dir(root),
                                              width=width, height=height, fps=30)
                         three_d.append({"card": card, "frames_dir": str(card_dir), "marker": marker})
-                        log(f"motion3d: rendered {card['type']} in {marker.get('render_ms')} ms, "
-                            f"{marker.get('frames')} frames")
+                        log(f"motion3d: rendered {card['type']} [{card.get('placement', 'inset')}] "
+                            f"in {marker.get('render_ms')} ms, {marker.get('frames')} frames")
                     except Exception as exc:  # noqa: BLE001 - a failed render keeps the flat card
                         log(f"WARN motion3d: {card['type']} fell back to a flat card: {exc}")
                         flat.append(card)
@@ -167,21 +182,52 @@ def main(argv=None) -> int:
             card_ass.write_text(cards_ass(flat, width, height, font) if flat else "",
                                 encoding="utf-8", newline="\n")
             manifest = work / "graphics.json"
+            content_scenes = [c for c in cards if c.get("type") not in ("end-card", "lower-third")]
+            coverage_s = round(sum(float(c["end"]) - float(c["start"]) for c in cards), 2)
+            coverage_pct = round(coverage_s / duration * 100.0, 2) if duration else 0.0
+            limit_s = float(picked.get("profile_limit_s") or 5.0)
+            empty_slots = int(picked.get("empty_broll_slots") or 0)
+            need_scenes = max(int(picked.get("empty_slot_required") or 1),
+                              2 if empty_slots else 1)
             write_json(manifest, {
                 "cards": cards, "count": len(cards), "font": font,
                 "width": width, "height": height, "duration": duration,
                 "ass": str(card_ass) if flat else None, "source": str(path),
                 "driven_by": "asr transcript",
                 "flat_cards": [c["type"] for c in flat],
-                "cards_3d": [{"type": d["card"]["type"], "scene": d["card"]["type"],
+                "scenes": picked.get("log") or [],
+                "content_scene_count": len(content_scenes),
+                "required_scene_count": need_scenes,
+                "coverage_s": coverage_s, "coverage_pct": coverage_pct,
+                "coverage_limit_pct": float(picked.get("coverage_limit_pct") or 20.0),
+                "profile_limit_s": limit_s,
+                "empty_broll_slots": empty_slots,
+                "broll_requested": int(picked.get("broll_requested") or 0),
+                "broll_found": int(picked.get("broll_found") or 0),
+                "cards_3d": [{"type": d["card"]["type"],
+                              "scene": d["marker"].get("scene") or d["card"].get("scene") or d["card"]["type"],
+                              "placement": d["card"].get("placement"),
+                              "layout": d["marker"].get("layout"),
                               "start": d["card"]["start"], "end": d["card"]["end"],
+                              "duration": round(float(d["card"]["end"]) - float(d["card"]["start"]), 2),
+                              "text": d["card"].get("text") or "",
+                              "kicker": d["card"].get("kicker") or "",
+                              "sentence": d["card"].get("sentence") or "",
+                              "sentence_s": d["card"].get("sentence_s"),
+                              "sentence_e": d["card"].get("sentence_e"),
+                              "word_range": d["card"].get("word_range"),
+                              "trace": d["card"].get("trace") or {},
+                              "detail": d["card"].get("detail") or {},
+                              "reason": d["card"].get("reason") or d["card"].get("why") or "",
                               "marker": d["marker"].get("marker"),
                               "frames_dir": d["frames_dir"], "frames": d["marker"].get("frames"),
                               "fps": d["marker"].get("fps"),
                               "width": d["marker"].get("width"), "height": d["marker"].get("height"),
                               "engine": d["marker"].get("engine"),
                               "revision": d["marker"].get("revision"),
-                              "render_ms": d["marker"].get("render_ms")} for d in three_d],
+                              "render_ms": d["marker"].get("render_ms"),
+                              "safe": d["marker"].get("safe"),
+                              "animation": d["marker"].get("animation")} for d in three_d],
                 "renderer": (f"three.js {three_d[0]['marker'].get('revision')}" if three_d
                              else "unavailable"),
                 "three_d_off": bool(sb_rows is not None and three_off),
@@ -203,14 +249,22 @@ def main(argv=None) -> int:
                 record_stage(root, state, "graphics", out_path, cards=len(cards),
                              manifest=str(manifest))
             durations = [round(c["end"] - c["start"], 2) for c in cards]
-            run.add_check("motion_cards", "pass" if 1 <= len(cards) <= 3 else "fail", len(cards),
-                          "1 to 3 cards")
-            run.add_check("motion_length", "pass" if all(1.4 <= d <= 3.1 for d in durations)
-                          else "fail", durations, "each 1.5-3 s")
-            run.add_check("motion_3d", "pass" if three_d else "warn",
+            traced = all(bool(c.get("sentence")) and bool(c.get("trace")) for c in cards)
+            run.add_check("motion_scene_count",
+                          "pass" if len(content_scenes) >= need_scenes else "fail",
+                          {"content": len(content_scenes), "required": need_scenes,
+                           "empty_broll_slots": empty_slots},
+                          ">= 2 content scenes when b-roll slots stayed empty")
+            run.add_check("motion_length", "pass" if all(3.0 - 1e-6 <= d <= limit_s + 1e-6 for d in durations)
+                          else "fail", durations, f"each 3-5 s and <= profile limit {limit_s:g} s")
+            run.add_check("motion_coverage", "pass" if coverage_pct <= 20.0 + 1e-6 else "fail",
+                          coverage_pct, "<= 20% of the video")
+            run.add_check("motion_traced", "pass" if traced else "fail", len(cards),
+                          "every graphic traced to a transcript sentence")
+            run.add_check("motion_3d", "pass" if len(three_d) == len(big) else "fail",
                           [f"{d['card']['type']} {d['marker'].get('render_ms')}ms" for d in three_d]
                           or "renderer not available, flat cards only",
-                          "each 3D card rendered locally with three.js")
+                          "each chosen scene rendered locally with three.js")
             run.ok(output=str(out_path), artifacts=[str(out_path), str(card_ass), str(manifest)],
                    next_cmd=f'python scripts/audio.py "{out_path}" --json')
             if not args.json:

@@ -29,5 +29,6 @@
   "bw_beats": 0.0,
   "silence_before_line": 0.0,
   "transition": "light-leak",
-  "min_silence": 0.34
+  "min_silence": 0.34,
+  "graphic_max_s": 5.0
 }

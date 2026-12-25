@@ -227,8 +227,10 @@ def report_gates(state: dict, duration: float) -> list:
             in_band = bool(dv) and all(AUDIBLE_DB[0] - 0.25 <= v <= AUDIBLE_DB[1] for v in dv)
             delivered_ok = bool(drows) and median_lift >= 0.05 and under and in_band
             out.append({"id": "sfx_delivered", "status": "pass" if delivered_ok else "fail",
-                        "value": {"rows": len(drows), "median_mean_lift_db": round(median_lift, 2),
-                                  "mean_lift_db": [round(float(r.get("lift_mean_db") or 0.0), 2) for r in drows],
+                        "value": {"rows": len(drows), "median_mean_lift_db": round(median_lift, 3),
+                                  "mean_lift_db": [round(float(r.get("lift_mean_db") or 0.0), 3) for r in drows],
+                                  "lift_window_s": sorted({r.get("lift_window_s") for r in drows if r.get("lift_window_s")}),
+                                  "voice_window_s": sorted({r.get("voice_window_s") for r in drows if r.get("voice_window_s")}),
                                   "sfx_vs_voice_db": [round(v, 2) for v in dv],
                                   "under_voice": under},
                         "target": "measured on the final mix: SFX adds mean energy (median >= 0.05 dB) and stays under voice",
@@ -495,25 +497,203 @@ def textbehind_gates(state: dict) -> list:
              "fix": None if ok else "check the matte and the text plate in textbehind.json"}]
 
 
+def _norm_sentence(text) -> str:
+    return " ".join(re.findall(r"[\w\u0900-\u097f]+", str(text or "").lower()))
+
+
+def _transcript_of(state: dict) -> dict:
+    art = state.get("artifacts") or {}
+    for key in ("review", "asr"):
+        p = art.get(key)
+        if p and Path(p).is_file():
+            return read_json(Path(p), {}) or {}
+    return {}
+
+
+def _marker_info(card: dict) -> tuple[dict, dict]:
+    """(marker file data, safe block) for a 3D card in the graphics manifest."""
+    marker = card.get("marker")
+    path = Path(marker) if marker else None
+    info = read_json(path, {}) if path and path.is_file() else {}
+    safe = info.get("safe") if isinstance(info.get("safe"), dict) else None
+    if safe is None and isinstance(card.get("safe"), dict):
+        safe = card["safe"]
+    return info, safe or {}
+
+
 def motion_gates(state: dict) -> list:
-    """Motion graphics: at most three, 1.5-3 s each, driven by the transcript."""
+    """Scene picker + three.js set gates: count, trace, limit, safe, band, hold."""
     stage = (state.get("stages") or {}).get("graphics") or {}
     manifest = stage.get("manifest")
     if not manifest or not Path(manifest).is_file():
         return [{"id": "motion_graphics", "status": "warn", "value": "none",
-                 "target": "1 to 3 cards", "fix": "run graphics.py --from-transcript"}]
+                 "target": "three.js scenes driven by the transcript",
+                 "fix": "run graphics.py --from-transcript"}]
     data = read_json(Path(manifest), {})
     cards = data.get("cards") or []
+    cards3 = data.get("cards_3d") or []
+    transcript = _transcript_of(state)
+    words = transcript.get("words") or []
+    segs = transcript.get("segments") or []
+    checks = []
+
+    contents = [c for c in cards if c.get("type") not in ("end-card", "lower-third")]
+    empty_slots = int(data.get("empty_broll_slots") or 0)
+    need = int(data.get("required_scene_count") or (2 if empty_slots else 1))
+    count_ok = len(contents) >= need
+    checks.append({"id": "motion_scene_count", "status": "pass" if count_ok else "fail",
+                   "value": {"content_scenes": len(contents), "required": need,
+                             "empty_broll_slots": empty_slots,
+                             "types": [c.get("type") for c in contents],
+                             "total_graphics": len(cards)},
+                   "target": ">= 2 content scenes when b-roll slots stayed empty",
+                   "fix": None if count_ok else "let the scene picker keep at least two content scenes"})
+
+    limit = float(data.get("profile_limit_s") or 5.0)
     durations = [round(float(c["end"]) - float(c["start"]), 2) for c in cards]
-    inside = all(1.4 <= d <= 3.1 for d in durations)
-    return [{"id": "motion_graphics", "status": "pass" if 1 <= len(cards) <= 3 else "fail",
-             "value": len(cards), "target": "1 to 3 cards",
-             "fix": None if 1 <= len(cards) <= 3 else "the transcript named too many beats"},
-            {"id": "motion_length", "status": "pass" if inside else "fail", "value": durations,
-             "target": "each 1.5-3 s", "fix": None if inside else "clamp the card length"},
-            {"id": "motion_from_transcript", "status": "pass" if data.get("driven_by") else "warn",
-             "value": data.get("driven_by") or "fixed times", "target": "asr transcript"},
-            motion3d_gate(data)]
+    inside = bool(durations) and all(3.0 - 1e-6 <= d <= limit + 1e-6 for d in durations)
+    checks.append({"id": "motion_length", "status": "pass" if inside else "fail",
+                   "value": {"durations": durations, "profile_limit_s": limit},
+                   "target": f"each graphic 3-5 s and <= profile limit {limit:g} s",
+                   "fix": None if inside else "clamp each scene to 3 s .. profile graphic_max_s"})
+
+    coverage = data.get("coverage_pct")
+    if coverage is None:
+        total_d = float(data.get("duration") or 0) or (max((float(c["end"]) for c in cards), default=0.0))
+        coverage = round(sum(durations) / total_d * 100.0, 2) if total_d else 0.0
+    cap_pct = float(data.get("coverage_limit_pct") or 20.0)
+    cov_ok = float(coverage) <= cap_pct + 1e-6
+    checks.append({"id": "motion_coverage", "status": "pass" if cov_ok else "fail",
+                   "value": round(float(coverage), 2), "target": f"<= {cap_pct:g}% of the video",
+                   "fix": None if cov_ok else "drop the lowest-priority scenes to stay under 20%"})
+
+    def trace_item(c: dict) -> tuple[bool, str]:
+        sent = _norm_sentence(c.get("sentence"))
+        if not sent:
+            return False, "no sentence"
+        matched = False
+        wr = c.get("word_range") or (c.get("trace") or {}).get("words")
+        if isinstance(wr, (list, tuple)) and len(wr) == 2 and words:
+            try:
+                lo, hi = int(wr[0]), int(wr[1])
+                if 0 <= lo <= hi < len(words):
+                    sl = _norm_sentence(" ".join(str(w.get("w", "")) for w in words[lo:hi + 1]))
+                    if sl and (sent == sl or sent in sl or sl in sent):
+                        matched = True
+            except (TypeError, ValueError):
+                pass
+        if not matched and segs:
+            for sg in segs:
+                sn = _norm_sentence(sg.get("text"))
+                if sn and (sent == sn or sent in sn or sn in sent):
+                    matched = True
+                    break
+        if not matched and words:
+            joined = _norm_sentence(" ".join(str(w.get("w", "")) for w in words))
+            matched = bool(sent and sent in joined)
+        overlap = True
+        if c.get("type") != "end-card":
+            ss, se = c.get("sentence_s"), c.get("sentence_e")
+            if ss is not None and se is not None:
+                try:
+                    overlap = (float(c["start"]) < float(se) + 0.25
+                               and float(c["end"]) > float(ss) - 0.25)
+                except (TypeError, ValueError):
+                    overlap = False
+        if not matched:
+            return False, "sentence not found in the transcript"
+        if not overlap:
+            return False, "scene time does not overlap its sentence"
+        return True, "ok"
+
+    traced = [{"type": c.get("type"), "sentence": str(c.get("sentence") or "")[:70],
+               "ok": trace_item(c)[0], "why": trace_item(c)[1]} for c in (cards3 or cards)]
+    trace_ok = bool(traced) and all(t["ok"] for t in traced)
+    checks.append({"id": "motion_traced", "status": "pass" if trace_ok else "fail",
+                   "value": traced,
+                   "target": "every motion item traced to a transcript sentence",
+                   "fix": None if trace_ok else "keep the picker's trace fields; edit text without dropping the sentence"})
+
+    safe_items = []
+    for c in cards3:
+        info, safe = _marker_info(c)
+        ok = bool(safe.get("visible") and safe.get("inside_safe"))
+        safe_items.append({"type": c.get("type"), "layout": c.get("layout") or info.get("layout"),
+                           "bbox": safe.get("bbox"), "visible": safe.get("visible"),
+                           "inside_safe": safe.get("inside_safe"), "ok": ok})
+    safe_ok = bool(safe_items) and all(i["ok"] for i in safe_items)
+    checks.append({"id": "motion_safe", "status": "pass" if safe_ok else ("warn" if not cards3 else "fail"),
+                   "value": safe_items, "target": "every scene's text and art inside the 6%/8% safe area",
+                   "fix": None if safe_ok else "scale or move the scene inside motion3d/render.mjs"})
+
+    cap_side = ((state.get("stages") or {}).get("caption") or {}).get("sidecar")
+    cap_lines = []
+    if cap_side and Path(cap_side).is_file():
+        cap_lines = read_json(Path(cap_side), {}).get("lines") or []
+    band_items, band_ok = [], True
+    for c in cards3:
+        info, safe = _marker_info(c)
+        layout = c.get("layout") or info.get("layout") or ("full" if c.get("placement") == "full" else "inset")
+        start, end = float(c["start"]), float(c["end"])
+        overlapping = [ln for ln in cap_lines
+                       if float(ln.get("start", 0)) < end - 0.02 and float(ln.get("end", 0)) > start + 0.02]
+        bbox = safe.get("bbox")
+        rect_hits = 0
+        if layout == "inset" and bbox and cap_lines:
+            for ln in cap_lines:
+                r = ln.get("rect") or {}
+                rx, ry, rw, rh = (float(r.get(k, 0)) for k in ("x", "y", "w", "h"))
+                ox = max(0.0, min(float(bbox[2]), rx + rw) - max(float(bbox[0]), rx))
+                oy = max(0.0, min(float(bbox[3]), ry + rh) - max(float(bbox[1]), ry))
+                if ox > 0 and oy > 0:
+                    rect_hits += 1
+        if layout == "full":
+            ok = len(overlapping) == 0
+            detail = {"type": c.get("type"), "layout": layout, "captions_under": len(overlapping),
+                      "ok": ok}
+        else:
+            above = bool(safe.get("above_caption_band"))
+            ok = above and rect_hits == 0
+            detail = {"type": c.get("type"), "layout": layout, "above_caption_band": above,
+                      "bbox": bbox, "caption_band_top": safe.get("caption_band_top"),
+                      "caption_rect_overlap": rect_hits, "ok": ok}
+        band_items.append(detail)
+        band_ok = band_ok and ok
+    if not cards3:
+        band_status = "warn"
+    elif not cap_lines:
+        # still require full-screen scenes to be recorded as cut and inset art above the band
+        band_ok = all(i["ok"] for i in band_items) and all(
+            (i.get("captions_under", 0) == 0) for i in band_items if i["layout"] == "full")
+        band_status = "pass" if band_ok else "fail"
+    else:
+        band_status = "pass" if band_ok else "fail"
+    checks.append({"id": "motion_caption_band", "status": band_status,
+                   "value": {"items": band_items, "captions_checked": len(cap_lines),
+                             "captions_cut": (read_json(Path(cap_side), {}).get("cards_cut", 0)
+                                              if cap_side and Path(cap_side).is_file() else None)},
+                   "target": "captions cut under full-screen scenes; inset panels stay above the caption band",
+                   "fix": None if band_status == "pass" else "cut captions under full scenes or lift the inset panel"})
+
+    hold_items = []
+    for c in cards3:
+        info, _safe = _marker_info(c)
+        anim = info.get("animation") if isinstance(info.get("animation"), dict) else (c.get("animation") or {})
+        ent, ext = float(anim.get("entrance_s") or 0), float(anim.get("exit_s") or 0)
+        hold = float(anim.get("readable_hold_s") or 0)
+        ok = ent > 0 and ext > 0 and hold >= 1.8 - 1e-6
+        hold_items.append({"type": c.get("type"), "entrance_s": ent, "exit_s": ext,
+                           "readable_hold_s": hold, "ok": ok})
+    hold_ok = bool(hold_items) and all(i["ok"] for i in hold_items)
+    checks.append({"id": "motion_readable_hold", "status": "pass" if hold_ok else ("warn" if not cards3 else "fail"),
+                   "value": hold_items,
+                   "target": "entrance, readable hold >= 1.8 s, clean exit",
+                   "fix": None if hold_ok else "lengthen the scene or shorten entrance/exit"})
+
+    checks.append({"id": "motion_from_transcript", "status": "pass" if data.get("driven_by") else "warn",
+                   "value": data.get("driven_by") or "fixed times", "target": "asr transcript"})
+    checks.append(motion3d_gate(data))
+    return checks
 
 
 def motion3d_gate(data: dict) -> dict:
@@ -536,11 +716,21 @@ def motion3d_gate(data: dict) -> dict:
         rendered = bool(info) and str(info.get("engine", "")).startswith("three.js")             and info.get("scene") == card.get("scene") and int(info.get("frames") or 0) > 0
         w, h = int(info.get("width") or 1920), int(info.get("height") or 1080)
         safe = {"top": int(h * 0.08), "bottom": int(h * 0.08), "side": int(w * 0.06)}
-        png = frame_path(Path(card.get("frames_dir") or ""), info) if rendered else None
-        stats = frame_stats(png, safe) if png else {"ok": False, "reason": "no frame"}
+        m_safe = info.get("safe") if isinstance(info.get("safe"), dict) else None
+        if rendered and m_safe and "visible" in m_safe:
+            stats = {"ok": bool(m_safe.get("visible") and m_safe.get("inside_safe")),
+                     "visible": m_safe.get("visible"), "inside_safe": m_safe.get("inside_safe"),
+                     "alpha_px": m_safe.get("alpha_px"), "coverage": m_safe.get("coverage"),
+                     "bbox": m_safe.get("bbox"),
+                     "reason": None if (m_safe.get("visible") and m_safe.get("inside_safe")) else
+                     ("blank foreground" if not m_safe.get("visible") else "foreground outside the safe area")}
+        else:
+            png = frame_path(Path(card.get("frames_dir") or ""), info) if rendered else None
+            stats = frame_stats(png, safe) if png else {"ok": False, "reason": "no frame"}
         good = bool(rendered and stats.get("ok"))
         ok = ok and good
         items.append({"type": card.get("type"), "scene": info.get("scene") if info else None,
+                      "layout": info.get("layout") if info else None,
                       "frames": info.get("frames"), "render_ms": info.get("render_ms"),
                       "alpha_px": stats.get("alpha_px"), "coverage": stats.get("coverage"),
                       "visible": stats.get("visible"), "inside_safe": stats.get("inside_safe"),

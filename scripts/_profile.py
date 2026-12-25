@@ -15,8 +15,9 @@ from _paths import read_json
 PROFILE_DIR = Path(__file__).resolve().parent.parent / "styles" / "profiles"
 KEYS = ("name", "cut_rhythm", "shot_len", "push_in", "punch_in", "caption_preset",
         "caption_words_per_line", "colour_grade", "graphic_cards", "sfx_db", "music_db",
-        "hero_broll", "bw_beats", "silence_before_line", "transition",
-        "min_silence")
+        "hero_broll", "bw_beats", "silence_before_line", "transition", "min_silence")
+# optional newer numbers: old or learned profiles keep working with a safe default
+OPTIONAL_KEYS = {"graphic_max_s": 5.0}
 TYPES = ("tutorial", "documentary", "awareness", "motivational", "product", "news")
 KINDS = ("documentary", "awareness", "tutorial", "reel", "other")
 GRADES = ("none", "warm", "cool", "bw", "bw-beats")
@@ -41,6 +42,8 @@ def load_profile(name: str, folder: Path | None = None) -> dict:
         raise InvalidInput(f"profile {path.name} is missing {missing}",
                            fix="copy styles/profiles/tutorial.json and edit the numbers",
                            doc="styles/profiles/README.md")
+    for key, default in OPTIONAL_KEYS.items():
+        data.setdefault(key, default)
     if data["colour_grade"] not in GRADES:
         raise InvalidInput(f"profile {path.name} has colour_grade '{data['colour_grade']}'",
                            fix=f"choose one of {list(GRADES)}")
@@ -70,8 +73,10 @@ def apply_profile(plan: dict, profile: dict) -> dict:
     """Write every profile number into the plan fields the stages already read."""
     out = json.loads(json.dumps(plan))
     out["video_type"] = profile["name"]
-    out["profile"] = {"name": profile["name"], "file": profile.get("file"),
-                      "numbers": {k: profile[k] for k in KEYS if k != "name"}}
+    numbers = {k: profile[k] for k in KEYS if k != "name"}
+    for key, default in OPTIONAL_KEYS.items():
+        numbers[key] = profile.get(key, default)
+    out["profile"] = {"name": profile["name"], "file": profile.get("file"), "numbers": numbers}
     cut = out.setdefault("cut", {})
     cut["rhythm"] = float(profile["cut_rhythm"])
     cut["target_shot_len"] = [float(x) for x in profile["shot_len"]]
@@ -83,7 +88,8 @@ def apply_profile(plan: dict, profile: dict) -> dict:
     captions["style"] = profile["caption_preset"]
     captions["words_per_line"] = [int(x) for x in profile["caption_words_per_line"]]
     out["grade"] = {"mode": profile["colour_grade"], "beats": float(profile["bw_beats"])}
-    out["graphics"] = {"cards": list(profile["graphic_cards"])}
+    out["graphics"] = {"cards": list(profile["graphic_cards"]),
+                       "max_seconds": float(profile.get("graphic_max_s") or 5.0)}
     audio = out.setdefault("audio", {})
     audio["sfx_db"] = float(profile["sfx_db"])
     audio["music_db"] = float(profile["music_db"])

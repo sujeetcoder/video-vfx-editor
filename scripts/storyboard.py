@@ -21,7 +21,7 @@ from _contract import InvalidInput, add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, ffprobe_json, project_root, read_json, record_stage,  # noqa: E402
                     work_dir, write_json)
 from _storyboard import format_row, header  # noqa: E402
-from _motioncards import build_cards  # noqa: E402
+from _scenes import scene_plan  # noqa: E402
 from _motion3d import pick_3d  # noqa: E402
 from broll import analyze_picks  # noqa: E402
 
@@ -81,21 +81,29 @@ def main(argv=None) -> int:
             source = (f"\u0938\u094d\u0930\u094b\u0924: {first.get('creator') or 'unknown'} / "
                       f"{first.get('provider')} \u2014 {first.get('license')}")
 
-        # ---- motion cards and the 3D card choice --------------------------------
-        kinds = list((plan.get("graphics") or {}).get("cards") or []) or None
-        if kinds and state.get("job", "edit") == "edit":
-            # textbehind runs before graphics: the key claim is already a big plate
-            kinds = [k for k in kinds if k != "key-claim"] or None
-        cards = build_cards(transcript, duration, None, kinds=kinds, source=source)
+        # ---- scene picker: one three.js graphic per line that needs support ---
+        prof = (plan.get("profile") or {}).get("numbers") or {}
+        picked = scene_plan(transcript, duration, None, profile=prof, plan=plan,
+                            broll_inserts=inserts, broll_requested=count,
+                            source=source)
+        cards = picked["scenes"]
+        for card in cards:
+            log(f"scene {card['type']} [{card['placement']}] {card['start']:.2f}-{card['end']:.2f}s: "
+                f"{card['reason']} | sentence: {card['sentence'][:70]}")
         _, big = pick_3d(cards)
         card_ids = [f"card-{i + 1}" for i in range(len(cards))]
         big_ids = [card_ids[cards.index(c)] for c in big]
 
         job_txt = " ".join(str(x) for x in [state.get("run_id"), state.get("job") or "edit"] if x)
         rows, lines = [], header(job_txt)
-        data = {"schema": 1, "job": state.get("job"), "run_id": state.get("run_id"),
+        data = {"schema": 2, "job": state.get("job"), "run_id": state.get("run_id"),
                 "duration": round(duration, 3), "cards": [], "three_d": [], "broll": [],
-                "broll_requested": count,
+                "broll_requested": count, "broll_found": len(inserts),
+                "empty_broll_slots": picked["empty_broll_slots"],
+                "empty_slot_required": picked["empty_slot_required"],
+                "scene_log": picked["log"], "coverage_pct": picked["coverage_pct"],
+                "coverage_limit_pct": picked["coverage_limit_pct"],
+                "profile_limit_s": picked["profile_limit_s"],
                 "cuts": [], "transitions": [], "sfx": {}, "music": None}
 
         # captions style (from the profile)
@@ -123,9 +131,10 @@ def main(argv=None) -> int:
         lines.append("[motion cards]")
         if cards:
             for cid, card in zip(card_ids, cards):
-                data["cards"].append({"id": cid, "type": card.get("type"), "kicker": card.get("kicker") or "",
-                                      "why": card.get("why") or "", "start": card.get("start"),
-                                      "end": card.get("end"), "text": card.get("text") or ""})
+                data["cards"].append({**card, "id": cid,
+                                      "kicker": card.get("kicker") or "",
+                                      "why": card.get("why") or card.get("reason") or "",
+                                      "text": card.get("text") or ""})
                 rows.append((cid, format_row(cid, card.get("start"), card.get("end"), True,
                                              card.get("type") or "card", card.get("text") or "")))
                 lines.append(rows[-1][1])

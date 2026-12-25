@@ -1,0 +1,594 @@
+"""Pick the scenes that need a three.js graphic, and describe each one.
+
+The picker reads the transcript, the b-roll that really exists (or the slots that
+stayed empty), the stream length and the active profile. Every chosen scene is
+traced to one transcript sentence and carries the reason it was chosen.
+
+Scene types (each renders with its own three.js layout in motion3d/render.mjs):
+    stat-card     one number, count or percentage, shown big
+    phrase        a word or phrase that carries the main claim
+    diagram       a simple A -> B contrast or flow of steps
+    source-card   the credit of a b-roll inset on screen
+    icon          a symbol scene (alert, check, clock, shield, rupee, question)
+    end-card      the closing title card
+
+Placement is chosen per scene:
+    full   full-screen graphic beat; captions under it are cut in caption.py
+    inset  clean panel with the presenter still visible; never in the caption band
+"""
+from __future__ import annotations
+
+import re
+
+SCENE_TYPES = ("stat-card", "phrase", "diagram", "source-card", "icon")
+CARDS = SCENE_TYPES + ("end-card",)
+MIN_SCENE_S = 3.0
+MAX_SCENE_S = 5.0
+TARGET_SCENE_S = (3.2, 4.0)
+COVERAGE_MAX = 0.20
+MAX_CONTENT_SCENES = 5
+READABLE_HOLD_MIN = 1.8
+CAPTION_BAND_LANDSCAPE = 0.72
+CAPTION_BAND_PORTRAIT = 0.78
+
+DIGIT_RE = re.compile(r"(?<![A-Za-z0-9])([0-9]+(?:\.[0-9]+)?|[०-९]+)")
+COUNT_WORDS = ("दो", "तीन", "चार", "पाँच", "पांच", "छह", "छः", "सात", "आठ", "नौ", "दस",
+               "सौ", "हजार", "लाख", "करोड़", "प्रतिशत", "फीसदी")
+COUNT_VARIANTS = {"च्यार": "चार", "पाँचो": "पाँच"}
+COUNT_NOUNS = ("साल", "वर्ष", "वर्षों", "वर्सों", "बरस", "प्रतिशत", "फीसदी", "लोग", "लोगों",
+               "दिन", "घंटे", "मिनट", "रुपये", "रुपए", "करोड़", "लाख", "हजार", "बार", "कदम",
+               "विभाग", "नागरिक", "अकेला", "अकेले", "अकेली", "तरीके", "समस्या", "चीजें")
+NUMBER_WORDS = ("एक",) + COUNT_WORDS
+NUM_DIGITS = {"एक": "1", "दो": "2", "तीन": "3", "चार": "4", "पाँच": "5", "पांच": "5", "छह": "6",
+              "छः": "6", "सात": "7", "आठ": "8", "नौ": "9", "दस": "10", "सौ": "100",
+              "हजार": "1000", "लाख": "100000", "करोड़": "10000000"}
+CONTRAST_WORDS = ("नहीं", "बल्कि", "लेकिन", "मगर", "जब", "तब", "पहले", "बाद", "जितना",
+                  "उतना", "कम", "ज्यादा", "सिर्फ", "अलग", "बदल", "से", "तक")
+CLAIM_WORDS = ("है", "हैं", "चाहिए", "जरूरी", "सच", "बात", "मतलब", "असली", "सबसे",
+               "बड़ा", "बड़ी", "कुल", "नतीजा", "इसलिए", "सवाल", "जवाब", "सिस्टम")
+ICON_KICKER = {"alert": "ध्यान दें", "check": "समाधान", "clock": "समय", "shield": "सुरक्षा",
+               "rupee": "पैसा", "question": "सवाल"}
+ICON_WORDS = (
+    ("alert", ("भ्रष्टाचार", "खतरा", "गलत", "समस्या", "नुकसान", "डर", "संकट", "अपराध",
+               "झूठ", "गिरावट", "रुक", "बंद")),
+    ("check", ("सही", "समाधान", "सफल", "बदलाव", "फायदा", "मदद", "सुरक्षित", "साफ",
+               "न्याय", "जीत", "आसान", "बेहतर")),
+    ("clock", ("समय", "वक्त", "साल", "देर", "जल्दी", "रोज", "घंटा", "दिन", "सदी")),
+    ("shield", ("सिस्टम", "नियम", "कानून", "सुरक्षा", "अधिकार", "शक्ति", "सरकार",
+                "देश", "जिम्मेदारी")),
+    ("rupee", ("पैसा", "पैसे", "रुपये", "रुपया", "खर्च", "महंगा", "कमाई", "बजट", "टैक्स")),
+)
+PUNCT = " \t\n\r।.!?,;:\"'“”‘’()[]{}—–-"
+
+
+def clean(text: str) -> str:
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    return text.rstrip(" ,।.!?;:")
+
+
+def norm(text: str) -> str:
+    return " ".join(tok.lower().strip(PUNCT) for tok in re.split(r"\s+", str(text or ""))
+                    if tok.strip(PUNCT))
+
+
+def _num_token(text: str) -> tuple[str | None, int]:
+    """(token, score): digits beat count words; 'एक' is a weak last resort.
+
+    A bare 'चार' inside 'भ्रष्ट चार' is not the number four: a count word
+    needs a counter next to it (साल, वर्षों, प्रतिशत, लोग, ...).
+    """
+    hit = DIGIT_RE.search(text)
+    if hit:
+        return hit.group(1), 3
+    tokens = [t.strip(PUNCT) for t in re.split(r"\s+", str(text or "")) if t.strip(PUNCT)]
+    for i, tok in enumerate(tokens):
+        word = COUNT_VARIANTS.get(tok, tok)
+        if word not in COUNT_WORDS:
+            continue
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        prev = tokens[i - 1] if i > 0 else ""
+        if (word in ("प्रतिशत", "फीसदी", "सौ", "हजार", "लाख", "करोड़")
+                or nxt in COUNT_NOUNS or prev in COUNT_NOUNS):
+            return word, 2
+    for tok in tokens:
+        if tok == "एक":
+            return "एक", 1
+    return None, 0
+
+
+def sentence_units(transcript: dict) -> list[dict]:
+    """One unit per ASR segment, or per sentence from words when segments are absent."""
+    segments = transcript.get("segments") or []
+    words = transcript.get("words") or []
+    units = []
+    if not words and segments:
+        for si, seg in enumerate(segments):
+            s = float(seg.get("s", seg.get("start", 0)) or 0)
+            e = float(seg.get("e", seg.get("end", s + 0.5)) or s + 0.5)
+            text = clean(seg.get("text") or "")
+            if not text or e <= s:
+                continue
+            units.append({"index": len(units), "segment": si, "start": round(s, 3), "end": round(e, 3),
+                          "text": text, "word_range": None})
+        return units
+    # words: split on punctuation, a comma after a few words, a pause longer
+    # than 0.65 s, or a long unpunctuated stretch (max 14 words / 6 s)
+    cur, cur_idx, last_end = [], [], None
+
+    def flush():
+        nonlocal cur, cur_idx
+        if cur:
+            u = _unit_from_words(words, cur_idx, len(units))
+            if u:
+                units.append(u)
+        cur, cur_idx = [], []
+
+    for i, w in enumerate(words):
+        s = float(w.get("s", w.get("start", 0)) or 0)
+        e = float(w.get("e", w.get("end", s + 0.35)) or s + 0.35)
+        if cur and s - float(last_end) > 0.65:
+            flush()
+        cur.append(w)
+        cur_idx.append(i)
+        last_end = e
+        tok = str(w.get("w", "")).strip()
+        hard = bool(re.search(r"[।?!]+$", tok)) or (tok.endswith(".") and not re.match(r"^\d+\.$", tok))
+        soft = tok.endswith(",") and len(cur) >= 4
+        first_s = float(words[cur_idx[0]].get("s", words[cur_idx[0]].get("start", s)) or s)
+        long_unit = len(cur) >= 14 or (e - first_s) >= 6.0
+        if cur and ((hard and len(cur) >= 2) or soft or long_unit):
+            flush()
+    flush()
+    cleaned = [u for u in units if u and u["text"]]
+    merged = []
+    for u in cleaned:
+        if (merged and len(u["text"].split()) < 4 and u.get("word_range")
+                and merged[-1].get("word_range")
+                and u["word_range"][0] == merged[-1]["word_range"][1] + 1
+                and u["start"] - merged[-1]["end"] <= 0.9
+                and not re.search(r"[।.!?]$", merged[-1]["text"])
+                and len(merged[-1]["text"].split()) + len(u["text"].split()) <= 20):
+            lo, hi = merged[-1]["word_range"][0], u["word_range"][1]
+            nu = _unit_from_words(words, list(range(lo, hi + 1)), len(merged) - 1)
+            if nu:
+                merged[-1] = nu
+                continue
+        nu = dict(u)
+        nu["index"] = len(merged)
+        merged.append(nu)
+    return merged
+
+
+def _unit_from_words(words: list, idx: list[int], n: int) -> dict | None:
+    if not idx:
+        return None
+    s = float(words[idx[0]].get("s", words[idx[0]].get("start", 0)) or 0)
+    e = float(words[idx[-1]].get("e", words[idx[-1]].get("end", s + 0.4)) or s + 0.4)
+    text = clean(" ".join(str(words[i].get("w", "")) for i in idx))
+    if not text or e <= s:
+        return None
+    return {"index": n, "segment": idx[0], "start": round(s, 3), "end": round(e, 3),
+            "text": text, "word_range": [idx[0], idx[-1]]}
+
+
+def split_clauses(text: str) -> list[str]:
+    parts = re.split(r"[।.!?;,]+\s*|\s+(?:लेकिन|मगर|बल्कि|नहीं|परंतु|जबकि|और)\s+", clean(text))
+    return [clean(p) for p in parts if len(clean(p).split()) >= 1]
+
+
+def diagram_parts(text: str) -> dict:
+    """A -> B labels for a contrast or flow line, always two short phrases."""
+    raw = clean(text)
+    a = b = ""
+    for sep in ("बल्कि", "लेकिन", "मगर", "परंतु", "जबकि"):
+        if sep in raw:
+            a, b = raw.split(sep, 1)
+            break
+    if not a and "नहीं" in raw:
+        left, right = raw.split("नहीं", 1)
+        a = left
+        b = clean(re.sub(r"^(?:तो|भी|ही|है|था|थी|हैं|हो|रहा|रही|रह|गया|गई|गए|चुका|चुकी|सकता|सकती|जा|जाता|जाती)\s+", "",
+                   right.strip(" ,")))
+        b = clean(re.sub(r"^(?:तो|भी|ही|है|था|थी|हैं|हो|रहा|रही|रह|गया|गई|गए|चुका|चुकी)\s+", "", b))
+    if not a:
+        clauses = split_clauses(raw)
+        if len(clauses) >= 2:
+            a, b = clauses[0], clauses[-1]
+    if not a or not b:
+        ws = raw.split()
+        if len(ws) >= 4:
+            a, b = " ".join(ws[:len(ws) // 2]), " ".join(ws[len(ws) // 2:])
+        else:
+            a, b = raw, "आगे"
+
+    def short(x: str, keep_last: bool = False) -> str:
+        x = clean(re.sub(r"^(?:और|तो|भी|ही|सिर्फ|कि|अब|ये|यह)\s+", "", clean(x)))
+        ws = x.split()
+        if len(ws) > 4:
+            ws = ws[-4:] if keep_last else ws[:4]
+        return clean(" ".join(ws))[:26]
+
+    a, b = short(a, keep_last=True), short(b)
+    if norm(a) == norm(b):
+        b = "आगे" if norm(a) != norm("आगे") else "बदलाव"
+    return {"a": a, "b": b}
+
+
+def _diagram_ok(parts: dict) -> bool:
+    """A -> B is useful only when both sides carry meaning (not 'है' or 'जा सकती')."""
+    aux = {"है", "हैं", "था", "थी", "थे", "हो", "होता", "होती", "होते", "रह", "रहा", "रही",
+           "गया", "गई", "गए", "चुका", "चुकी", "सकता", "सकती", "सकते", "जा", "जाता", "जाती",
+           "जाते", "कर", "करता", "करती", "करते", "आगे", "बदलाव"}
+    for key in ("a", "b"):
+        toks = [t.strip(PUNCT) for t in re.split(r"\s+", str(parts.get(key) or "")) if t.strip(PUNCT)]
+        content = [t for t in toks if t not in aux]
+        if not content or len("".join(content)) < 3:
+            return False
+    return True
+
+
+def _claim_score(unit: dict) -> float:
+    """Pick the main claim among transcript sentences; garbled long tokens score less."""
+    tokens = [t.strip(PUNCT) for t in re.split(r"\s+", unit.get("text") or "") if t.strip(PUNCT)]
+    if not tokens:
+        return 0.0
+    claim = sum(1 for t in tokens if t in CLAIM_WORDS)
+    contrast = sum(1 for t in tokens if t in CONTRAST_WORDS)
+    strong = sum(1 for t in tokens if t in ("मेरा", "मैं", "हमें", "भारत", "आपको", "जनता",
+                                             "मिशन", "सच", "सिस्टम", "सविधान", "देश"))
+    garble = sum(1 for t in tokens if len(t) >= 11 or any(0x0E00 <= ord(c) <= 0x0E7F for c in t)
+                 or any(0x0600 <= ord(c) <= 0x06FF for c in t))
+    score = min(len(tokens), 14) + 2.0 * claim + 1.5 * contrast + 2.0 * strong - 3.0 * garble
+    if not tokens[-1].endswith(("।", ".", "?", "!")):
+        score -= 0.5
+    return score
+
+
+def icon_for(text: str) -> str:
+    t = str(text or "")
+    for name, keys in ICON_WORDS:
+        if any(k in t for k in keys):
+            return name
+    if "?" in t:
+        return "question"
+    return "question"
+
+
+def phrase_text(text: str, max_chars: int = 72) -> str:
+    raw = clean(text)
+    if len(raw) <= max_chars:
+        return raw
+    cut = raw[:max_chars].rsplit(" ", 1)[0]
+    return (cut or raw[:max_chars]).rstrip(" ,")
+
+
+def source_line(ins: dict) -> str:
+    creator = str(ins.get("creator") or "unknown").strip()
+    provider = str(ins.get("provider") or "local").strip()
+    lic = str(ins.get("license") or "unknown").strip()
+    return clean(f"स्रोत: {creator} / {provider} — {lic}")
+
+
+def _overlaps(a0: float, a1: float, b0: float, b1: float) -> float:
+    return max(0.0, min(a1, b1) - max(a0, b0))
+
+
+def _profile_limit(profile: dict | None, plan: dict | None) -> float:
+    limit = None
+    if profile:
+        limit = profile.get("graphic_max_s")
+    if limit is None and plan:
+        prof = plan.get("profile") or {}
+        nums = prof.get("numbers") if isinstance(prof.get("numbers"), dict) else prof
+        limit = (nums or {}).get("graphic_max_s") if isinstance(nums, dict) else None
+        if limit is None:
+            limit = (plan.get("graphics") or {}).get("max_seconds")
+        if limit is None:
+            limit = (plan.get("profile") or {}).get("graphic_max_s")
+    try:
+        return max(MIN_SCENE_S, min(MAX_SCENE_S, float(limit if limit is not None else 5.0)))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def scene_plan(transcript: dict, duration: float, title: str | None = None,
+               profile: dict | None = None, plan: dict | None = None,
+               broll_inserts: list | None = None, broll_requested: int = 0,
+               source: str | None = None) -> dict:
+    """Pick at most one graphic per sentence, logged with reason and sentence."""
+    from _motioncards import title_from_transcript
+
+    units = sentence_units(transcript)
+    inserts = [i for i in (broll_inserts or []) if isinstance(i, dict)]
+    duration = float(duration or 0.0)
+    limit = _profile_limit(profile, plan)
+    requested = int(broll_requested or 0)
+    empty_slots = max(0, requested - len(inserts)) if requested else (0 if inserts else 0)
+    budget = COVERAGE_MAX * duration if duration > 0 else 0.0
+    title_text = clean(title) or title_from_transcript(transcript)
+    end_dur = 3.0
+    has_end = bool(title_text) and duration > 8.0
+    end_start = round(max(0.0, duration - 3.25), 2) if has_end else None
+    end_end = round(min(duration - 0.25, end_start + end_dur), 2) if has_end else None
+    if has_end:
+        end_start = round(min(end_start, duration - 0.25 - 3.0), 2)
+        end_end = round(min(duration - 0.25, end_start + 3.0), 2)
+
+    # the cleanest line that carries the claim becomes the main claim
+    longest = max(units, key=_claim_score, default=None)
+    cands = []
+    for u in units:
+        text = u["text"]
+        tokens = [t.strip(PUNCT) for t in re.split(r"\s+", text) if t.strip(PUNCT)]
+        num, num_score = _num_token(text)
+        contrast = sum(1 for t in tokens if t in CONTRAST_WORDS)
+        claim_hits = sum(1 for t in tokens if t in CLAIM_WORDS)
+        covered = any(_overlaps(u["start"], u["end"], float(ins.get("start") or 0),
+                                float(ins.get("in", ins.get("start", 0)) or 0) + float(ins.get("dur") or 0)) > 0.2
+                      for ins in inserts)
+        if inserts and not covered:
+            # an insert with the same sentence text still counts as b-roll for this sentence
+            sn = norm(text)
+            for ins in inserts:
+                ins_text = norm(ins.get("sentence") or ins.get("text") or "")
+                if ins_text and (ins_text in sn or sn in ins_text):
+                    covered = True
+                    break
+        presenter_only = (not covered) and (not inserts or _presenter_gap(u, inserts) >= 6.0
+                                            or (u["end"] - u["start"]) >= 4.0)
+        empty_here = (empty_slots > 0 and not covered)
+        is_claim = bool(longest and u["index"] == longest["index"])
+        base = {
+            "start": round(max(0.2, u["start"] + 0.05), 2),
+            "sentence": text, "sentence_s": u["start"], "sentence_e": u["end"],
+            "word_range": u.get("word_range"), "unit": u["index"],
+            "covered": covered, "presenter_only": presenter_only,
+        }
+        looks = []
+        # number / count / percentage -> stat card
+        if num and num_score >= 2:
+            value = NUM_DIGITS.get(num, num)
+            looks.append(("stat-card", 130 + (8 if empty_here else 0),
+                          f"number/count '{num}' in the sentence; a big stat card makes it land",
+                          {"value": value, "raw": num, "kicker": "आँकड़ा", "label": phrase_text(text, 56)}))
+        elif num and num_score == 1 and (contrast >= 2 or is_claim or
+                                         any(t in tokens for t in ("अकेला", "अकेले", "अकेली", "सिर्फ"))):
+            looks.append(("stat-card", 84 + (8 if empty_here else 0),
+                          "the sentence counts one; a big stat card makes the count land",
+                          {"value": "1", "raw": num, "kicker": "एक बात", "label": phrase_text(text, 56)}))
+        # contrast / flow -> diagram
+        if contrast >= 2 or any(t in tokens for t in ("नहीं", "बल्कि", "लेकिन", "मगर", "परंतु", "जबकि")):
+            parts = diagram_parts(text)
+            if _diagram_ok(parts):
+                looks.append(("diagram", 100 + (12 if empty_here else 0) + (8 if is_claim else 0),
+                              "contrast/flow in the line can be shown as A -> B",
+                              {"a": parts["a"], "b": parts["b"], "kicker": "फ़र्क़"}))
+        # main claim or a presenter-only stretch -> phrase emphasis
+        if is_claim or claim_hits >= 2 or presenter_only:
+            why = ("main claim line: the sentence carries the point"
+                   if is_claim else
+                   ("long presenter-only stretch with no b-roll; a phrase beat gives the eye something"
+                    if presenter_only else "the line states the point with claim words"))
+            if empty_here:
+                why += "; the b-roll slot stayed empty"
+            looks.append(("phrase", (118 if is_claim else 74) + (12 if empty_here else 0) +
+                          (8 if presenter_only else 0), why,
+                          {"kicker": "मुख्य बात" if is_claim else "", "emphasis": True}))
+        # a symbol scene for a presenter-only stretch or an empty b-roll slot
+        if presenter_only or empty_here or (contrast >= 1 and num_score == 0):
+            icon = icon_for(text)
+            why = ("long presenter-only stretch with no b-roll; a symbol scene adds visual support"
+                   if presenter_only else
+                   ("no b-roll found for this sentence; an icon scene fills the gap"
+                    if empty_here else "the line names a concrete idea; a symbol scene shows it"))
+            looks.append(("icon", 88 + (12 if empty_here else 0) + (6 if presenter_only else 0),
+                          why, {"icon": icon, "kicker": ICON_KICKER.get(icon, "सवाल"),
+                                "emphasis": True}))
+        # fallback: every sentence can carry a phrase beat if it has enough words
+        if not looks or (len(tokens) >= 4 and max(x[1] for x in looks) < 60):
+            looks.append(("phrase", 58,
+                          "sentence with visual weight; a phrase beat keeps the screen alive",
+                          {"kicker": "", "emphasis": False}))
+        for typ, prio, why, detail in looks:
+            cands.append({**base, "type": typ, "priority": prio, "reason": why, "detail": detail})
+
+    # source card: credit for a b-roll that really exists, tied to the line it sits on
+    source_text = clean(source) if source else (source_line(inserts[0]) if inserts else "")
+    if source_text and inserts and units:
+        ins = inserts[0]
+        s0 = float(ins.get("start") or 0)
+        d0 = float(ins.get("dur") or 0)
+        target = max(units, key=lambda u: _overlaps(u["start"], u["end"], s0, s0 + max(d0, 0.1)))
+        cands.append({
+            "start": round(max(0.2, min(target["start"] + 0.05, duration - 3.3)), 2),
+            "sentence": target["text"], "sentence_s": target["start"], "sentence_e": target["end"],
+            "word_range": target.get("word_range"), "unit": target["index"],
+            "type": "source-card", "priority": 106,
+            "reason": "b-roll on screen: show its credit so the source is clear",
+            "detail": {"kicker": "स्रोत", "text": source_text, "credit": True},
+            "covered": True, "presenter_only": False,
+        })
+
+    # select: one look per sentence, distinct scene types when possible, inside the 20% cap
+    chosen, used_units, used_types = [], set(), set()
+    remaining_seconds = budget - ((end_end - end_start) if has_end else 0.0)
+    selected_total = 0.0
+    for cand in sorted(cands, key=lambda c: (-c["priority"], c["start"])):
+        if len(chosen) >= MAX_CONTENT_SCENES:
+            break
+        if cand["unit"] in used_units or cand["type"] in used_types:
+            continue
+        dur = cand["sentence_e"] - cand["sentence_s"]
+        want = min(limit, max(MIN_SCENE_S, min(3.35, dur + 0.22)))
+        start = cand["start"]
+        last_ok = (duration - (end_end - end_start + 0.35) if has_end else duration - 0.35)
+        room = remaining_seconds - selected_total
+        if want > room + 1e-6:
+            rounded = int((room + 1e-6) * 100) / 100.0
+            want = min(limit, rounded) if rounded >= MIN_SCENE_S - 1e-6 else 0.0
+            if want <= 0:
+                continue
+        end = start + want
+        if end > last_ok:
+            end = last_ok
+            start = max(0.2, end - want)
+        dur_out = round(min(limit, end - start), 2)
+        if dur_out < MIN_SCENE_S - 1e-6:
+            continue
+        start = round(start, 2)
+        end = round(start + dur_out, 2)
+        if any(start < c["end"] - 0.05 and c["start"] < end - 0.05 for c in chosen):
+            continue
+        item = {
+            "type": cand["type"], "scene": cand["type"],
+            "start": start, "end": end, "duration": dur_out,
+            "text": (cand["detail"].get("text") or cand["detail"].get("value") or
+                     phrase_text(cand["sentence"], 72 if cand["type"] == "phrase" else 54)),
+            "kicker": cand["detail"].get("kicker") or "",
+            "placement": "full" if cand["type"] in ("stat-card",) else "inset",
+            "placement_reason": "", "sentence": cand["sentence"],
+            "sentence_s": cand["sentence_s"], "sentence_e": cand["sentence_e"],
+            "word_range": cand["word_range"], "reason": cand["reason"],
+            "why": cand["reason"], "detail": dict(cand["detail"]),
+            "trace": {"words": cand["word_range"], "sentence": cand["sentence"],
+                      "start": cand["sentence_s"], "end": cand["sentence_e"]},
+            "broll_covered": bool(cand.get("covered")),
+        }
+        if item["type"] == "phrase" and cand["priority"] >= 90:
+            item["placement"] = "full"
+        item["placement_reason"] = ("full-screen beat hides the presenter for the strongest visual line"
+                                    if item["placement"] == "full" else
+                                    "inset panel keeps the presenter visible and stays above the caption band")
+        chosen.append(item)
+        used_units.add(cand["unit"])
+        used_types.add(cand["type"])
+        selected_total += dur_out
+
+    # keep the placements honest: use both when two or more content scenes are chosen
+    if len(chosen) >= 2 and all(c["placement"] == "full" for c in chosen):
+        c = max(chosen, key=lambda s: (s["type"] == "phrase", s["start"]))
+        c["placement"] = "inset"
+        c["placement_reason"] = "inset panel keeps the presenter visible and stays above the caption band"
+    if len(chosen) >= 2 and all(c["placement"] == "inset" for c in chosen):
+        c = max(chosen, key=lambda s: (s["type"] == "icon", s["start"]))
+        c["placement"] = "full"
+        c["placement_reason"] = "full-screen beat hides the presenter for the strongest visual line"
+
+    # closing title card, traced to the last spoken sentence
+    if has_end and title_text and units:
+        span = end_end - end_start
+        total = selected_total + span
+        if total <= budget + 1e-6 and not any(end_start < c["end"] and c["start"] < end_end for c in chosen):
+            last = units[-1]
+            chosen.append({
+                "type": "end-card", "scene": "end-card",
+                "start": round(end_start, 2), "end": round(end_end, 2),
+                "duration": round(span, 2), "text": title_text, "kicker": "धन्यवाद",
+                "placement": "full",
+                "placement_reason": "full-screen closing title card; captions under it are cut",
+                "sentence": last["text"], "sentence_s": last["start"], "sentence_e": last["end"],
+                "word_range": last.get("word_range"),
+                "reason": "closing card with the video title",
+                "why": "closing card with the video title", "detail": {},
+                "trace": {"words": last.get("word_range"), "sentence": last["text"],
+                          "start": last["start"], "end": last["end"]},
+                "broll_covered": False,
+            })
+
+    chosen.sort(key=lambda c: c["start"])
+    content = [c for c in chosen if c["type"] in SCENE_TYPES]
+    coverage = round(sum(c["end"] - c["start"] for c in chosen), 2)
+    log = [{"type": c["type"], "start": c["start"], "end": c["end"],
+            "placement": c["placement"], "sentence": c["sentence"],
+            "reason": c["reason"], "text": c["text"], "kicker": c["kicker"],
+            "detail": c["detail"], "trace": c["trace"]}
+           for c in chosen]
+    return {
+        "scenes": chosen, "log": log, "content_count": len(content),
+        "coverage_s": coverage,
+        "coverage_pct": round(coverage / duration * 100.0, 2) if duration else 0.0,
+        "coverage_limit_pct": round(COVERAGE_MAX * 100.0, 1),
+        "duration": round(duration, 3), "profile_limit_s": limit,
+        "broll_requested": requested, "broll_found": len(inserts),
+        "empty_broll_slots": int(empty_slots or (1 if requested and not inserts else 0)),
+        "empty_slot_required": 2 if (empty_slots or (requested and not inserts)) else 1,
+        "source": source_text or None,
+    }
+
+
+def _presenter_gap(unit: dict, inserts: list) -> float:
+    """Seconds from this sentence to the nearest b-roll insert (large when none)."""
+    if not inserts:
+        return 999.0
+    best = 999.0
+    for ins in inserts:
+        s0 = float(ins.get("start") or 0)
+        d0 = float(ins.get("dur") or 0)
+        e0 = s0 + max(d0, 0.1)
+        if _overlaps(unit["start"], unit["end"], s0, e0) > 0.0:
+            return 0.0
+        best = min(best, abs(unit["start"] - e0), abs(s0 - unit["end"]))
+    return best
+
+
+def caption_band_top(height: int, width: int | None = None) -> int:
+    frac = CAPTION_BAND_LANDSCAPE if (width is None or width >= height) else CAPTION_BAND_PORTRAIT
+    return int(round(height * frac))
+
+
+def hide_spans_from_cards(cards: list) -> list[tuple[float, float]]:
+    """Span list where captions must be cut: full-screen scenes only.
+
+    Legacy cards without a placement keep the old rule (hide captions under cards).
+    """
+    spans = []
+    for c in cards or []:
+        placement = c.get("placement")
+        legacy = placement is None and c.get("type") in (
+            "lower-third", "stat-callout", "source-card", "key-claim", "end-card")
+        if placement == "full" or legacy:
+            spans.append((float(c["start"]), float(c["end"])))
+    return spans
+
+
+def caption_hide_spans(root, state: dict, transcript: dict, duration: float, plan: dict) -> list[tuple[float, float]]:
+    """Work out full-screen spans for caption.py, storyboard first then the picker."""
+    from _storyboard import load_storyboard
+    rows, data = load_storyboard(root, state)
+    if rows is not None and data:
+        meta = {c.get("id"): c for c in (data.get("cards") or [])}
+        cards = []
+        for r in rows:
+            if not r.get("keep"):
+                continue
+            info = meta.get(r["id"]) or {}
+            placement = info.get("placement")
+            if placement is None and r.get("kind") in ("stat-card", "phrase", "diagram", "source-card", "icon"):
+                placement = "inset"
+            cards.append({"type": info.get("type") or r.get("kind"), "start": r["start"],
+                          "end": r["end"], "placement": placement})
+        return hide_spans_from_cards(cards)
+    inserts, requested = broll_summary(state, plan)
+    picked = scene_plan(transcript, duration, plan=plan, broll_inserts=inserts,
+                        broll_requested=requested)
+    return hide_spans_from_cards(picked["scenes"])
+
+
+def broll_summary(state: dict, plan: dict) -> tuple[list, int]:
+    """(inserts, requested) from the broll artifact/manifest and the plan."""
+    art = (state.get("artifacts") or {}).get("broll")
+    inserts = []
+    if art:
+        from _paths import read_json
+        from pathlib import Path
+        base = Path(art)
+        cands = [base] if base.is_file() and base.suffix.lower() == ".json" else []
+        if base.is_dir():
+            cands.append(base / "broll.json")
+        cands += [base.with_name("broll.json"), base.with_suffix(".json")]
+        for cand in cands:
+            if cand.is_file():
+                inserts = read_json(cand, {}).get("inserts") or []
+                break
+    requested = int(((plan.get("broll") or {}).get("count")) or 0)
+    return inserts, requested

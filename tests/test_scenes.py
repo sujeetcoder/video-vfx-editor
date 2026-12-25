@@ -1,0 +1,244 @@
+"""Scene picker, three.js scene types, caption cutting and the new motion gates."""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import check  # noqa: E402
+from _scenes import (hide_spans_from_cards, scene_plan, sentence_units,  # noqa: E402
+                     CAPTION_BAND_LANDSCAPE)
+
+
+def _word_list(sentences):
+    """sentences: [(start_sec, [(word, dur), ...])] -> words with timings."""
+    words, out = [], []
+    for t0, toks in sentences:
+        t = t0
+        for w, d in toks:
+            words.append({"w": w, "s": round(t, 3), "e": round(t + d, 3)})
+            t += d
+        out.append((t0, t))
+    return {"words": words}, out
+
+
+def test_num_token_needs_count_context():
+    from _scenes import _num_token
+    assert _num_token("मैंने पिछले च्यार वर्सों से रिसर्च किया है") == ("चार", 2)
+    assert _num_token("ब्रषट चार खत्म कर सके") == (None, 0)
+    assert _num_token("भारत में 40 प्रतिशत भ्रष्टाचार है") == ("40", 3)
+
+
+def test_sentence_units_split_words_without_segments():
+    words = []
+    t = 0.0
+    for chunk, n in (("भारत में भ्रष्टाचार है।", 1.0), ("यह एक सिस्टम है।", 0.6)):
+        for w in chunk.split():
+            words.append({"w": w, "s": t, "e": t + 0.4})
+            t += 0.45
+        t += 1.0
+    tr = {"words": words, "segments": [{"s": 0.0, "e": t, "text": "भारत में भ्रष्टाचार है। यह एक सिस्टम है।"}]}
+    units = sentence_units(tr)
+    assert len(units) == 2
+    assert units[0]["text"].startswith("भारत")
+    assert units[0]["word_range"] == [0, 3]
+    assert units[1]["word_range"][0] == 4
+
+
+def _all_types_transcript():
+    seq = [
+        (0.5, [("भारत", .3), ("में", .2), ("40", .35), ("प्रतिशत", .4), ("भ्रष्टाचार", .4), ("है।", .25)]),
+        (4.0, [("यह", .2), ("सिर्फ", .3), ("आदत", .3), ("नहीं", .3), ("बल्कि", .3), ("सिस्टम", .35), ("है।", .25)]),
+        (8.0, [("मेरा", .3), ("मिशन", .35), ("है", .2), ("भारत", .3), ("के", .15), ("हर", .2), ("नागरिक", .35), ("तक", .2), ("जागरूकता", .45), ("पहुंचाना।", .4)]),
+        (12.5, [("समय", .35), ("पर", .2), ("बदलाव", .4), ("लाना", .35), ("हमारी", .35), ("जिम्मेदारी", .45), ("है।", .25)]),
+        (17.0, [("यह", .2), ("वीडियो", .35), ("सिर्फ", .3), ("शुरुआत", .4), ("है।", .25)]),
+        (70.0, [("अंत", .3), ("में", .2), ("यही", .3), ("सीख", .35), ("है।", .25)]),
+    ]
+    words, spans = _word_list(seq)
+    segments = []
+    i = 0
+    for text, (s, e) in zip(
+            ["भारत में 40 प्रतिशत भ्रष्टाचार है।", "यह सिर्फ आदत नहीं बल्कि सिस्टम है।",
+             "मेरा मिशन है भारत के हर नागरिक तक जागरूकता पहुंचाना।", "समय पर बदलाव लाना हमारी जिम्मेदारी है।",
+             "यह वीडियो सिर्फ शुरुआत है।", "अंत में यही सीख है।"], spans):
+        n = len(text.split())
+        segments.append({"s": s, "e": e, "text": text})
+        i += n
+    return {"words": words["words"], "segments": segments}
+
+
+def test_scene_plan_uses_every_scene_type_once_and_traces_every_item():
+    tr = _all_types_transcript()
+    inserts = [{"start": 17.0, "dur": 3.0, "in": 17.0, "creator": "Pixabay", "provider": "pixabay",
+                "license": "Pixabay Content License"}]
+    picked = scene_plan(tr, 93.84, title="भारत की बात", broll_inserts=inserts, broll_requested=1,
+                        plan={"profile": {"numbers": {"graphic_max_s": 5.0}}})
+    scenes = picked["scenes"]
+    types = [c["type"] for c in scenes]
+    assert set(types) == {"stat-card", "diagram", "icon", "phrase", "source-card", "end-card"}
+    assert types[-1] == "end-card"
+    assert [c["start"] for c in scenes] == sorted(c["start"] for c in scenes)
+    assert len({c["sentence"] for c in scenes if c["type"] != "end-card"}) >= 4
+    assert {c["placement"] for c in scenes} == {"full", "inset"}
+    assert picked["content_count"] == 5
+    assert picked["coverage_pct"] <= 20.0
+    assert scenes[0]["text"] == "40"
+    assert scenes[0]["detail"]["label"].startswith("भारत में 40")
+    assert scenes[1]["detail"]["a"] and scenes[1]["detail"]["b"]
+    for c in scenes:
+        assert c["reason"] and c["sentence"] and c["trace"]["sentence"] == c["sentence"]
+        assert 3.0 - 1e-6 <= c["end"] - c["start"] <= 5.0 + 1e-6
+        wr = c["word_range"]
+        assert wr and len(wr) == 2
+        slice_text = " ".join(w["w"] for w in tr["words"][wr[0]:wr[1] + 1])
+        assert c["sentence"].replace("।", "") in slice_text.replace("।", "")
+        if c["type"] != "end-card":
+            assert c["start"] < c["sentence_e"] + 0.3 and c["end"] > c["sentence_s"] - 0.3
+    # no overlap between chosen scenes
+    for a, b in zip(scenes, scenes[1:]):
+        assert a["end"] <= b["start"] + 0.01
+
+
+def test_scene_plan_empty_broll_slots_give_two_content_scenes_and_reason():
+    tr = {"words": [{"w": "भारत", "s": 0.4, "e": 0.9}, {"w": "में", "s": 1.0, "e": 1.2},
+                    {"w": "समस्या", "s": 1.3, "e": 1.7}, {"w": "है।", "s": 1.8, "e": 2.2},
+                    {"w": "समय", "s": 12.0, "e": 12.4}, {"w": "पर", "s": 12.5, "e": 12.7},
+                    {"w": "बदलाव", "s": 12.8, "e": 13.2}, {"w": "जरूरी", "s": 13.3, "e": 13.7},
+                    {"w": "है।", "s": 13.8, "e": 14.2}],
+          "segments": [{"s": 0.4, "e": 2.2, "text": "भारत में समस्या है।"},
+                       {"s": 12.0, "e": 14.2, "text": "समय पर बदलाव जरूरी है।"}]}
+    picked = scene_plan(tr, 60.0, broll_requested=3)
+    assert picked["content_count"] >= 2
+    assert picked["empty_broll_slots"] == 3
+    assert picked["coverage_pct"] <= 20.0
+    reasons = " ".join(c["reason"] for c in picked["scenes"])
+    assert "b-roll" in reasons or "slot" in reasons
+
+
+def test_caption_spans_cut_only_full_screen_scenes():
+    cards = [
+        {"type": "stat-card", "placement": "full", "start": 2.0, "end": 5.0},
+        {"type": "diagram", "placement": "inset", "start": 6.0, "end": 9.0},
+        {"type": "end-card", "placement": "full", "start": 70.0, "end": 73.0},
+        {"type": "lower-third", "start": 10.0, "end": 12.0},  # legacy row without placement
+    ]
+    assert hide_spans_from_cards(cards) == [(2.0, 5.0), (70.0, 73.0), (10.0, 12.0)]
+
+
+def _gate_state(tmp_path: Path):
+    edit = tmp_path / "edit"
+    work = edit / "work"
+    work.mkdir(parents=True)
+    words = [
+        {"w": "भारत", "s": 2.0, "e": 2.4}, {"w": "में", "s": 2.4, "e": 2.6},
+        {"w": "40", "s": 2.6, "e": 3.0}, {"w": "प्रतिशत", "s": 3.0, "e": 3.5},
+        {"w": "भ्रष्टाचार", "s": 3.5, "e": 4.1}, {"w": "है।", "s": 4.1, "e": 4.5},
+        {"w": "समय", "s": 10.0, "e": 10.4}, {"w": "पर", "s": 10.4, "e": 10.6},
+        {"w": "बदलाव", "s": 10.6, "e": 11.1}, {"w": "जरूरी", "s": 11.1, "e": 11.6},
+        {"w": "है।", "s": 11.6, "e": 12.0},
+        {"w": "अंत", "s": 26.0, "e": 26.4}, {"w": "में", "s": 26.4, "e": 26.6},
+        {"w": "सीख", "s": 26.6, "e": 27.0}, {"w": "है।", "s": 27.0, "e": 27.4},
+    ]
+    tr = {"words": words, "segments": [
+        {"s": 2.0, "e": 4.5, "text": "भारत में 40 प्रतिशत भ्रष्टाचार है।"},
+        {"s": 10.0, "e": 12.0, "text": "समय पर बदलाव जरूरी है।"},
+        {"s": 26.0, "e": 27.4, "text": "अंत में सीख है।"}]}
+    (work / "words.json").write_text(json.dumps(tr, ensure_ascii=False), encoding="utf-8")
+    markers = {}
+
+    def marker(name, scene, layout, bbox, above, hold=2.3):
+        p = work / f"{name}.json"
+        data = {
+            "scene": scene, "layout": layout, "engine": "three.js", "revision": "162",
+            "frames": 96, "fps": 30, "width": 1920, "height": 1080,
+            "render_ms": 500, "marker": str(p),
+            "safe": {"visible": True, "inside_safe": True, "above_caption_band": above,
+                     "bbox": bbox, "caption_band_top": 778, "alpha_px": 120000,
+                     "coverage": 0.06, "source": "foreground alpha at peak frame"},
+            "animation": {"entrance_s": 0.5, "exit_s": 0.28, "readable_hold_s": hold},
+        }
+        p.write_text(json.dumps(data), encoding="utf-8")
+        markers[name] = str(p)
+
+    marker("stat", "stat-card", "full", [400, 300, 1500, 760], False)
+    marker("diagram", "diagram", "inset", [500, 180, 1400, 700], True)
+    marker("end", "end-card", "full", [300, 280, 1600, 790], False)
+    cards = [
+        {"type": "stat-card", "scene": "stat-card", "placement": "full", "layout": "full",
+         "start": 2.0, "end": 5.3, "duration": 3.3, "sentence": "भारत में 40 प्रतिशत भ्रष्टाचार है।",
+         "sentence_s": 2.0, "sentence_e": 4.5, "word_range": [0, 5], "trace": {"words": [0, 5]}},
+        {"type": "diagram", "scene": "diagram", "placement": "inset", "layout": "inset",
+         "start": 10.0, "end": 13.2, "duration": 3.2, "sentence": "समय पर बदलाव जरूरी है।",
+         "sentence_s": 10.0, "sentence_e": 12.0, "word_range": [6, 10], "trace": {"words": [6, 10]}},
+        {"type": "end-card", "scene": "end-card", "placement": "full", "layout": "full",
+         "start": 25.5, "end": 28.5, "duration": 3.0, "sentence": "अंत में सीख है।",
+         "sentence_s": 26.0, "sentence_e": 27.4, "word_range": [11, 14], "trace": {"words": [11, 14]}},
+    ]
+    for c in cards:
+        key = {"stat-card": "stat", "end-card": "end"}.get(c["type"], c["type"])
+        c["marker"] = markers[key]
+        c["frames_dir"] = str(work)
+        c["safe"] = json.loads(Path(c["marker"]).read_text(encoding="utf-8"))["safe"]
+        c["animation"] = json.loads(Path(c["marker"]).read_text(encoding="utf-8"))["animation"]
+    manifest = work / "graphics.json"
+    manifest.write_text(json.dumps({
+        "cards": cards, "cards_3d": cards, "renderer": "three.js 162",
+        "count": 3, "duration": 50.0, "driven_by": "asr transcript",
+        "coverage_pct": 19.0, "coverage_limit_pct": 20.0,
+        "profile_limit_s": 5.0, "empty_broll_slots": 2, "required_scene_count": 2,
+        "content_scene_count": 2,
+    }, ensure_ascii=False), encoding="utf-8")
+    caption = work / "captions.json"
+    cap = {"cards_cut": 2, "lines": [
+        {"start": 0.5, "end": 1.9, "text": "पहले", "rect": {"x": 600, "y": 840, "w": 500, "h": 110}},
+        {"start": 6.0, "end": 7.5, "text": "दूसरा", "rect": {"x": 600, "y": 840, "w": 500, "h": 110}},
+        {"start": 20.0, "end": 21.5, "text": "बीच", "rect": {"x": 600, "y": 840, "w": 500, "h": 110}},
+    ]}
+    caption.write_text(json.dumps(cap, ensure_ascii=False), encoding="utf-8")
+    state = {
+        "artifacts": {"review": str(work / "words.json")},
+        "stages": {
+            "graphics": {"manifest": str(manifest)},
+            "caption": {"sidecar": str(caption)},
+        },
+    }
+    return state, manifest, marker, work
+
+
+def test_motion_gates_pass_with_full_and_inset_proofs(tmp_path):
+    state, _manifest, _marker, _work = _gate_state(tmp_path)
+    gates = {g["id"]: g for g in check.motion_gates(state)}
+    for gid in ("motion_scene_count", "motion_traced", "motion_length", "motion_safe",
+                "motion_caption_band", "motion_readable_hold", "motion_coverage", "motion_3d"):
+        assert gates[gid]["status"] == "pass", (gid, gates[gid])
+    assert gates["motion_scene_count"]["value"]["content_scenes"] == 2
+    assert gates["motion_length"]["value"]["profile_limit_s"] == 5.0
+
+
+def test_motion_gates_fail_untraced_long_band_and_short_hold(tmp_path):
+    state, manifest, marker, work = _gate_state(tmp_path)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    # inset panel dips into the caption band
+    marker("diagram", "diagram", "inset", [500, 180, 1400, 900], False)
+    # a full-screen scene with a caption still under it
+    cap = json.loads((work / "captions.json").read_text(encoding="utf-8"))
+    cap["lines"].append({"start": 3.0, "end": 3.6, "text": "गलत", "rect": {"x": 600, "y": 840, "w": 500, "h": 110}})
+    (work / "captions.json").write_text(json.dumps(cap, ensure_ascii=False), encoding="utf-8")
+    # untraced sentence, too long, short hold
+    data["cards"][0]["sentence"] = "यह वाक्य ट्रांसक्रिप्ट में नहीं है।"
+    data["cards_3d"][0]["sentence"] = "यह वाक्य ट्रांसक्रिप्ट में नहीं है।"
+    data["cards"][1]["end"] = 12.0 + 6.0
+    data["cards"][1]["duration"] = 6.0
+    data["cards_3d"][1]["end"] = 18.0
+    m = json.loads(Path(data["cards_3d"][1]["marker"]).read_text(encoding="utf-8"))
+    m["animation"]["readable_hold_s"] = 0.5
+    Path(data["cards_3d"][1]["marker"]).write_text(json.dumps(m), encoding="utf-8")
+    manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    gates = {g["id"]: g for g in check.motion_gates(state)}
+    assert gates["motion_traced"]["status"] == "fail"
+    assert gates["motion_length"]["status"] == "fail"
+    assert gates["motion_caption_band"]["status"] == "fail"
+    assert gates["motion_readable_hold"]["status"] == "fail"

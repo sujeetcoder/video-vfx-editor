@@ -15,9 +15,12 @@ from pathlib import Path
 
 from _paths import log
 
-# cards that earn a 3D render; a lower third stays a flat ASS card
-CARDS_3D = ("key-claim", "stat-callout", "source-card", "end-card")
-MAX_3D = 3
+# every scene type that has its own three.js layout (old profile names map too)
+CARDS_3D = ("stat-card", "phrase", "diagram", "source-card", "icon", "end-card",
+            "key-claim", "stat-callout")
+MAX_3D = 6
+SCENE_ALIAS = {"key-claim": "phrase", "stat-callout": "stat-card", "lower-third": "phrase"}
+SCENE_NAMES = ("stat-card", "phrase", "diagram", "source-card", "icon", "end-card")
 DEPS = ("three", "webgl-raub", "glfw-raub", "@napi-rs/canvas")
 RENDER_TIMEOUT = 600
 
@@ -64,10 +67,25 @@ def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
     if not paths:
         raise RuntimeError("3D renderer is not available")
     duration = round(max(0.5, float(card["end"]) - float(card["start"])), 3)
+    typ = str(card.get("scene") or card.get("type") or "phrase")
+    scene = SCENE_ALIAS.get(typ, typ)
+    if scene not in SCENE_NAMES:
+        scene = "phrase"
+    detail = card.get("detail") if isinstance(card.get("detail"), dict) else {}
+    layout = str(card.get("placement") or "")
+    if layout not in ("full", "inset"):
+        layout = "full" if scene in ("stat-card", "end-card") else "inset"
+    kicker = str(card.get("kicker") or detail.get("kicker") or "")
+    if scene == "end-card" and not kicker:
+        kicker = "धन्यवाद"
     cmd = [paths["node"], paths["script"],
-           "--scene", str(card.get("type") or "claim"),
-           "--text", str(card.get("text") or ""),
-           "--kicker", str(card.get("kicker") or ""),
+           "--scene", scene, "--layout", layout,
+           "--text", str(card.get("text") or detail.get("text") or ""),
+           "--kicker", kicker,
+           "--label", str(card.get("label") or detail.get("label") or ""),
+           "--a", str(detail.get("a") or card.get("a") or ""),
+           "--b", str(detail.get("b") or card.get("b") or ""),
+           "--icon", str(detail.get("icon") or card.get("icon") or "question"),
            "--duration", str(duration), "--fps", str(fps),
            "--width", str(width), "--height", str(height),
            "--out", str(out_dir), "--json"]

@@ -29,5 +29,6 @@
   "bw_beats": 0.0,
   "silence_before_line": 0.0,
   "transition": "mixed",
-  "min_silence": 0.45
+  "min_silence": 0.45,
+  "graphic_max_s": 5.0
 }

@@ -284,6 +284,23 @@ def face_boxes(path: Path, times: list, width: int, height: int) -> list:
     return out
 
 
+def filter_face_boxes(faces: list) -> list:
+    """Drop a small second box in the same frame when a much larger face is there.
+
+    Haar also fires on a raised hand or a hoodie print beside the presenter.
+    Those false boxes are much smaller than the real face in the same frame.
+    """
+    out = []
+    for f in faces:
+        t = float(f.get("t", 0))
+        same = [g for g in faces if abs(float(g.get("t", 0)) - t) < 0.05]
+        biggest = max((float(g.get("h", 0)) for g in same), default=0.0)
+        if float(f.get("h", 0)) < 0.6 * biggest:
+            continue
+        out.append(f)
+    return out
+
+
 def ass_style_has_box(text: str) -> bool:
     """True when an ASS style uses BorderStyle 4 (libass filled box behind text).
 
@@ -458,16 +475,23 @@ def main(argv=None) -> int:
         if not lines:
             raise InvalidInput("no caption lines produced", fix="check words.json has timings")
 
-        # A motion card brings its own text panel: hide caption lines that fall on
-        # a kept card so the card text and the caption never sit on top of each other.
+        # Full-screen graphics replace the caption band: hide caption lines that
+        # fall on a full-screen scene. Inset panels stay above the caption band and
+        # leave the captions visible.
         cards_cut = 0
+        motion_spans = []
         try:
-            from _storyboard import load_storyboard  # noqa: E402 - local helper
-            from _motioncards import ELIGIBLE as _CARD_KINDS  # noqa: E402
-            card_kinds = set(_CARD_KINDS) | {"key-claim", "source-card"}
-            sb_rows, _sb_data = load_storyboard(root, state)
-            spans = [(float(r["start"]), float(r["end"])) for r in (sb_rows or [])
-                     if r.get("keep") and r.get("kind") in card_kinds]
+            from _scenes import caption_hide_spans  # noqa: E402 - local helper
+            try:
+                from _paths import ffprobe_json as _probe
+                _info = _probe(path)
+                _duration = float((_info.get("format") or {}).get("duration") or 0)
+            except Exception:  # noqa: BLE001 - duration falls back to plan output
+                _duration = float((plan.get("source") or plan.get("output") or {}).get("duration") or 0)
+            if not _duration:
+                _duration = float((transcript.get("words") or [{}])[-1].get("e") or 0)
+            spans = caption_hide_spans(root, state, transcript, _duration, plan)
+            motion_spans = [[round(float(a), 3), round(float(b), 3)] for a, b in spans]
             if spans:
                 def _under_card(line) -> bool:
                     s, e = float(line[0].get("s", 0)), float(line[-1].get("e", 0))
@@ -478,9 +502,9 @@ def main(argv=None) -> int:
                 lines = [line for line in lines if not _under_card(line)]
                 cards_cut = before - len(lines)
                 if cards_cut:
-                    log(f"captions: {cards_cut} line(s) hidden under motion cards")
-        except Exception as exc:  # noqa: BLE001 - a card lookup must not stop the burn
-            log(f"WARN captions: could not read motion cards: {exc}")
+                    log(f"captions: {cards_cut} line(s) hidden under full-screen graphics")
+        except Exception as exc:  # noqa: BLE001 - a span lookup must not stop the burn
+            log(f"WARN captions: could not read graphic spans: {exc}")
 
         output_aspect = str((plan.get("output") or {}).get("aspect") or "16:9")
         portrait = output_aspect in ("9:16", "4:5") or height > width
@@ -490,6 +514,7 @@ def main(argv=None) -> int:
             path, [float(line[0].get("s", 0)) + 0.6 for line in lines[::3]], width, height)
         # a detector answers with small false boxes too; a real face is big
         faces = [f for f in faces if f["h"] >= height * 0.10 and f["w"] >= width * 0.05]
+        faces = filter_face_boxes(faces)
         # backing is kept in the preset schema for old plans, but captions never
         # draw a box or band: padding is always zero
         pad = 0
@@ -541,7 +566,8 @@ def main(argv=None) -> int:
                 "face_overlap_px": overlap_px, "outside_safe": len(outside),
                 "masked_words": masked_words,
                 "animated_lines": animated, "pop_ms": int(style.get("pop_ms") or 150),
-                "cards_cut": cards_cut, "no_box": True, "ass": str(ass),
+                "cards_cut": cards_cut, "motion_spans": motion_spans,
+                "no_box": True, "ass": str(ass),
                 "backing": "none", "backing_padding": 0,
                 "highlight": style["highlight"], "primary": style["primary"],
                 "lines": [{"start": float(line[0].get("s", 0)),
