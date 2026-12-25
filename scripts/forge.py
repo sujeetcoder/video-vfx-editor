@@ -272,6 +272,15 @@ def do_run(state: dict, root: Path, args):
     return state, failure
 
 
+def _interactive_ask(args):
+    """Ask in a real terminal and outside --json; None means use the safe default."""
+    if bool(getattr(args, "json", False)):
+        return None
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    return lambda question: input(question)
+
+
 def _split_args(text: str) -> list:
     import shlex
 
@@ -322,14 +331,27 @@ def main(argv=None) -> int:
     p_plan.add_argument("--kind", default=None,
                         help="video kind for --profile auto (documentary, awareness, tutorial, reel, other)")
     p_plan.add_argument("--topic", default=None, help="topic words for --profile auto")
-    p_learn = sub.add_parser("learn", help="learn a style profile from a reference video")
-    p_learn.add_argument("video", help="path to the reference video")
-    p_learn.add_argument("--name", required=True, help="new profile name (lowercase, e.g. my-reel)")
+    p_learn = sub.add_parser("learn", help="learn a style profile from a reference video or link")
+    p_learn.add_argument("video", nargs="?", help="path to a reference video or a link")
+    p_learn.add_argument("--name", default=None,
+                         help="profile name (lowercase, e.g. my-reel); asked in a terminal, "
+                              "else suggested from the source")
     p_learn.add_argument("--kind", default="other",
                          choices=["documentary", "awareness", "tutorial", "reel", "other"],
                          help="video kind saved with the profile (default: other)")
     p_learn.add_argument("--topic", default=None, help="topic words; default: measured from the file name")
-    p_learn.add_argument("--force", action="store_true", help="replace an existing learned profile")
+    p_learn.add_argument("--list", action="store_true", help="list every profile and exit")
+    p_learn.add_argument("--force", action="store_true",
+                         help="accepted for old scripts; existing profiles are never overwritten")
+    p_profiles = sub.add_parser("profiles", help="list, rename or remove style profiles")
+    p_profiles.add_argument("--list", action="store_true", help="list every profile (default)")
+    prof_action = p_profiles.add_mutually_exclusive_group()
+    prof_action.add_argument("--rename", nargs=2, metavar=("OLD", "NEW"), default=None,
+                             help="rename a learned profile (asks for yes first)")
+    prof_action.add_argument("--remove", metavar="NAME", default=None,
+                             help="remove a learned profile (asks for yes first)")
+    p_profiles.add_argument("--yes", action="store_true",
+                            help="answer yes to the confirmation prompt (for scripts)")
     p_caps = sub.add_parser("captions", help="run up to the caption review file, then stop")
     p_caps.add_argument("--profile", default=None, help="video type from styles/profiles")
     sub.add_parser("render", help="continue from the reviewed captions to the final video")
@@ -472,17 +494,74 @@ def main(argv=None) -> int:
 
         elif cmd == "learn":
             from learn import learn_video  # noqa: E402 - local helper
-            res = learn_video(root, args.video, args.name, args.kind, args.topic,
-                              force=getattr(args, "force", False),
-                              dry_run=getattr(args, "dry_run", False))
-            if args.dry_run:
-                run.ok(output=None, next_cmd=None)
-            else:
-                run.ok(output=res["profile"], artifacts=[res["profile"], res["summary"], res["meta"]],
-                       next_cmd=f"python scripts/forge.py plan --profile {res['name']} --json")
+            from _profile import format_profile_table, list_profiles  # noqa: E402
+            if getattr(args, "list", False):
+                entries = list_profiles()
+                run.ok(output=entries, next_cmd=None)
                 if not args.json:
-                    print(Path(res["summary"]).read_text(encoding="utf-8"))
-                    print(f"profile: {res['profile']}")
+                    print(format_profile_table(entries))
+            elif not getattr(args, "video", None):
+                raise InvalidInput("reference video or link is required",
+                                   fix="pass a video file or link, or run: python scripts/forge.py profiles --json")
+            else:
+                ask = _interactive_ask(args)
+                res = learn_video(root, args.video, args.name, args.kind, args.topic,
+                                  force=getattr(args, "force", False),
+                                  dry_run=getattr(args, "dry_run", False), ask=ask)
+                if args.dry_run:
+                    run.ok(output=None, next_cmd=None)
+                    if not args.json:
+                        print(f"would save profile as: {res['name']}")
+                else:
+                    checks = [{"id": "profile", "status": "pass", "value": res["name"],
+                               "target": "loads with --profile"}]
+                    if res.get("renamed"):
+                        checks.append({"id": "name_saved", "status": "pass", "value": res["name"],
+                                       "target": f"'{res.get('requested_name')}' was taken; saved a unique variant"})
+                    if res.get("replaced"):
+                        checks.append({"id": "replaced", "status": "pass", "value": res["name"],
+                                       "target": "same source profile replaced after confirmation"})
+                    run.ok(output=res["profile"], artifacts=[res["profile"], res["summary"], res["meta"]],
+                           next_cmd=f"python scripts/forge.py plan --profile {res['name']} --json",
+                           checks=checks)
+                    if not args.json:
+                        print(Path(res["summary"]).read_text(encoding="utf-8"))
+                        if res.get("replaced"):
+                            print(f"replaced profile: {res['name']}")
+                        elif res.get("renamed"):
+                            print(f"profile name '{res.get('requested_name')}' is taken; saved as: {res['name']}")
+                        print(f"profile saved as: {res['name']}")
+                        print(f"profile: {res['profile']}")
+
+        elif cmd == "profiles":
+            from _profile import (format_profile_table, list_profiles,  # noqa: E402
+                                  remove_learned_profile, rename_learned_profile)
+            if getattr(args, "rename", None):
+                old, new = args.rename
+                covered = rename_learned_profile(old, new, ask=_interactive_ask(args),
+                                                 yes=bool(getattr(args, "yes", False)))
+                run.ok(output=covered, next_cmd=None)
+                if not args.json:
+                    if covered.get("renamed"):
+                        print(f"renamed profile: {old} -> {covered['name']}")
+                    elif covered.get("cancelled"):
+                        print(f"rename cancelled: {old} stays as it is")
+                    else:
+                        print(f"profile '{old}' already has the name '{covered['name']}'")
+            elif getattr(args, "remove", None):
+                removed = remove_learned_profile(args.remove, ask=_interactive_ask(args),
+                                                 yes=bool(getattr(args, "yes", False)))
+                run.ok(output=removed, next_cmd=None)
+                if not args.json:
+                    if removed.get("removed"):
+                        print(f"removed profile: {removed['name']}")
+                    elif removed.get("cancelled"):
+                        print(f"remove cancelled: profile '{removed['name']}' stays")
+            else:
+                entries = list_profiles()
+                run.ok(output=entries, next_cmd=None)
+                if not args.json:
+                    print(format_profile_table(entries))
 
         elif cmd == "captions":
             profile_arg = getattr(args, "profile", None)

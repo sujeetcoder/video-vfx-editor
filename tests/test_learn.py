@@ -237,3 +237,253 @@ def test_learn_video_dry_run_and_missing_file(tmp_path):
     with pytest.raises(InvalidInput) as e2:
         learn_video(None, clip, "x-y", kind="cooking")
     assert "not known" in e2.value.detail
+
+
+# --------------------------------------------------------------------------
+# profile naming, source block and management
+# --------------------------------------------------------------------------
+def _fake_learn(monkeypatch, duration=30.0):
+    import learn as learn_mod
+    from _paths import sha1_file
+
+    calls = []
+
+    def fake_measure(path, dry_run=False):
+        calls.append(Path(path))
+        m = _empty_measure()
+        m["source"] = str(path)
+        m["file"] = Path(path).name
+        m["sha1"] = sha1_file(path)[:12]
+        m["duration_s"] = duration + len(calls)
+        return m
+
+    monkeypatch.setattr(learn_mod, "measure_reference", fake_measure)
+    return learn_mod, calls
+
+
+def test_suggest_profile_name_from_source_and_link():
+    assert _learn.suggest_profile_name("flag_news_2026.mp4") == "flag-news-2026"
+    assert _learn.suggest_profile_name("https://example.com/videos/flag_news_2026") == "flag-news-2026"
+    assert _learn.suggest_profile_name("Finance_Money_Reel_2024.mp4", kind="reel") == "finance-money-2024-reel"
+    long_name = _learn.suggest_profile_name("a" * 80 + ".mp4")
+    assert len(long_name) <= _profile.NAME_MAX and _profile.NAME_RE.match(long_name)
+    assert _profile.normalize_profile_name("  Flag News 2026! ") == "flag-news-2026"
+
+
+def test_learn_gives_unique_name_and_source_block(tmp_path, monkeypatch):
+    from _paths import sha1_file
+    learn_mod, calls = _fake_learn(monkeypatch)
+    clip = tmp_path / "flag_news_2026.mp4"
+    clip.write_bytes(b"fake reference bytes")
+    res = learn_mod.learn_video(None, clip, folder=tmp_path)
+    assert res["name"] == "flag-news-2026" and res["renamed"] is False
+    assert res["requested_name"] == "flag-news-2026" and res["same_source"] == []
+    prof = json.loads(Path(res["profile"]).read_text(encoding="utf-8"))
+    assert prof["name"] == "flag-news-2026"
+    src = prof["source"]
+    assert src["input"] == str(clip.resolve()) and src["path"] == str(clip.resolve())
+    assert src["hash"] == sha1_file(clip)[:12] and src["learned_at"]
+    meta = _profile.load_meta("flag-news-2026", tmp_path)
+    assert meta["source_block"]["hash"] == src["hash"] and meta["source_block"]["learned_at"] == src["learned_at"]
+    old_text = Path(res["profile"]).read_text(encoding="utf-8")
+    # same source again, no --name: new variant, old profile untouched
+    res2 = learn_mod.learn_video(None, clip, folder=tmp_path)
+    assert res2["name"] == "flag-news-2026-2" and res2["renamed"] is True
+    assert res2["same_source"] == ["flag-news-2026"]
+    assert Path(res["profile"]).read_text(encoding="utf-8") == old_text
+    # explicit name that is taken: variant reported, old untouched
+    res3 = learn_mod.learn_video(None, clip, name="flag-news-2026", folder=tmp_path)
+    assert res3["name"] == "flag-news-2026-3" and res3["renamed"] is True
+    assert len(calls) == 3
+
+
+def test_learn_name_collision_with_builtin_uses_variant_and_keeps_builtin(tmp_path, monkeypatch):
+    learn_mod, _calls = _fake_learn(monkeypatch)
+    builtin = tmp_path / "tutorial.json"
+    builtin.write_text('{"name": "tutorial"}\n', encoding="utf-8")
+    clip = tmp_path / "finance_tips.mp4"
+    clip.write_bytes(b"fake reference bytes")
+    res = learn_mod.learn_video(None, clip, name="Tutorial", folder=tmp_path, kind="reel")
+    assert res["name"] == "tutorial-2" and res["renamed"] is True
+    assert builtin.read_text(encoding="utf-8") == '{"name": "tutorial"}\n'
+    res2 = learn_mod.learn_video(None, clip, name="tutorial", folder=tmp_path, kind="reel")
+    assert res2["name"] == "tutorial-3"
+    assert builtin.read_text(encoding="utf-8") == '{"name": "tutorial"}\n'
+    # a direct write to a built-in name is refused too, even with force
+    with pytest.raises(InvalidInput) as e:
+        _learn.write_learned_profile(None, "tutorial", _empty_measure(), folder=tmp_path, force=True)
+    assert "built-in" in e.value.detail
+
+
+def test_learn_interactive_asks_name_lists_taken_names_and_empty_keeps_suggestion(tmp_path, monkeypatch):
+    learn_mod, _calls = _fake_learn(monkeypatch)
+    (tmp_path / "tutorial.json").write_text("{}", encoding="utf-8")
+    _learn.write_learned_profile(None, "old-style", _empty_measure(), folder=tmp_path)
+    clip = tmp_path / "flag_news_2026.mp4"
+    clip.write_bytes(b"fake reference bytes")
+    questions = []
+
+    def ask(question):
+        questions.append(question)
+        return ""
+
+    res = learn_mod.learn_video(None, clip, folder=tmp_path, ask=ask)
+    assert res["name"] == "flag-news-2026"
+    assert len(questions) == 1
+    assert "Profile name [flag-news-2026]" in questions[0]
+    assert "tutorial" in questions[0] and "old-style" in questions[0]
+    # a typed human name is cleaned to lowercase dashes
+    other = tmp_path / "other_reference.mp4"
+    other.write_bytes(b"another reference")
+    answers = iter(["My New Look!"])
+    res2 = learn_mod.learn_video(None, other, folder=tmp_path, ask=lambda q: next(answers))
+    assert res2["name"] == "my-new-look"
+
+
+def test_learn_from_link_keeps_link_source_block(tmp_path, monkeypatch):
+    learn_mod, _calls = _fake_learn(monkeypatch)
+    url = "https://example.com/videos/flag_news_2026"
+    downloaded = tmp_path / "downloaded.mp4"
+    downloaded.write_bytes(b"downloaded reference")
+    seen = []
+
+    def fake_download(link, root, dry_run=False):
+        seen.append(link)
+        return {"kind": "url", "source": link, "path": str(downloaded), "dry_run": dry_run}
+
+    monkeypatch.setattr(learn_mod, "_download_reference", fake_download)
+    res = learn_mod.learn_video(None, url, folder=tmp_path)
+    assert seen == [url] and res["name"] == "flag-news-2026"
+    prof = json.loads(Path(res["profile"]).read_text(encoding="utf-8"))
+    src = prof["source"]
+    assert src["input"] == url and src["link"] == url and src["hash"]
+    assert _profile.load_meta(res["name"], tmp_path)["source"] == url
+
+
+def test_same_source_asks_add_or_replace_and_names_old_profile(tmp_path, monkeypatch):
+    learn_mod, calls = _fake_learn(monkeypatch)
+    clip = tmp_path / "flag_news_2026.mp4"
+    clip.write_bytes(b"fake reference bytes")
+    first = learn_mod.learn_video(None, clip, folder=tmp_path)
+    old_path = Path(first["profile"])
+    old_text = old_path.read_text(encoding="utf-8")
+    questions = []
+    answers = iter(["add", ""])
+
+    def ask_add(question):
+        questions.append(question)
+        return next(answers)
+
+    added = learn_mod.learn_video(None, clip, folder=tmp_path, ask=ask_add)
+    assert any("flag-news-2026" in q and "replace" in q for q in questions)
+    assert added["name"] == "flag-news-2026-2" and added["replaced"] is None
+    assert old_path.read_text(encoding="utf-8") == old_text
+    old_meta = _profile.load_meta("flag-news-2026", tmp_path)
+    rep_questions = []
+
+    def ask_replace(question):
+        rep_questions.append(question)
+        return "replace"
+
+    replaced = learn_mod.learn_video(None, clip, folder=tmp_path, ask=ask_replace)
+    assert replaced["name"] == "flag-news-2026" and replaced["replaced"] == "flag-news-2026"
+    assert len(rep_questions) == 1 and "flag-news-2026" in rep_questions[0]
+    assert old_path.is_file()
+    new_meta = _profile.load_meta("flag-news-2026", tmp_path)
+    assert new_meta["measurements"]["duration_s"] != old_meta["measurements"]["duration_s"]
+    assert len(calls) == 3
+
+
+def test_profiles_list_rename_and_remove_paths(tmp_path):
+    (tmp_path / "tutorial.json").write_text('{"name": "tutorial"}\n', encoding="utf-8")
+    _learn.write_learned_profile(None, "my-reel", _rich_measure(), kind="reel",
+                                 topic="finance money", folder=tmp_path)
+    entries = _profile.list_profiles(tmp_path)
+    by = {e["name"]: e for e in entries}
+    assert [e["name"] for e in entries] == ["tutorial", "my-reel"]
+    assert by["tutorial"]["kind"] == "built-in" and by["tutorial"]["source"] == "built-in"
+    assert by["my-reel"]["kind"] == "learned" and by["my-reel"]["source"] == "x.mp4"
+    assert by["my-reel"]["date"] and by["my-reel"]["meta"]
+    table = _profile.format_profile_table(entries)
+    assert "NAME" in table and "tutorial" in table and "built-in" in table and "learned" in table and "my-reel" in table
+    # rename asks yes first; no keeps the old files
+    asked = []
+    no = _profile.rename_learned_profile("my-reel", "renamed-reel", folder=tmp_path,
+                                         ask=lambda q: asked.append(q) or "no")
+    assert no["cancelled"] is True and (tmp_path / "my-reel.json").is_file()
+    assert not (tmp_path / "renamed-reel.json").exists()
+    assert "my-reel" in asked[0] and "renamed-reel" in asked[0]
+    with pytest.raises(InvalidInput):
+        _profile.rename_learned_profile("my-reel", "no-confirm", folder=tmp_path)
+    # built-in rename is refused
+    with pytest.raises(InvalidInput) as e_builtin:
+        _profile.rename_learned_profile("tutorial", "other", folder=tmp_path, ask=lambda q: "yes")
+    assert "built-in" in e_builtin.value.detail
+    # rename cleans the name, updates contents and removes old files
+    renamed = _profile.rename_learned_profile("my-reel", "Renamed Reel", folder=tmp_path,
+                                              ask=lambda q: "yes")
+    assert renamed["renamed"] is True and renamed["name"] == "renamed-reel"
+    for ext in ("json", "meta.json", "md"):
+        assert (tmp_path / f"renamed-reel.{ext}").is_file()
+        assert not (tmp_path / f"my-reel.{ext}").exists()
+    prof = json.loads((tmp_path / "renamed-reel.json").read_text(encoding="utf-8"))
+    meta = _profile.load_meta("renamed-reel", tmp_path)
+    md = (tmp_path / "renamed-reel.md").read_text(encoding="utf-8")
+    assert prof["name"] == "renamed-reel" and meta["name"] == "renamed-reel"
+    assert meta["profile_file"] == "renamed-reel.json" and "--profile renamed-reel" in md
+    # rename onto a built-in is refused and leaves the built-in untouched
+    with pytest.raises(InvalidInput) as e_exist:
+        _profile.rename_learned_profile("renamed-reel", "tutorial", folder=tmp_path, yes=True)
+    assert "already exists" in e_exist.value.detail
+    assert (tmp_path / "tutorial.json").read_text(encoding="utf-8") == '{"name": "tutorial"}\n'
+    # built-in remove is refused plainly, even with yes
+    with pytest.raises(InvalidInput) as e_rm_builtin:
+        _profile.remove_learned_profile("tutorial", folder=tmp_path, yes=True)
+    assert "built-in" in e_rm_builtin.value.detail and "cannot be removed" in e_rm_builtin.value.detail
+    assert (tmp_path / "tutorial.json").is_file()
+    # remove asks yes; no cancels; yes deletes all three learned files
+    rm_asked = []
+    kept = _profile.remove_learned_profile("renamed-reel", folder=tmp_path,
+                                           ask=lambda q: rm_asked.append(q) or "no")
+    assert kept["cancelled"] is True and (tmp_path / "renamed-reel.json").is_file()
+    assert "renamed-reel" in rm_asked[0]
+    with pytest.raises(InvalidInput):
+        _profile.remove_learned_profile("renamed-reel", folder=tmp_path)
+    gone = _profile.remove_learned_profile("renamed-reel", folder=tmp_path, yes=True)
+    assert gone["removed"] is True
+    for ext in ("json", "meta.json", "md"):
+        assert not (tmp_path / f"renamed-reel.{ext}").exists()
+    assert [e["name"] for e in _profile.list_profiles(tmp_path)] == ["tutorial"]
+
+
+def test_learned_profile_loads_in_plan_and_bad_name_lists_available(tmp_path):
+    res = _learn.write_learned_profile(None, "money-reel", _rich_measure(), kind="reel",
+                                       topic="finance money", folder=tmp_path)
+    loaded = _profile.load_profile("money-reel", tmp_path)
+    assert loaded["name"] == "money-reel" and loaded["source"]["input"] == "x.mp4"
+    plan = {"cut": {}, "captions": {}, "audio": {}, "broll": {}}
+    out = _profile.apply_profile(plan, loaded)
+    assert out["video_type"] == "money-reel"
+    assert out["profile"]["name"] == "money-reel"
+    assert out["profile"]["numbers"]["cut_rhythm"] == 4.0
+    assert out["captions"]["style"] == "accuse" and out["motion"]["preset"] == "zoom-in"
+    with pytest.raises(InvalidInput) as e:
+        _profile.load_profile("missing-style", tmp_path)
+    assert "missing-style" in e.value.detail and "use one of" in (e.value.fix or "")
+    assert "money-reel" in e.value.fix
+
+
+def test_forge_profiles_cli_json_lists_learned_and_builtin(tmp_path, monkeypatch, capsys):
+    import forge
+    (tmp_path / "edit").mkdir()
+    (tmp_path / "tutorial.json").write_text('{"name": "tutorial"}\n', encoding="utf-8")
+    _learn.write_learned_profile(None, "cli-style", _empty_measure(), kind="reel", folder=tmp_path)
+    monkeypatch.setattr(_profile, "PROFILE_DIR", tmp_path)
+    rc = forge.main(["profiles", "--json", "--project", str(tmp_path)])
+    assert rc == 0
+    lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln.strip().startswith("{")]
+    env = json.loads(lines[-1])
+    names = {e["name"]: e for e in env["output"]}
+    assert "tutorial" in names and names["tutorial"]["kind"] == "built-in"
+    assert "cli-style" in names and names["cli-style"]["kind"] == "learned"
+    assert names["cli-style"]["source"] == "x.mp4" and names["cli-style"]["date"]

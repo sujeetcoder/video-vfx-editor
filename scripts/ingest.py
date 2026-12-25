@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import shutil
 import sys
 from pathlib import Path
@@ -73,7 +74,11 @@ def _load(meta: Path) -> dict:
 
 def ingest_url(url: str, root, cookies: str | None, max_height: int, dry_run: bool) -> dict:
     ytdlp = which("yt-dlp")
-    if not ytdlp:
+    if ytdlp:
+        base = [ytdlp]
+    elif importlib.util.find_spec("yt_dlp"):
+        base = [sys.executable, "-m", "yt_dlp"]
+    else:
         raise MissingCapability(
             "yt-dlp is required for URL ingest",
             fix="python -m pip install --user -U yt-dlp",
@@ -86,11 +91,12 @@ def ingest_url(url: str, root, cookies: str | None, max_height: int, dry_run: bo
         log(f"cached download for {url}")
         return _load(meta)
     template = str(work / "source.%(ext)s")
-    cmd = [ytdlp, "--no-playlist", "-f",
-           f"bv*[height<={max_height}]+ba/b[height<={max_height}]/b",
-           "--merge-output-format", "mp4", "-o", template, "--restrict-filenames", "--", url]
+    cmd = [*base]
     if cookies:
-        cmd[1:1] = ["--cookies-from-browser", cookies]
+        cmd += ["--cookies-from-browser", cookies]
+    cmd += ["--no-playlist", "-f",
+            f"bv*[height<={max_height}]+ba/b[height<={max_height}]/b",
+            "--merge-output-format", "mp4", "-o", template, "--restrict-filenames", "--", url]
     rc, out = run_cmd(cmd, dry_run=dry_run, timeout=7200)
     if dry_run:
         return {"kind": "url", "source": url, "path": str(work / "source.mp4"), "key": key, "dry_run": True}

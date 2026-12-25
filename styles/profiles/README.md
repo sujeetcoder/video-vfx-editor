@@ -14,12 +14,19 @@ python scripts/intake.py --set video_type=awareness --json   # same answer, from
 ```
 
 The file names are the video types: `tutorial`, `documentary`, `awareness`,
-`motivational`, `product`, `news`. A learned profile is the same JSON shape
-with any name; `python scripts/forge.py learn ref.mp4 --name my-reel --kind reel`
-writes `my-reel.json` plus `my-reel.md` (summary) and `my-reel.meta.json` (kind,
-topic, source, measurements). With `--profile auto --kind <kind> --topic <words>`
-the planner picks a learned profile of that kind whose topic matches, else the
-playbook's built-in profile.
+`motivational`, `product`, `news`. Built-in profiles are never changed. A
+learned profile is the same JSON shape with any unique lowercase name
+(a-z, 0-9, dash; 2 to 31 characters), plus a `source` block (input path or
+link, hash, learn date). `python scripts/forge.py learn ref.mp4 --kind reel`
+asks for the name in a terminal (empty keeps the suggestion from the source)
+or uses `--name` in `--json` mode; a taken name gets `name-2`, `name-3`, and
+the old files stay untouched. Learning the same source again asks whether to
+add a new profile or replace the old learned one. It writes `<name>.json`,
+`<name>.md` and `<name>.meta.json`. List with `python scripts/forge.py profiles`
+(`--json`), rename with `--rename OLD NEW`, remove with `--remove NAME` (both
+ask yes; built-in profiles cannot be removed). With
+`--profile auto --kind <kind> --topic <words>` the planner picks a learned
+profile of that kind whose topic matches, else the playbook's built-in profile.
 
 ## Every field
 

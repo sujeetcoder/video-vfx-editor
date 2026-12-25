@@ -35,6 +35,7 @@ from _review import parse_review  # noqa: E402
 from _storyboard import (CARD_KINDS, format_row as sb_format_row,  # noqa: E402
                          format_time as sb_time, load_storyboard, parse_storyboard)
 from caption import srt_ts  # noqa: E402
+from _profile import list_profiles  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 HTML_PATH = Path(__file__).resolve().parent / "_panel.html"
@@ -364,7 +365,8 @@ class Panel:
         final = self.final_video()
         return {
             "project": str(self.root), "run_id": state.get("run_id"), "job_type": state.get("job"),
-            "profile": params.get("profile"), "stage": state.get("stage"),
+            "profile": params.get("profile"), "profiles": list_profiles(),
+            "stage": state.get("stage"),
             "storyboard": storyboard_rows(self),
             "captions": caption_rows(self),
             "final_video": {"path": final, "exists": bool(final),

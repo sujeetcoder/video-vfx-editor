@@ -19,13 +19,13 @@ from pathlib import Path
 
 from _contract import InvalidInput
 from _paths import ffmpeg_bin, ffprobe_json, now_iso, run_cmd, sha1_file
+from _profile import NAME_MAX, NAME_RE, normalize_profile_name, unique_profile_name
 
 PROFILE_DIR = Path(__file__).resolve().parent.parent / "styles" / "profiles"
 KINDS = ("documentary", "awareness", "tutorial", "reel", "other")
 GRADES = ("none", "warm", "cool", "bw", "bw-beats")
 TRANSITION_TYPES = ("slide", "zoom", "light-leak")
 CAPTION_PRESETS = ("shorts-pop", "minimal", "bold-yellow", "accuse")
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,30}$")
 STOP_TOPIC = {"video", "final", "reel", "short", "clip", "edit", "output", "youtube", "export",
               "trimmed", "test", "ref", "reference", "mp4", "mov", "the", "and", "for",
               "with", "full", "new", "copy", "smoke"}
@@ -44,6 +44,45 @@ def topic_from_name(path_or_text) -> str:
 def topic_tokens(text) -> set:
     return {w for w in re.findall(r"[a-z0-9\u0900-\u097F]+", str(text or "").lower())
             if len(w) >= 3 and w not in STOP_TOPIC}
+
+
+def suggest_profile_name(source, kind: str = "other", topic: str | None = None) -> str:
+    """A safe name suggestion from a file or link, e.g. flag-news-2026."""
+    raw = str(source or "").strip().strip('"\'')
+    if raw.lower().startswith(("http://", "https://")):
+        from urllib.parse import parse_qs, urlparse
+        u = urlparse(raw)
+        stem = (parse_qs(u.query).get("v") or [""])[0] or (Path(u.path).stem if u.path else "")
+        if not stem or (len(stem) < 6 and u.netloc):
+            host = (u.netloc.split(".")[-2] if "." in u.netloc else u.netloc).replace("www", "")
+            stem = f"{host}-{stem}" if stem else host
+        raw = stem or u.netloc or "learned"
+    else:
+        raw = Path(raw).stem if raw else "learned"
+    words = [w for w in re.findall(r"[a-z0-9]+", raw.lower()) if w not in STOP_TOPIC]
+    if not words and topic:
+        words = [w for w in re.findall(r"[a-z0-9]+", str(topic).lower()) if w not in STOP_TOPIC]
+    kind_clean = normalize_profile_name(kind) if kind and kind != "other" else ""
+    if kind_clean and kind_clean not in words:
+        words.append(kind_clean)
+    base = normalize_profile_name("-".join(words))
+    if len(base) < 2:
+        base = normalize_profile_name((base + "-profile") if base else "learned-profile")
+    base = base[:NAME_MAX].rstrip("-")
+    return base if NAME_RE.match(base) else "learned-profile"
+
+
+def source_block(measured: dict, learned_at: str | None = None) -> dict:
+    """The learned profile's source record: input path or link, hash and learn date."""
+    inp = measured.get("source_input") or measured.get("source") or measured.get("file")
+    when = learned_at or measured.get("learned_at") or now_iso()
+    block = {"input": str(inp) if inp is not None else None,
+             "hash": measured.get("sha1"), "learned_at": when}
+    if inp and str(inp).lower().startswith(("http://", "https://")):
+        block["link"] = str(inp)
+    elif inp is not None:
+        block["path"] = str(inp)
+    return block
 
 
 def _clamp(v, lo, hi):
@@ -628,8 +667,10 @@ def _measure_audio(path: Path, duration: float, has_audio: bool) -> dict:
 # --------------------------------------------------------------------------
 # measurements -> profile (same keys as the built-in profiles)
 # --------------------------------------------------------------------------
-def build_profile(name: str, m: dict) -> dict:
+def build_profile(name: str, m: dict, learned_at: str | None = None) -> dict:
     """Write every key the pipeline reads, with safe defaults when a feature is absent."""
+    learned_at = learned_at or m.get("learned_at") or now_iso()
+    m["learned_at"] = learned_at
     cuts = m.get("cuts") or {}
     rhythm = _clamp(float(cuts.get("per_10s") or 0.2), 0.2, 6.0)
     avg = float(cuts.get("avg_shot_s") or 4.0)
@@ -714,6 +755,8 @@ def build_profile(name: str, m: dict) -> dict:
         "silence_before_line": 0.0,
         "transition": tr_type,
         "min_silence": _r(min_silence, 2),
+        "graphic_max_s": 5.0,
+        "source": source_block(m, learned_at),
     }
     return profile
 
@@ -721,10 +764,13 @@ def build_profile(name: str, m: dict) -> dict:
 def build_meta(name: str, kind: str, topic: str, m: dict, profile: dict) -> dict:
     kind = kind if kind in KINDS else "other"
     cuts = m.get("cuts") or {}
+    learned_at = m.get("learned_at") or now_iso()
     return {
         "name": name, "kind": kind, "topic": (topic or "").strip()[:120],
-        "learned_at": now_iso(), "source": m.get("source"), "source_file": m.get("file"),
-        "source_sha1": m.get("sha1"), "duration_s": m.get("duration_s"),
+        "learned_at": learned_at, "source": m.get("source_input") or m.get("source"),
+        "source_file": m.get("file"),
+        "source_sha1": m.get("sha1"), "source_block": source_block(m, learned_at),
+        "duration_s": m.get("duration_s"),
         "profile_file": f"{name}.json", "summary_file": f"{name}.md",
         "confidence": m.get("confidence") or {},
         "headline": {
@@ -758,8 +804,10 @@ def build_summary(name: str, profile: dict, meta: dict) -> str:
     L = []
     L += [f"# Learned style profile: {name}", ""]
     L += [f"Kind: **{meta['kind']}**   Topic: **{meta['topic'] or 'unknown'}**   "
-          f"Source: `{m.get('file')}` ({m.get('duration_s')} s, {m.get('width')}x{m.get('height')}, "
-          f"{m.get('fps')} fps, audio: {_yn(m.get('has_audio'))})", ""]
+          f"Source: `{meta.get('source') or m.get('file')}` ({m.get('duration_s')} s, "
+          f"{m.get('width')}x{m.get('height')}, {m.get('fps')} fps, "
+          f"audio: {_yn(m.get('has_audio'))})   Learned: {meta.get('learned_at')}   "
+          f"Hash: `{m.get('sha1')}`", ""]
     L += ["Only numbers and capabilities are learned from the reference. No frames, audio, music or text are copied.", ""]
     L += ["## What the reference does (measured)", "",
           "| measure | value | confidence | how |", "|---|---|---|---|"]
@@ -802,7 +850,7 @@ def build_summary(name: str, profile: dict, meta: dict) -> str:
           "| profile key | value |", "|---|---|"]
     for k in ("cut_rhythm", "shot_len", "push_in", "punch_in", "caption_preset", "caption_words_per_line",
               "colour_grade", "graphic_cards", "sfx_db", "music_db", "hero_broll", "bw_beats",
-              "silence_before_line", "transition", "min_silence"):
+              "silence_before_line", "transition", "min_silence", "graphic_max_s"):
         L.append(f"| `{k}` | `{json.dumps(profile[k], ensure_ascii=False)}` |")
     L += ["", "Use it with no code change:", "",
           "```", f"python scripts/forge.py plan --profile {name} --json",
@@ -830,7 +878,7 @@ def write_learned_profile(root, name: str, m: dict, kind: str = "other", topic: 
     name = str(name or "").strip().lower()
     if not NAME_RE.match(name):
         raise InvalidInput(f"profile name '{name}' is not a simple name",
-                           fix="use lowercase letters, digits, '-' or '_', 2 to 31 characters (for example my-reel)")
+                           fix="use lowercase letters, digits and '-', 2 to 31 characters (for example my-reel)")
     if kind not in KINDS:
         raise InvalidInput(f"kind '{kind}' is not known", fix=f"choose one of {list(KINDS)}")
     folder = profiles_folder(folder)

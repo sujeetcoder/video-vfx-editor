@@ -102,23 +102,39 @@ The command is `node motion3d/test_scene.mjs [outdir]`; the frames and
 `marker.json` land in `edit/work/motion3d/test`. Without the packages the
 graphics stage logs one line and keeps the old flat ASS cards.
 
-## Learn a style profile from a reference video
+## Learn a style profile from a reference video or link
 
-Point the tool at any reference video (a reel, a download, a tutorial) and get
-a profile the pipeline uses with `--profile <name>` and no code change:
+Point the tool at any reference video or link (a reel, a download, a tutorial)
+and get a new uniquely named profile the pipeline uses with `--profile <name>`
+and no code change:
 
 ```
-python scripts/forge.py learn ref.mp4 --name my-reel --kind reel --topic finance --json
+python scripts/forge.py learn ref.mp4 --kind reel --topic finance   # interactive: asks the name
+python scripts/forge.py learn ref.mp4 --name my-reel --kind reel --json
+python scripts/forge.py learn "https://youtu.be/xyz" --name my-reel --json
 python scripts/forge.py plan --profile my-reel --json
-python scripts/forge.py plan --profile auto --kind reel --topic finance --json
+python scripts/forge.py profiles              # list built-in and learned profiles
+python scripts/forge.py profiles --rename my-reel new-reel
+python scripts/forge.py profiles --remove new-reel
 ```
+
+In a terminal the learn command asks for the name and lists the names already
+used; an empty answer keeps the suggested name (for example `flag-news-2026`).
+With `--json` or no terminal, `--name` is used when given, else the suggestion.
+Names are lowercase with a-z, 0-9 and dashes only (2 to 31 characters). A taken
+name gets a unique variant (`name-2`, `name-3`); a built-in profile is never
+overwritten. If the same source was learned before, an interactive run asks
+whether to add a new profile or replace the old learned one, and names it. The
+profile keeps a `source` block with the input path or link, hash and learn date.
+Rename and remove ask for a yes first; built-in profiles cannot be removed.
+Machine-readable list: `python scripts/forge.py profiles --json`.
 
 It measures the reference locally (ffmpeg, ffprobe, cv2) and writes three files:
 - `styles/profiles/<name>.json` - the profile, same keys as the built-in ones
   (`cut_rhythm`, `shot_len`, `push_in`, `punch_in`, `caption_preset`,
   `caption_words_per_line`, `colour_grade`, `graphic_cards`, `sfx_db`,
   `music_db`, `hero_broll`, `bw_beats`, `silence_before_line`, `transition`,
-  `min_silence`).
+  `min_silence`), plus the `source` block.
 - `styles/profiles/<name>.md` - the human summary: what was measured, how, the
   confidence, and what the tool copies from it.
 - `styles/profiles/<name>.meta.json` - kind (`documentary`, `awareness`,
@@ -139,8 +155,9 @@ reference's footage, music and words are never copied.
 
 When the run asks for `--profile auto`, the planner picks a learned profile
 with the same kind and matching topic first, and falls back to the playbook's
-built-in profile when none fits. Built-in profiles are never overwritten;
-replace a learned profile with `--force`.
+built-in profile when none fits. Existing profiles are never overwritten; a
+taken name gets a unique variant. Use `forge.py profiles` to list, rename or
+remove learned profiles.
 
 ## Storyboard approval before render
 

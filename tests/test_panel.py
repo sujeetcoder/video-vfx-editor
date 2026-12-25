@@ -122,6 +122,8 @@ def test_panel_page_and_state(srv):
         assert text in html
     code, st = _json(srv.base, "GET", "/api/state")
     assert code == 200 and st["storyboard"]["exists"] and st["captions"]["exists"]
+    assert isinstance(st["profiles"], list) and any(p["name"] == "tutorial" for p in st["profiles"])
+    assert all("kind" in p and "source" in p and "date" in p for p in st["profiles"])
     rows = {r["id"]: r for r in st["storyboard"]["rows"]}
     for rid in ("broll-1", "card-1", "3d-1", "sfx", "music"):
         assert rows[rid]["can_keep"] is True

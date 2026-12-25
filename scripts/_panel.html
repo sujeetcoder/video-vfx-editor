@@ -288,7 +288,8 @@ function renderRender() {
 }
 
 function render() {
-  $("meta").textContent = "project: " + st.project + " · run: " + (st.run_id || "-") + " · type: " + (st.job_type || "-") + " · stage: " + (st.stage || "-") + (st.profile ? " · profile: " + st.profile : "");
+  const learnedProfiles = (st.profiles || []).filter((p) => p.kind === "learned").map((p) => p.name);
+  $("meta").textContent = "project: " + st.project + " · run: " + (st.run_id || "-") + " · type: " + (st.job_type || "-") + " · stage: " + (st.stage || "-") + (st.profile ? " · profile: " + st.profile : "") + ((st.profiles || []).length ? " · profiles: " + st.profiles.length + (learnedProfiles.length ? " (learned: " + learnedProfiles.join(", ") + ")" : "") : "");
   renderRender();
   renderStoryboard();
   renderCaptions();
