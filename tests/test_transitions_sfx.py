@@ -13,7 +13,7 @@ from audio import pad_chain  # noqa: E402
 from check import tail_verdict  # noqa: E402
 from sfx import LIBRARY, density, place_plan  # noqa: E402
 from transitions import (MAX_LEN, MIN_LEN, TRANSITION_POOL, build_graph, choose,  # noqa: E402
-                         classify, duration_for, handles, next_type)
+                         classify, duration_for, ensure_variety, handles, next_type)
 
 
 # --- transitions ----------------------------------------------------------
@@ -66,6 +66,32 @@ def test_classify_only_returns_moving_looks():
     drift = classify({"luma_delta": 1, "colour_delta": 2, "structure": 0.70}, True)
     assert drift[0] == "zoom"
     assert classify({"luma_delta": 1, "colour_delta": 2, "structure": 0.99}, False) == (None, 0.0)
+
+
+def test_variety_promotes_a_spaced_phrase_pause_on_steady_footage():
+    segs = [(0.0, 4.0), (4.5, 10.0), (11.0, 16.0), (20.0, 26.0)]
+    cuts = [
+        {"index": 1, "time": 4.0, "pause": 0.5, "used": True, "type": "zoom", "length": 0.29,
+         "reason": "x", "sentence_break": True, "marks": {"structure": 0.9}},
+        {"index": 2, "time": 10.0, "pause": 1.0, "used": False, "type": None,"length": 0.0,
+         "reason": "y", "sentence_break": False, "marks": {"structure": 0.9}},
+        {"index": 3, "time": 16.0, "pause": 4.0, "used": True, "type": "zoom", "length": 0.29,
+         "reason": "z", "sentence_break": True, "marks": {"structure": 0.85}},
+    ]
+    ensure_variety(cuts, segs)
+    assert sum(1 for c in cuts if c["used"]) == 3
+    promoted = next(c for c in cuts if c.get("promoted"))
+    assert promoted["index"] == 2 and promoted["type"] == "zoom" and promoted["length"] >= MIN_LEN
+
+
+def test_variety_never_forces_a_transition_into_a_tight_gap():
+    segs = [(0.0, 4.0), (4.01, 10.0), (10.01, 16.0)]
+    cuts = [{"index": 1, "time": 4.0, "pause": 0.01, "used": True, "type": "zoom", "length": 0.29,
+             "reason": "x", "sentence_break": True, "marks": {}},
+            {"index": 2, "time": 10.0, "pause": 0.01, "used": False, "type": None, "length": 0.0,
+             "reason": "y", "sentence_break": False, "marks": {}}]
+    ensure_variety(cuts, segs)
+    assert sum(1 for c in cuts if c["used"]) == 1
 
 
 def test_handles_need_source_on_both_sides():

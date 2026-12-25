@@ -92,6 +92,38 @@ def choose(kind: str, strength: float, since_previous: float | None,
             "reason": reason}
 
 
+def ensure_variety(cuts: list, segments: list, min_used: int = 3) -> list:
+    """Promote the best phrase pauses until 3 moving transitions are used.
+
+    A steady talking-head video can have visual changes below the jump thresholds
+    and only two topic ends. When there are enough cuts, the longest well-spaced
+    phrase pauses carry a transition too, so the seeded mix shows three looks.
+    """
+    if len(cuts) < min_used or sum(1 for c in cuts if c.get("used")) >= min_used:
+        return cuts
+    while sum(1 for c in cuts if c.get("used")) < min_used:
+        taken = [c for c in cuts if c.get("used")]
+        cand = []
+        for c in cuts:
+            if c.get("used"):
+                continue
+            i = int(c["index"]) - 1
+            gap = float(segments[i + 1][0]) - float(segments[i][1])
+            if gap < MIN_LEN:
+                continue
+            if any(abs(float(c["time"]) - float(o["time"])) < SENTENCE_MIN_GAP for o in taken):
+                continue
+            cand.append(c)
+        if not cand:
+            break
+        best = max(cand, key=lambda c: (float(c.get("pause") or 0.0),
+                                         float((c.get("marks") or {}).get("colour_delta") or 0.0)))
+        kind, strength = classify(best.get("marks") or {}, True)
+        best.update(used=True, type=kind, length=duration_for(strength), promoted=True,
+                    reason="a phrase pause ends here: a moving transition carries the join")
+    return cuts
+
+
 REASONS = {
     "slide": "the framing or light moves across the cut: a moving transition makes that change visible",
     "slide-up": "the framing or light moves across the cut: a moving transition makes that change visible",
@@ -322,8 +354,6 @@ def main(argv=None) -> int:
                 int((plan.get("transition") or {}).get("seed") or
                     zlib.crc32(f"{src_video}|{duration}|{out_cfg.get('width')}x{out_cfg.get('height')}".encode())))
         rng = random.Random(seed)
-        type_counts: dict = {t: 0 for t in TRANSITION_POOL}
-        last_used_type = None
         cuts, used, prev_at = [], [], None
         for i in range(len(segments) - 1):
             t = float(segments[i][1])
@@ -338,24 +368,39 @@ def main(argv=None) -> int:
             brk = pause >= PHRASE_PAUSE or sentence_end_at(words, t)
             kind, strength = classify(marks, brk)
             since = (t - prev_at) if prev_at is not None else None
-            pick = next_type(rng, last_used_type, type_counts) if kind else None
-            decision = choose(kind, strength, since, pick=pick)
-            reason = decision["reason"]
-            if decision["used"] and pick:
-                reason += f"; mixed type {pick} ({TRANSITIONS[pick]['label']})"
-            if decision["used"] and brk:
-                reason += f" (the speaker paused {pause:.1f}s across the cut)"
+            decision = choose(kind, strength, since)
             cut = {"index": i + 1, "time": round(t, 3), "pause": round(pause, 3),
                    "used": bool(decision["used"]),
                    "type": decision["type"], "length": float(decision["length"]),
-                   "reason": reason, "sentence_break": brk, "marks": marks}
+                   "reason": decision["reason"], "sentence_break": brk, "marks": marks,
+                   "kind": decision["type"]}
             if cut["used"]:
-                cut["length"] = round(min(float(args.max_len), max(MIN_LEN, cut["length"])), 3)
-                type_counts[cut["type"]] = type_counts.get(cut["type"], 0) + 1
-                last_used_type = cut["type"]
                 prev_at = t
             cuts.append(cut)
             used.append(cut["used"])
+        ensure_variety(cuts, segments)
+        # seeded balanced mix for every used cut, in time order
+        type_counts = {t: 0 for t in TRANSITION_POOL}
+        last_used_type = None
+        for cut in cuts:
+            if not cut["used"]:
+                cut.pop("kind", None)
+                cut.pop("promoted", None)
+                continue
+            base_kind = cut.pop("kind", None)
+            promoted = cut.pop("promoted", False)
+            pick = next_type(rng, last_used_type, type_counts)
+            reason = cut["reason"]
+            if pick != base_kind:
+                reason += f"; type {pick} picked from the seeded mix"
+            reason += f"; mixed type {pick} ({TRANSITIONS[pick]['label']})"
+            if cut["sentence_break"] or promoted:
+                reason += f" (the speaker paused {cut['pause']:.1f}s across the cut)"
+            cut["type"] = pick
+            cut["reason"] = reason
+            cut["length"] = round(min(float(args.max_len), max(MIN_LEN, float(cut["length"]))), 3)
+            type_counts[pick] = type_counts.get(pick, 0) + 1
+            last_used_type = pick
         hs = handles(segments, cuts)
         # a gap too small for two handles cannot hold a 0.2 s blend: drop it
         for i, cut in enumerate(cuts):
