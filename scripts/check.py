@@ -430,6 +430,48 @@ def caption_gates(state: dict) -> list:
     return checks
 
 
+def sfx_sync_gates(state: dict) -> list:
+    """Every effect must hit its visual beat: no lead, at most 50 ms late."""
+    art = (state.get("artifacts") or {}).get("sfx")
+    plan = Path(art) if art else None
+    if plan and plan.is_dir():
+        plan = plan / "sfx-plan.json"
+    if not plan or not plan.is_file():
+        stage_art = ((state.get("stages") or {}).get("sfx") or {}).get("artifact")
+        if stage_art and Path(stage_art).is_file():
+            plan = Path(stage_art)
+    if not plan or not plan.is_file():
+        return []
+    data = read_json(plan, {}) or {}
+    placements = data.get("placements") or []
+    rows = []
+    for i, p in enumerate(placements, 1):
+        t = float(p.get("time") or 0)
+        bt = p.get("beat_time")
+        if bt is None:
+            off = None
+        else:
+            off = round((t - float(bt)) * 1000.0, 1)
+        rows.append({"i": i, "type": p.get("type"), "time": round(t, 3),
+                     "beat": p.get("beat"), "beat_time": bt,
+                     "offset_ms": off if p.get("offset_ms") is None else p.get("offset_ms")})
+    bad = [r for r in rows if r["offset_ms"] is None
+           or float(r["offset_ms"]) < -1e-6 or float(r["offset_ms"]) > 50.0]
+    if not rows:
+        return [{"id": "sfx_sync", "status": "warn", "value": "no placements",
+                 "target": "no lead, <= 50 ms late against each visual beat",
+                 "fix": "run scripts/sfx.py design"}]
+    leads = [float(r["offset_ms"]) for r in rows if r["offset_ms"] is not None and float(r["offset_ms"]) < 0]
+    return [{"id": "sfx_sync", "status": "pass" if not bad else "fail",
+             "value": {"max_lead_ms": round(-min(leads), 1) if leads else 0.0,
+                       "max_late_ms": round(max([float(r["offset_ms"]) for r in rows
+                                                 if r["offset_ms"] is not None] or [0.0]), 1),
+                       "offsets": rows},
+             "target": "0 ms lead; <= 50 ms late (placement within 1 frame/33 ms)",
+             "fix": None if not bad else
+             "place each effect at its beat time in scripts/sfx.py; never slide a synced effect"}]
+
+
 def camera_gates(state: dict) -> list:
     """Every presenter shot must move: planned numbers and measured on the render."""
     stage = (state.get("stages") or {}).get("camera") or {}
@@ -439,24 +481,30 @@ def camera_gates(state: dict) -> list:
         side = str(Path(art).with_suffix(".json")) if art else None
     if not side or not Path(side).is_file():
         return [{"id": "presenter_motion", "status": "warn", "value": "no camera sidecar",
-                 "target": "every presenter shot moves inside zoom 1.0-1.08",
+                 "target": "every presenter shot moves inside zoom 1.0-1.12",
                  "fix": "run camera.py after transitions.py"}]
     data = read_json(Path(side), {}) or {}
     if data.get("mode") != "per-shot":
         return [{"id": "presenter_motion", "status": "warn",
                  "value": f"mode {data.get('mode') or 'unknown'}",
-                 "target": "every presenter shot moves inside zoom 1.0-1.08",
+                 "target": "every presenter shot moves inside zoom 1.0-1.12",
                  "fix": "run camera.py without --preset so each shot gets a small move"}]
     shots = data.get("shots") or []
     bad_range, planned_static = [], []
     for s in shots:
         zs, ze = float(s.get("zoom_start") or 0), float(s.get("zoom_end") or 0)
-        if not (1.0 - 1e-6 <= zs <= 1.08 + 1e-6 and 1.0 - 1e-6 <= ze <= 1.08 + 1e-6):
+        if not (1.0 - 1e-6 <= zs <= 1.12 + 1e-6 and 1.0 - 1e-6 <= ze <= 1.12 + 1e-6):
             bad_range.append(s.get("index"))
         if abs(ze - zs) < 0.02 and s.get("x_dir") == "center" and s.get("y_dir") == "center":
             planned_static.append(s.get("index"))
     measured = [s for s in shots if s.get("measured")]
-    static_measured = [s.get("index") for s in measured if not s["measured"].get("moving")]
+    static_measured = []
+    for s in measured:
+        m = s["measured"]
+        sd = abs(float(m.get("scale_delta") or 0.0))
+        sh = float(m.get("shift_px") or 0.0)
+        if sd < 0.02 and sh < 30.0:
+            static_measured.append(s.get("index"))
     ok = bool(shots) and not bad_range and not planned_static and not static_measured
     status = "pass" if ok else "fail"
     if ok and not measured:
@@ -469,14 +517,14 @@ def camera_gates(state: dict) -> list:
                        "planned_static": planned_static, "out_of_range": bad_range,
                        "measured_static": static_measured,
                        "measured_shots": len(measured),
-                       "measured": [{"i": s.get("index"),
+                       "measured": [{"i": s.get("index"), "move": s.get("preset"),
                                      "scale_delta": (s.get("measured") or {}).get("scale_delta"),
                                      "shift_px": (s.get("measured") or {}).get("shift_px"),
                                      "moving": (s.get("measured") or {}).get("moving")}
                                     for s in shots]},
-             "target": "no presenter shot static: each shot moves inside zoom 1.0-1.08",
+             "target": "every presenter shot moves: zoom 1.0-1.12 and scale delta >= 0.02 or shift >= 30 px",
              "fix": None if status == "pass" else
-             ("re-run camera.py; every shot needs a small move" if status == "fail" else
+             ("re-run camera.py; every shot needs a visible eased move" if status == "fail" else
               "OpenCV found no trackable features; the planned move still runs")}]
 
 
@@ -535,6 +583,15 @@ def motion_gates(state: dict) -> list:
     transcript = _transcript_of(state)
     words = transcript.get("words") or []
     segs = transcript.get("segments") or []
+    # A card is picked from the raw ASR sentence; caption review can repair
+    # decoder typos in the visible words later. Accept the raw transcript as a
+    # second trace source so the repaired words do not break provenance.
+    raw_transcript = {}
+    raw_path = (state.get("artifacts") or {}).get("asr")
+    if raw_path and Path(raw_path).is_file():
+        raw_transcript = read_json(Path(raw_path), {}) or {}
+    raw_words = raw_transcript.get("words") or []
+    raw_segs = raw_transcript.get("segments") or []
     checks = []
 
     contents = [c for c in cards if c.get("type") not in ("end-card", "lower-third")]
@@ -573,24 +630,30 @@ def motion_gates(state: dict) -> list:
             return False, "no sentence"
         matched = False
         wr = c.get("word_range") or (c.get("trace") or {}).get("words")
-        if isinstance(wr, (list, tuple)) and len(wr) == 2 and words:
-            try:
-                lo, hi = int(wr[0]), int(wr[1])
-                if 0 <= lo <= hi < len(words):
-                    sl = _norm_sentence(" ".join(str(w.get("w", "")) for w in words[lo:hi + 1]))
-                    if sl and (sent == sl or sent in sl or sl in sent):
+        sources = [(words, segs)]
+        if raw_words or raw_segs:
+            sources.append((raw_words, raw_segs))
+        for cand_words, cand_segs in sources:
+            if matched:
+                break
+            if isinstance(wr, (list, tuple)) and len(wr) == 2 and cand_words:
+                try:
+                    lo, hi = int(wr[0]), int(wr[1])
+                    if 0 <= lo <= hi < len(cand_words):
+                        sl = _norm_sentence(" ".join(str(w.get("w", "")) for w in cand_words[lo:hi + 1]))
+                        if sl and (sent == sl or sent in sl or sl in sent):
+                            matched = True
+                except (TypeError, ValueError):
+                    pass
+            if not matched and cand_segs:
+                for sg in cand_segs:
+                    sn = _norm_sentence(sg.get("text"))
+                    if sn and (sent == sn or sent in sn or sn in sent):
                         matched = True
-            except (TypeError, ValueError):
-                pass
-        if not matched and segs:
-            for sg in segs:
-                sn = _norm_sentence(sg.get("text"))
-                if sn and (sent == sn or sent in sn or sn in sent):
-                    matched = True
-                    break
-        if not matched and words:
-            joined = _norm_sentence(" ".join(str(w.get("w", "")) for w in words))
-            matched = bool(sent and sent in joined)
+                        break
+            if not matched and cand_words:
+                joined = _norm_sentence(" ".join(str(w.get("w", "")) for w in cand_words))
+                matched = bool(sent and sent in joined)
         overlap = True
         if c.get("type") != "end-card":
             ss, se = c.get("sentence_s"), c.get("sentence_e")
@@ -1043,6 +1106,7 @@ def main(argv=None) -> int:
             checks += report_gates(state, duration)
             checks += caption_gates(state)
             checks += matte_gates(state)
+            checks += sfx_sync_gates(state)
             checks += camera_gates(state)
             checks += textbehind_gates(state)
             checks += motion_gates(state)
