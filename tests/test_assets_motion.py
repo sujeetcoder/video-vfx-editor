@@ -138,3 +138,18 @@ def test_hero_circle_uses_the_mask_alpha_not_its_luma():
     assert "[2:v]format=rgba,alphaextract[mk1]" in graph
     assert "[th1][mk1]alphamerge[cir1]" in graph
     assert label == "v1"
+
+
+def test_presenter_shot_moves_are_eased_and_clearly_visible():
+    assert camera.SHOT_ZOOM_MAX >= 1.10 and camera.SHOT_ZOOM_MAX <= 1.12
+    names = set(camera.SHOT_MOVES)
+    assert {"push-in", "pull-out", "pan-left", "pan-right", "tilt-up", "tilt-down",
+            "diagonal-drift"} <= names
+    shots = camera.assign_shot_moves([0.0, 3.0, 6.0, 9.0, 12.0, 15.0, 18.0], seed=5)
+    moves = [s["preset"] for s in shots]
+    assert all(a != b for a, b in zip(moves, moves[1:]))
+    graph, label = camera.build_shot_graph(shots, 1920, 1080, 30)
+    assert label == "v" and "3-2*" in graph and "zoompan=" in graph
+    eased = camera.eased_zoom_expr(1.0, 1.11, 90)
+    assert eased.startswith("1.0000+(0.1100)*") and "on/90" in eased
+    assert camera.eased_axis_expr("center", 90, "x") == "(iw-iw/zoom)/2"
