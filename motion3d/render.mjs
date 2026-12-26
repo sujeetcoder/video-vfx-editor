@@ -128,14 +128,15 @@ function makeTextTex({
   const fit = fitText(text, px, { maxW: width, maxLines, minPx, maxChars });
   const lines = fit.lines, bodyPx = fit.px;
   const kPx = kicker ? kickerPx : 0;
-  const kH = kicker ? kPx + 22 : 0;
-  const lineH = Math.round(bodyPx * 1.34);
+  const kH = kicker ? kPx + 24 : 0;
+  const lineH = Math.round(bodyPx * 1.38);
   const th = Math.round(padTop * 2 + kH + Math.max(1, lines.length) * lineH);
   const canvas = createCanvas(tw, th);
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, tw, th);
   ctx.textBaseline = "middle";
   ctx.textAlign = align;
+  if ("letterSpacing" in ctx) ctx.letterSpacing = `${letterSpacing}px`;
   const ax = align === "center" ? tw / 2 : padX;
   if (kicker) {
     ctx.font = `bold ${kPx}px "${family}"`;
@@ -152,6 +153,39 @@ function makeTextTex({
   });
   ctx.shadowColor = "transparent";
   return { tex: dataTexture(canvas), w: tw / PX, h: th / PX, tw, th, px: bodyPx, lines, text: fit.text };
+}
+
+// One independently animatable text plane: kicker, main title or detail line.
+function makeLineTex({
+  text, tw = 1400, px = 100, minPx = 42, maxLines = 1, maxW = 0, padX = 70,
+  padTop = 26, color = "#F7F8FB", align = "left", maxChars = 0,
+  letterSpacing = 0, shadow = true,
+} = {}) {
+  const width = maxW || (tw - padX * 2);
+  const fit = fitText(text, px, { maxW: width, maxLines, minPx, maxChars });
+  const lines = fit.lines, bodyPx = fit.px;
+  const lineH = Math.round(bodyPx * 1.38);
+  const th = Math.max(8, Math.round(padTop * 2 + Math.max(1, lines.length) * lineH));
+  const canvas = createCanvas(tw, th);
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, tw, th);
+  ctx.textBaseline = "middle";
+  ctx.textAlign = align;
+  if ("letterSpacing" in ctx) ctx.letterSpacing = `${letterSpacing}px`;
+  const ax = align === "center" ? tw / 2 : padX;
+  ctx.font = `bold ${bodyPx}px "${family}"`;
+  ctx.fillStyle = color;
+  if (shadow) {
+    ctx.shadowColor = "rgba(0,0,0,0.55)";
+    ctx.shadowBlur = 16;
+    ctx.shadowOffsetY = 8;
+  }
+  lines.forEach((ln, i) => {
+    ctx.fillText(ln, ax, padTop + lineH * i + lineH * 0.5);
+  });
+  ctx.shadowColor = "transparent";
+  return { tex: dataTexture(canvas), w: tw / PX, h: th / PX, tw, th, px: bodyPx,
+           lines, text: fit.text, canvas };
 }
 
 function makeGlyphTex(glyph, px, color = ACCENT, tw = 320, th = 320) {
@@ -191,8 +225,8 @@ renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
 
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(32, W / H, 0.1, 100);
-const CAM_FAR = 8.9;
-const CAM_NEAR = 7.25;
+const CAM_FAR = 9.3;
+const CAM_NEAR = 7.0;
 
 const key = new THREE.DirectionalLight(0xffffff, 2.2);
 key.position.set(-3.2, 4.2, 6.0);
@@ -211,44 +245,37 @@ fill.position.set(-4.0, -1.2, 3.0);
 scene.add(fill);
 scene.add(new THREE.AmbientLight(0xffffff, 0.55));
 
-// full-screen opaque backdrop (child of the camera so it always fills the frame)
-function makeBackdropTex() {
-  const canvas = createCanvas(512, 512);
-  const ctx = canvas.getContext("2d");
-  const g = ctx.createLinearGradient(0, 0, 512, 512);
-  g.addColorStop(0, "#0a1022");
-  g.addColorStop(0.52, "#111b36");
-  g.addColorStop(1, "#070b16");
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, 512, 512);
-  const glow = ctx.createRadialGradient(410, 80, 10, 410, 80, 330);
-  glow.addColorStop(0, "rgba(255,176,32,0.28)");
-  glow.addColorStop(0.45, "rgba(255,176,32,0.06)");
-  glow.addColorStop(1, "rgba(255,176,32,0)");
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, 0, 512, 512);
-  const glow2 = ctx.createRadialGradient(80, 460, 10, 80, 460, 360);
-  glow2.addColorStop(0, "rgba(90,200,250,0.24)");
-  glow2.addColorStop(0.5, "rgba(90,200,250,0.05)");
-  glow2.addColorStop(1, "rgba(90,200,250,0)");
-  ctx.fillStyle = glow2;
-  ctx.fillRect(0, 0, 512, 512);
-  ctx.strokeStyle = "rgba(255,255,255,0.035)";
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 512; i += 40) {
-    ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, 512); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(0, i); ctx.lineTo(512, i); ctx.stroke();
-  }
-  const vg = ctx.createRadialGradient(256, 256, 180, 256, 256, 380);
-  vg.addColorStop(0, "rgba(0,0,0,0)");
-  vg.addColorStop(1, "rgba(0,0,0,0.45)");
-  ctx.fillStyle = vg;
-  ctx.fillRect(0, 0, 512, 512);
-  const tex = dataTexture(canvas);
-  return tex;
-}
-const backdropMat = new THREE.MeshBasicMaterial({
-  map: makeBackdropTex(), transparent: false, depthTest: false, depthWrite: false, toneMapped: false,
+// full-screen opaque backdrop (child of the camera so it always fills the frame).
+// A shader animated by uTime moves the gradient, glows and diagonal light bands.
+const backdropMat = new THREE.ShaderMaterial({
+  transparent: false, depthTest: false, depthWrite: false,
+  uniforms: {
+    uTime: { value: 0 },
+    uAccent: { value: new THREE.Color(ACCENT) },
+    uAccent2: { value: new THREE.Color(ACCENT2) },
+  },
+  vertexShader: `varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `precision highp float;
+    varying vec2 vUv; uniform float uTime; uniform vec3 uAccent; uniform vec3 uAccent2;
+    void main() {
+      vec2 p = vUv; float t = uTime;
+      vec3 base = mix(vec3(0.022,0.036,0.085), vec3(0.070,0.108,0.215), smoothstep(0.0,1.0,p.y));
+      base += 0.030 * vec3(0.25,0.45,0.85) * sin((p.x + p.y) * 3.2 + t * 0.45);
+      base += 0.018 * vec3(0.9,0.55,0.2) * sin((p.x - p.y) * 4.0 - t * 0.32);
+      vec2 c1 = vec2(0.72 + 0.08*sin(t*0.33), 0.76 + 0.06*cos(t*0.27));
+      vec2 c2 = vec2(0.18 + 0.07*cos(t*0.29), 0.20 + 0.06*sin(t*0.36));
+      float g1 = exp(-dot(p-c1,p-c1) * 7.5);
+      float g2 = exp(-dot(p-c2,p-c2) * 8.5);
+      base += uAccent * g1 * 0.42 + uAccent2 * g2 * 0.32;
+      float band = smoothstep(0.965, 1.0, sin((p.x*0.75 + p.y)*5.0 + t*0.55)*0.5+0.5);
+      base += vec3(0.55,0.75,1.0) * band * 0.035;
+      vec2 grid = abs(fract(p * vec2(14.0, 14.0)) - 0.5);
+      base += vec3(0.55,0.75,1.0) * (1.0 - smoothstep(0.0, 0.022, min(grid.x, grid.y))) * 0.022;
+      float vig = smoothstep(0.34, 0.92, length((p - 0.5) * vec2(1.08, 1.0)));
+      base *= 1.0 - 0.30 * vig;
+      gl_FragColor = vec4(base, 1.0);
+    }`,
 });
 const backdrop = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), backdropMat);
 backdrop.position.set(0, 0, -5);
@@ -258,6 +285,70 @@ backdrop.scale.set(bgH * (W / H), bgH, 1);
 backdrop.visible = FULL;
 scene.add(camera);
 camera.add(backdrop);
+
+// soft edge vignette over the finished full-frame picture (never over inset alpha)
+const vigCanvas = createCanvas(256, 256);
+{
+  const c = vigCanvas.getContext("2d");
+  const rg = c.createRadialGradient(128, 128, 62, 128, 128, 178);
+  rg.addColorStop(0, "rgba(0,0,0,0)");
+  rg.addColorStop(0.72, "rgba(0,0,0,0.06)");
+  rg.addColorStop(1, "rgba(0,0,0,0.58)");
+  c.fillStyle = rg; c.fillRect(0, 0, 256, 256);
+}
+const vigMat = new THREE.MeshBasicMaterial({
+  map: dataTexture(vigCanvas), transparent: true, depthTest: false, depthWrite: false,
+  toneMapped: false, opacity: 1,
+});
+const vignette = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), vigMat);
+vignette.position.set(0, 0, -4.55);
+vignette.scale.set(bgH * (W / H), bgH, 1);
+vignette.renderOrder = 900;
+vignette.visible = FULL;
+camera.add(vignette);
+
+// soft radial glow sprite used as a warm halo behind panels
+const haloTex = (() => {
+  const c = createCanvas(256, 256);
+  const x = c.getContext("2d");
+  const g = x.createRadialGradient(128, 128, 4, 128, 128, 128);
+  g.addColorStop(0, "rgba(255,255,255,0.95)");
+  g.addColorStop(0.42, "rgba(255,255,255,0.32)");
+  g.addColorStop(1, "rgba(255,255,255,0)");
+  x.fillStyle = g; x.fillRect(0, 0, 256, 256);
+  return dataTexture(c);
+})();
+
+function addHalo(group, { x = 0, y = 0, z = -0.42, w = 5.8, h = 4.2, color = ACCENT, opacity = 0.24 } = {}) {
+  const mat = new THREE.MeshBasicMaterial({
+    map: haloTex, color: new THREE.Color(color), transparent: true, opacity,
+    blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false,
+  });
+  mat.userData.baseOpacity = opacity;
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+  mesh.position.set(x, y, z);
+  mesh.renderOrder = -5;
+  group.add(mesh);
+  return mesh;
+}
+
+function addAccentLines(group, count, spreadX, spreadY, { z = -0.55, seed = 77 } = {}) {
+  let s = seed >>> 0;
+  const rand = () => { s = (1664525 * s + 1013904223) >>> 0; return s / 4294967296; };
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    const color = i % 2 ? ACCENT2 : ACCENT;
+    const len = 0.55 + rand() * 0.85;
+    const mesh = addGlowBox(group, len, 0.022, 0.03, color, 0.55, 1.2);
+    const bx = (rand() - 0.5) * spreadX;
+    const by = (rand() - 0.5) * spreadY;
+    const rot = (rand() - 0.5) * 0.5;
+    mesh.position.set(bx, by, z + rand() * 0.2);
+    mesh.rotation.z = rot;
+    out.push({ mesh, bx, by, len, rot, phase: rand() * Math.PI * 2, speed: 0.4 + rand() * 0.5 });
+  }
+  return out;
+}
 
 // shadow catcher: soft drop shadow under the floating layers
 const catcher = new THREE.Mesh(
@@ -391,10 +482,31 @@ function easeOutBack(p, s = 1.25) { const t = clamp01(p) - 1; return 1 + (s + 1)
 function entranceState(t, entrance, exit) {
   const e = easeOutBack(clamp01(t / entrance), 1.12);
   const er = easeOutCubic(clamp01(t / (entrance + 0.14)));
-  const out = clamp01((DUR - t) / exit);
+  const out = clamp01((DUR - t - 1 / FPS) / exit);
   const eo = easeInOutSine(out);
   const fade = Math.min(clamp01(t / 0.20), eo);
   return { e, er, out, eo, fade };
+}
+
+// Devanagari / ASCII number formatting for the stat-card count-up.
+const DEV_DIGITS = "०१२३४५६७८९";
+function digitsToAscii(s) {
+  return String(s || "").replace(/[०-९]/g, (ch) => String(DEV_DIGITS.indexOf(ch)));
+}
+function asciiToDigits(s, dev) {
+  return dev ? String(s).replace(/[0-9]/g, (d) => DEV_DIGITS[Number(d)]) : String(s);
+}
+function parseCount(text) {
+  const m = String(text || "").match(/([0-9]+(?:\.[0-9]+)?|[०-९]+)/);
+  if (!m) return null;
+  const raw = m[1];
+  const dev = /[०-९]/.test(raw);
+  const ascii = digitsToAscii(raw);
+  const to = Number(ascii);
+  if (!Number.isFinite(to)) return null;
+  const dec = (ascii.split(".")[1] || "").length;
+  return { prefix: String(text).slice(0, m.index), suffix: String(text).slice(m.index + raw.length),
+           to, dec, dev, raw };
 }
 
 const LAYOUT_CFG = {
@@ -405,23 +517,32 @@ const LAYOUT_CFG = {
 // ---- scene 1: phrase (word/phrase emphasis) --------------------------------
 function buildPhrase() {
   const g = new THREE.Group();
-  const fit = makeTextTex({ text: TEXT, kicker: KICKER, tw: 1440, px: 126, maxW: 1280, maxLines: 2, minPx: 58 });
-  const planeW = fit.w;
-  const planeH = fit.h;
-  const panelW = planeW + 0.5, panelH = planeH + 0.42;
+  const fit = makeLineTex({ text: TEXT, tw: 1440, px: 132, maxW: 1280, maxLines: 2, minPx: 58,
+    padX: 70, padTop: 26, color: "#F7F8FB", letterSpacing: 1 });
+  const kFit = KICKER ? makeLineTex({ text: KICKER, tw: 1000, px: 46, minPx: 32, maxW: 900,
+    maxLines: 1, padX: 60, padTop: 18, color: ACCENT, letterSpacing: 2 }) : null;
+  const kickH = kFit ? kFit.h * 0.72 : 0;
+  const planeW = fit.w, planeH = fit.h + kickH;
+  const panelW = Math.max(planeW + 0.55, 3.5), panelH = planeH + 0.5;
+  const mainY = -kickH * 0.25;
+  const halo = addHalo(g, { x: 0, y: mainY, z: -0.42, w: panelW + 2.0, h: panelH + 1.5,
+    color: ACCENT, opacity: 0.26 });
+  const accentLines = addAccentLines(g, 4, panelW + 1.5, panelH + 1.2, { seed: 101, z: -0.55 });
 
-  const back = slabMesh(panelW, panelH, 0.10, 0x0c1426, { opacity: 0.62, rough: 0.5, metal: 0.1, r: 0.22 });
+  const back = slabMesh(panelW, panelH, 0.10, 0x0c1426, { opacity: 0.72, rough: 0.42, metal: 0.16, r: 0.22 });
   g.add(back);
-  const edge = addGlowBox(g, 0.11, panelH * 0.86, 0.08, ACCENT, 0.95, 1.5);
+  const edge = addGlowBox(g, 0.11, panelH * 0.86, 0.08, ACCENT, 0.95, 1.8);
   edge.position.set(-panelW / 2 + 0.02, 0.02, 0.16);
 
-  const title = addTextPlane(g, fit, { x: 0, y: 0, z: 0.22, order: 6 });
+  const title = addTextPlane(g, fit, { x: 0, y: mainY, z: 0.22, order: 6 });
+  let kick = null;
+  if (kFit) kick = addTextPlane(g, kFit, { x: 0, y: panelH / 2 - 0.30, z: 0.24, order: 7 });
 
   // oversized quote glyphs in depth: 3D punctuation around the type
   const q1 = makeGlyphTex("“", 280, ACCENT);
   const q2 = makeGlyphTex("”", 280, ACCENT2);
-  const quote1 = addTextPlane(g, q1, { x: -planeW / 2 - 0.32, y: planeH / 2 + 0.18, z: 0.34, order: 4 });
-  const quote2 = addTextPlane(g, q2, { x: planeW / 2 + 0.32, y: -planeH / 2 - 0.28, z: 0.30, order: 4 });
+  const quote1 = addTextPlane(g, q1, { x: -planeW / 2 - 0.32, y: mainY + fit.h / 2 + 0.14, z: 0.34, order: 4 });
+  const quote2 = addTextPlane(g, q2, { x: planeW / 2 + 0.32, y: mainY - fit.h / 2 - 0.24, z: 0.30, order: 4 });
   quote1.material.userData.baseOpacity = 0.9;
   quote2.material.userData.baseOpacity = 0.75;
 
@@ -438,7 +559,7 @@ function buildPhrase() {
   // underline bars that draw in from the left, one after the other
   const under1 = addGlowBox(g, planeW * 0.44, 0.075, 0.08, ACCENT, 1, 1.6);
   const under2 = addGlowBox(g, planeW * 0.24, 0.06, 0.07, ACCENT2, 1, 1.5);
-  const underY = -planeH / 2 - 0.10;
+  const underY = mainY - fit.h / 2 - 0.04;
   under1.position.set(-planeW * 0.27, underY, 0.26);
   under2.position.set(planeW * 0.20, underY, 0.25);
 
@@ -447,17 +568,41 @@ function buildPhrase() {
   const particles = addParticles(g, 18, panelW + 1.0, panelH + 0.8, { seed: 101, zBase: -0.2 });
   const sweep = addSweep(g, panelW, panelH, 0.32);
   return {
-    group: g, layers: ["soft back panel", "big title plane", "accent edge bar", "3D quote glyphs",
-      "2 accent plates", "2 underline draw bars", "2 accent rings", "18 drifting particles",
-      "light sweep", "shadow catcher"],
-    cameraMode: "orbit", cameraMove: `push ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.66 rad orbit`,
-    entrance: 0.48, exit: 0.28, scale: (FULL ? 1.04 : 0.56) * PK, rise: 0.75,
+    group: g, layers: ["animated gradient backdrop", "soft accent halo", "soft back panel",
+      "staggered kicker plane", "big title plane", "accent edge bar", "4 moving accent lines",
+      "3D quote glyphs", "2 accent plates", "2 underline draw bars", "2 accent rings",
+      "18 drifting particles", "light sweep", "shadow catcher", "edge vignette"],
+    planes: ["kicker", "main", "detail underline"],
+    accentLines: 4, particles: 18, stagger: 0.16,
+    cameraMode: "orbit", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.66 rad orbit`,
+    entrance: 0.52, exit: 0.30, scale: (FULL ? 1.04 : 0.56) * PK, rise: 0.75,
     tiltX: 0.30, tiltY: -0.34, sweepSpeed: 0.86,
     update(t, s, fade) {
       g.position.set(0.34 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.75 * (1 - s.e) + 0.014 * Math.sin(t * 1.6) - 0.04 * (1 - s.eo), -0.35 * (1 - s.er));
       g.rotation.set(0.30 * (1 - s.er), -0.34 * (1 - s.er) + 0.024 * Math.sin(t * 0.9), 0.015 * Math.sin(t * 0.7));
       g.scale.setScalar(this.scale * (0.84 + 0.16 * s.e) * (0.97 + 0.03 * s.eo));
       fadeGroup(g, fade);
+      // staggered reveal: kicker slides in first, main title lands next, detail bars draw last
+      const mp = easeOutBack(clamp01((t - 0.20) / 0.52), 1.1);
+      const mo = easeOutCubic(clamp01((t - 0.16) / 0.34));
+      title.scale.setScalar(Math.max(0.001, 0.88 + 0.12 * mp));
+      title.position.y = mainY + 0.025 * Math.sin(t * 1.25) - 0.22 * (1 - mo);
+      title.material.opacity = mo * fade;
+      if (kick) {
+        const kp = easeOutCubic(clamp01((t - 0.04) / 0.42));
+        kick.position.y = panelH / 2 - 0.30 + 0.012 * Math.sin(t * 1.1) + 0.16 * (1 - kp);
+        kick.position.x = -0.28 * (1 - kp);
+        kick.scale.setScalar(Math.max(0.001, 0.86 + 0.14 * kp));
+        kick.material.opacity = kp * fade;
+      }
+      halo.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
+      halo.material.opacity = halo.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.1)) * fade;
+      accentLines.forEach((ln, i) => {
+        const lp = easeOutCubic(clamp01((t - 0.18 - i * 0.09) / 0.46));
+        ln.mesh.position.set(ln.bx + 0.16 * Math.sin(t * ln.speed + ln.phase), ln.by + 0.04 * Math.cos(t * 0.7 + i), ln.mesh.position.z);
+        ln.mesh.rotation.z = ln.rot + 0.06 * Math.sin(t * 0.55 + i);
+        ln.mesh.scale.set(Math.max(0.001, lp), 1, 1);
+      });
       // underline bars draw one after the other
       const u1 = easeOutCubic(clamp01((t - 0.24) / 0.42));
       const u2 = easeOutCubic(clamp01((t - 0.42) / 0.38));
@@ -465,7 +610,6 @@ function buildPhrase() {
       under1.position.x = -panelW * 0.44 + (planeW * 0.44) * 0.5 * u1 + 0.11 * u1;
       under2.scale.x = Math.max(0.001, u2);
       under2.position.x = planeW * 0.08 + (planeW * 0.24) * 0.5 * u2;
-      title.position.y = 0.02 * Math.sin(t * 1.25);
       // quote glyphs swing in with overshoot in depth
       const qp = easeOutBack(clamp01((t - 0.12) / 0.55), 1.4);
       quote1.scale.setScalar(Math.max(0.001, qp));
@@ -507,12 +651,31 @@ function buildPhrase() {
 // ---- scene 2: stat-card (number / count) -----------------------------------
 function buildStat() {
   const g = new THREE.Group();
-  const numFit = makeTextTex({ text: TEXT, tw: 1200, px: 400, minPx: 180, maxW: 1040, maxLines: 1, padX: 80, padTop: 26, align: "center" });
-  const kFit = KICKER ? makeTextTex({ text: KICKER, tw: 1200, px: 64, minPx: 40, maxW: 1000, maxLines: 1, padX: 60, padTop: 24, align: "center", kickerColor: ACCENT }) : null;
-  const labFit = makeTextTex({ text: LABEL || TEXT, tw: 1300, px: 76, minPx: 44, maxW: 1120, maxLines: 2, padX: 70, padTop: 26, align: "center", color: "#DCE7F8" });
+  const numFit = makeTextTex({ text: TEXT, tw: 1200, px: 400, minPx: 180, maxW: 1040, maxLines: 1, padX: 80, padTop: 26, align: "center", letterSpacing: 2 });
+  const kFit = KICKER ? makeLineTex({ text: KICKER, tw: 1200, px: 62, minPx: 40, maxW: 1000, maxLines: 1, padX: 60, padTop: 22, align: "center", color: ACCENT, letterSpacing: 2 }) : null;
+  const labFit = makeLineTex({ text: LABEL || TEXT, tw: 1300, px: 74, minPx: 44, maxW: 1120, maxLines: 2, padX: 70, padTop: 24, align: "center", color: "#DCE7F8" });
+  const count = parseCount(TEXT);
+  const countCache = new Map();
+  function numTex(shown) {
+    if (countCache.has(shown)) return countCache.get(shown);
+    const canvas = createCanvas(numFit.tw, numFit.th);
+    const x = canvas.getContext("2d");
+    x.clearRect(0, 0, numFit.tw, numFit.th);
+    x.textAlign = "center"; x.textBaseline = "middle";
+    x.font = `bold ${numFit.px}px "${family}"`;
+    x.fillStyle = "#F7F8FB";
+    x.shadowColor = "rgba(0,0,0,0.55)"; x.shadowBlur = 16; x.shadowOffsetY = 8;
+    x.fillText(shown, numFit.tw / 2, numFit.th / 2);
+    const tex = dataTexture(canvas);
+    countCache.set(shown, tex);
+    return tex;
+  }
+  let lastShown = "";
+  const halo = addHalo(g, { x: 0, y: 0, z: -0.45, w: 5.6, h: 4.0, color: ACCENT, opacity: 0.24 });
+  const accentLines = addAccentLines(g, 4, 5.6, 3.4, { seed: 202, z: -0.55 });
 
   const panelW = 4.25, panelH = 2.72;
-  const panel = slabMesh(panelW, panelH, 0.18, 0x0b1325, { opacity: 0.88, rough: 0.32, metal: 0.35, r: 0.26 });
+  const panel = slabMesh(panelW, panelH, 0.18, 0x0b1325, { opacity: 0.90, rough: 0.30, metal: 0.38, r: 0.26 });
   g.add(panel);
   const inset = new THREE.Mesh(
     new THREE.PlaneGeometry(panelW - 0.22, panelH - 0.22),
@@ -524,7 +687,7 @@ function buildStat() {
 
   const numPlane = addTextPlane(g, numFit, { x: 0, y: 0.22, z: 0.23, order: 7 });
   let kPlane = null;
-  if (kFit) kPlane = addTextPlane(g, { ...kFit, h: kFit.h * 0.8 }, { x: 0, y: 0.98, z: 0.22, order: 6 });
+  if (kFit) kPlane = addTextPlane(g, kFit, { x: 0, y: 0.98, z: 0.22, order: 6 });
   const labPlane = addTextPlane(g, labFit, { x: 0, y: -0.82, z: 0.22, order: 6 });
 
   // 5 growth bars behind the panel, staggered in depth
@@ -552,23 +715,55 @@ function buildStat() {
   const particles = addParticles(g, 16, panelW + 1.1, panelH + 0.9, { seed: 202, zBase: -0.15 });
   const sweep = addSweep(g, panelW, panelH, 0.32);
   return {
-    group: g, layers: ["number panel", "inset face", "big number plane", "kicker plane",
-      "context label plane", "5 staggered 3D bars", "3 accent dashes", "accent ring",
-      "16 drifting particles", "light sweep", "shadow catcher"],
-    cameraMode: "push-low", cameraMove: `low push ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.38 rad orbit`,
-    entrance: 0.50, exit: 0.26, scale: (FULL ? 0.98 : 0.58) * PK, rise: 0.70,
+    group: g, layers: ["animated gradient backdrop", "soft accent halo", "number panel",
+      "inset face", "counting number plane", "staggered kicker plane", "context label plane",
+      "4 moving accent lines", "5 staggered 3D bars", "3 accent dashes", "accent ring",
+      "16 drifting particles", "light sweep", "shadow catcher", "edge vignette"],
+    planes: ["kicker", "counting number", "context label"],
+    countUp: count ? { from: 0, to: count.to, decimals: count.dec, duration_s: 0.85 } : null,
+    accentLines: 4, particles: 16, stagger: 0.14,
+    cameraMode: "push-low", cameraMove: `low dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.38 rad orbit`,
+    entrance: 0.54, exit: 0.28, scale: (FULL ? 0.98 : 0.58) * PK, rise: 0.70,
     update(t, s, fade) {
       g.position.set(0.0, LAYOUT_CFG[LAYOUT].baseY - 0.70 * (1 - s.e) + 0.012 * Math.sin(t * 1.5) - 0.05 * (1 - s.eo), -0.30 * (1 - s.er));
       g.rotation.set(0.26 * (1 - s.er), -0.26 * (1 - s.er) + 0.028 * Math.sin(t * 0.85), 0.012 * Math.sin(t * 0.6));
       g.scale.setScalar(this.scale * (0.82 + 0.18 * s.e) * (0.97 + 0.03 * s.eo));
       fadeGroup(g, fade);
+      // count-up number: eased 0 -> target over 0.85 s, then holds the real value
+      if (count) {
+        const cp = easeOutCubic(clamp01((t - 0.10) / 0.85));
+        const val = count.to * cp;
+        const numStr = count.dec ? val.toFixed(count.dec) : String(Math.round(val));
+        const shown = count.prefix + asciiToDigits(numStr, count.dev) + count.suffix;
+        if (shown !== lastShown) {
+          numPlane.material.map = numTex(shown);
+          numPlane.material.needsUpdate = true;
+          lastShown = shown;
+        }
+      }
       // the number owns the beat: pops from small with an overshoot, then breathes
       const np = easeOutBack(clamp01((t - 0.10) / 0.46), 1.6);
+      const no = easeOutCubic(clamp01((t - 0.06) / 0.28));
       numPlane.scale.setScalar(Math.max(0.001, 0.35 + 0.65 * np));
       numPlane.rotation.y = 0.55 * (1 - clamp01((t - 0.08) / 0.62)) + 0.05 * Math.sin(t * 1.1);
-      numPlane.position.y = 0.22 + 0.025 * Math.sin(t * 1.3);
-      if (kPlane) { kPlane.position.y = 0.98 + 0.02 * Math.sin(t * 1.1 + 0.7); kPlane.scale.setScalar(0.8); }
-      labPlane.position.y = -0.82 + 0.015 * Math.sin(t * 1.0 + 1.2);
+      numPlane.position.y = 0.22 + 0.025 * Math.sin(t * 1.3) - 0.18 * (1 - no);
+      numPlane.material.opacity = no * fade;
+      if (kPlane) {
+        const kp = easeOutCubic(clamp01((t - 0.02) / 0.38));
+        kPlane.position.y = 0.98 + 0.02 * Math.sin(t * 1.1 + 0.7) + 0.14 * (1 - kp);
+        kPlane.material.opacity = kp * fade;
+      }
+      const lp = easeOutCubic(clamp01((t - 0.34) / 0.44));
+      labPlane.position.y = -0.82 + 0.015 * Math.sin(t * 1.0 + 1.2) - 0.20 * (1 - lp);
+      labPlane.material.opacity = lp * fade;
+      halo.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.85), 1);
+      halo.material.opacity = halo.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.2)) * fade;
+      accentLines.forEach((ln, i) => {
+        const ap = easeOutCubic(clamp01((t - 0.16 - i * 0.08) / 0.44));
+        ln.mesh.position.set(ln.bx + 0.14 * Math.sin(t * ln.speed + ln.phase), ln.by + 0.04 * Math.cos(t * 0.7 + i), ln.mesh.position.z);
+        ln.mesh.rotation.z = ln.rot + 0.05 * Math.sin(t * 0.55 + i);
+        ln.mesh.scale.set(Math.max(0.001, ap), 1, 1);
+      });
       bars.forEach((b, i) => {
         const bp = easeOutBack(clamp01((t - 0.22 - i * 0.075) / 0.48), 1.05);
         b.mesh.scale.y = Math.max(0.001, bp);
@@ -665,10 +860,10 @@ function buildDiagram() {
   arrowG.position.y = arrowY;
   g.add(arrowG);
 
-  const kFit = KICKER ? makeTextTex({ text: KICKER, tw: 1100, px: 58, minPx: 38, maxW: 880, maxLines: 1, padX: 50, padTop: 20, align: "center", kickerColor: ACCENT }) : null;
+  const kFit = KICKER ? makeLineTex({ text: KICKER, tw: 1100, px: 56, minPx: 38, maxW: 880, maxLines: 1, padX: 50, padTop: 18, align: "center", color: ACCENT, letterSpacing: 2 }) : null;
   let kPlane = null;
   if (kFit) {
-    kPlane = addTextPlane(g, { ...kFit, h: kFit.h * 0.8 }, { x: 0, y: VERT ? 1.85 : 1.32, z: 0.12, order: 6 });
+    kPlane = addTextPlane(g, kFit, { x: 0, y: VERT ? 1.85 : 1.32, z: 0.12, order: 6 });
   }
   // tiny step chips under the title: 1 -> 2
   const stepMats = [glowMat(ACCENT, 0.85, 1.0), glowMat(ACCENT2, 0.85, 1.0)];
@@ -679,18 +874,32 @@ function buildDiagram() {
     return d;
   });
   const particles = addParticles(g, 14, 5.4, 2.6, { seed: 303, zBase: -0.35, geoSize: 0.045 });
+  const glow = addHalo(g, { x: 0, y: VERT ? 0.1 : -0.05, z: -0.5, w: 6.4, h: VERT ? 4.6 : 3.8,
+    color: ACCENT2, opacity: 0.22 });
+  const accentLines = addAccentLines(g, 4, 5.8, 2.8, { seed: 303, z: -0.6 });
   return {
-    group: g, layers: ["node A slab + face + label", "node B slab + face + label",
-      "accent strips on nodes", "arrow shaft + cone head", "3 travelling energy dots",
-      "step chips", "title plane", "14 drifting particles", "shadow catcher"],
-    cameraMode: "orbit-z", cameraMove: `push ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.46 rad orbit and slight descend`,
-    entrance: 0.55, exit: 0.28, scale: (FULL ? 0.88 : 0.48) * PK, rise: 0.65,
+    group: g, layers: ["animated gradient backdrop", "soft accent halo", "node A slab + face + label",
+      "node B slab + face + label", "accent strips on nodes", "arrow shaft + cone head",
+      "3 travelling energy dots", "step chips", "4 moving accent lines", "title plane",
+      "14 drifting particles", "shadow catcher", "edge vignette"],
+    planes: ["kicker", "node A label", "node B label"],
+    accentLines: 4, particles: 14, stagger: 0.14,
+    cameraMode: "orbit-z", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.46 rad orbit and slight descend`,
+    entrance: 0.58, exit: 0.30, scale: (FULL ? 0.88 : 0.48) * PK, rise: 0.65,
     update(t, s, fade) {
       g.position.set(0, LAYOUT_CFG[LAYOUT].baseY - 0.62 * (1 - s.e) + 0.012 * Math.sin(t * 1.4) - 0.04 * (1 - s.eo) -
         (FULL ? 0.38 : 0.28), -0.28 * (1 - s.er));
       g.rotation.set(0.18 * (1 - s.er), -0.22 * (1 - s.er) + 0.022 * Math.sin(t * 0.8), 0.01 * Math.sin(t * 0.6));
       g.scale.setScalar(this.scale * (0.86 + 0.14 * s.e) * (0.97 + 0.03 * s.eo));
       fadeGroup(g, fade);
+      glow.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
+      glow.material.opacity = glow.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
+      accentLines.forEach((ln, i) => {
+        const ap = easeOutCubic(clamp01((t - 0.20 - i * 0.09) / 0.46));
+        ln.mesh.position.set(ln.bx + 0.14 * Math.sin(t * ln.speed + ln.phase), ln.by + 0.04 * Math.cos(t * 0.7 + i), ln.mesh.position.z);
+        ln.mesh.rotation.z = ln.rot + 0.05 * Math.sin(t * 0.55 + i);
+        ln.mesh.scale.set(Math.max(0.001, ap), 1, 1);
+      });
       // nodes enter from their side, staggered, with a depth tilt
       const ap = easeOutBack(clamp01(t / 0.46), 1.2);
       const bp = easeOutBack(clamp01((t - 0.16) / 0.46), 1.2);
@@ -727,7 +936,11 @@ function buildDiagram() {
       });
       shaftMat.emissiveIntensity = 0.95 + 0.25 * Math.sin(t * 2.2);
       headMat.emissiveIntensity = 1.15 + 0.35 * Math.sin(t * 2.0 + 0.6);
-      if (kPlane) kPlane.position.y = (VERT ? 1.85 : 1.32) + 0.015 * Math.sin(t * 1.2);
+      if (kPlane) {
+        const kp = easeOutCubic(clamp01((t - 0.02) / 0.40));
+        kPlane.position.y = (VERT ? 1.85 : 1.32) + 0.015 * Math.sin(t * 1.2) + 0.12 * (1 - kp);
+        kPlane.material.opacity = kp * fade;
+      }
       steps.forEach((d, i) => {
         const sp = easeOutBack(clamp01((t - 0.25 - i * 0.12) / 0.4), 1.5);
         d.scale.setScalar(Math.max(0.001, sp));
@@ -803,17 +1016,31 @@ function buildSource() {
   });
   const particles = addParticles(g, 14, sheetW + 1.2, sheetH + 0.9, { seed: 404, zBase: -0.3, geoSize: 0.045 });
   const sweep = addSweep(g, sheetW, sheetH, 0.20);
+  const glow = addHalo(g, { x: 0, y: 0, z: -0.5, w: sheetW + 2.0, h: sheetH + 1.8,
+    color: ACCENT, opacity: 0.24 });
+  const accentLines = addAccentLines(g, 4, sheetW + 1.4, sheetH + 1.0, { seed: 404, z: -0.6 });
   return {
-    group: g, layers: ["3 stacked document sheets", "front sheet lines", "kicker plane",
-      "credit plane", "accent rule", "3D seal coin + ring", "14 drifting particles",
-      "light sweep", "shadow catcher"],
-    cameraMode: "orbit-tilt", cameraMove: `push ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.40 rad orbit and gentle roll`,
-    entrance: 0.50, exit: 0.26, scale: (FULL ? 0.95 : 0.60) * PK, rise: 0.65,
+    group: g, layers: ["animated gradient backdrop", "soft accent halo", "3 stacked document sheets",
+      "front sheet lines", "staggered kicker plane", "credit plane", "accent rule",
+      "4 moving accent lines", "3D seal coin + ring", "14 drifting particles",
+      "light sweep", "shadow catcher", "edge vignette"],
+    planes: ["kicker", "credit", "detail lines"],
+    accentLines: 4, particles: 14, stagger: 0.14,
+    cameraMode: "orbit-tilt", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.40 rad orbit and gentle roll`,
+    entrance: 0.54, exit: 0.28, scale: (FULL ? 0.95 : 0.60) * PK, rise: 0.65,
     update(t, s, fade) {
       g.position.set(0.16 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.65 * (1 - s.e) + 0.012 * Math.sin(t * 1.4) - 0.04 * (1 - s.eo), -0.28 * (1 - s.er));
       g.rotation.set(0.16 * (1 - s.er), -0.28 * (1 - s.er) + 0.03 * Math.sin(t * 0.85), 0.018 * Math.sin(t * 0.7));
       g.scale.setScalar(this.scale * (0.84 + 0.16 * s.e) * (0.97 + 0.03 * s.eo));
       fadeGroup(g, fade);
+      glow.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
+      glow.material.opacity = glow.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
+      accentLines.forEach((ln, i) => {
+        const ap = easeOutCubic(clamp01((t - 0.18 - i * 0.09) / 0.46));
+        ln.mesh.position.set(ln.bx + 0.16 * Math.sin(t * ln.speed + ln.phase), ln.by + 0.04 * Math.cos(t * 0.7 + i), ln.mesh.position.z);
+        ln.mesh.rotation.z = ln.rot + 0.06 * Math.sin(t * 0.55 + i);
+        ln.mesh.scale.set(Math.max(0.001, ap), 1, 1);
+      });
       sheets.forEach((sh, i) => {
         const sp = easeOutBack(clamp01((t - 0.08 - i * 0.11) / 0.48), 1.15);
         sh.group.position.x = sh.x + (i === 0 ? 0.8 : i === 1 ? 0.38 : 0) * (1 - clamp01((t - 0.06 - i * 0.11) / 0.5));
@@ -822,10 +1049,14 @@ function buildSource() {
         sh.group.rotation.y = 0.05 * Math.sin(t * 0.8 + i * 0.8) * (i === 2 ? 1 : 0.5);
         sh.group.scale.setScalar(Math.max(0.001, 0.35 + 0.65 * sp));
       });
-      kPlane.position.y = sheetH / 2 - 0.34 + 0.012 * Math.sin(t * 1.2);
-      rule.scale.x = Math.max(0.001, easeOutCubic(clamp01((t - 0.24) / 0.40)));
-      rule.position.x = -sheetW * 0.39 + (sheetW * 0.78 * easeOutCubic(clamp01((t - 0.24) / 0.40))) / 2;
-      cPlane.position.y = -0.02 + 0.012 * Math.sin(t * 1.1 + 0.8);
+      const kp = easeOutCubic(clamp01((t - 0.06) / 0.40));
+      kPlane.position.y = sheetH / 2 - 0.34 + 0.012 * Math.sin(t * 1.2) + 0.12 * (1 - kp);
+      kPlane.material.opacity = kp * fade;
+      const crp = easeOutCubic(clamp01((t - 0.24) / 0.44));
+      rule.scale.x = Math.max(0.001, easeOutCubic(clamp01((t - 0.28) / 0.40)));
+      rule.position.x = -sheetW * 0.39 + (sheetW * 0.78 * easeOutCubic(clamp01((t - 0.28) / 0.40))) / 2;
+      cPlane.position.y = -0.02 + 0.012 * Math.sin(t * 1.1 + 0.8) - 0.16 * (1 - crp);
+      cPlane.material.opacity = crp * fade;
       lines.forEach((ln, i) => {
         ln.scale.x = Math.max(0.001, easeOutCubic(clamp01((t - 0.34 - i * 0.09) / 0.38)));
       });
@@ -978,17 +1209,29 @@ function buildIcon() {
   const particles = addParticles(g, 16, 4.6, 3.0, { seed: 505, zBase: -0.4, geoSize: 0.05 });
   const sweep = addSweep(g, labW, 0.7, 0.16);
   sweep.mesh.position.y = labY;
+  const glow = addHalo(g, { x: 0, y: 0.35, z: -0.5, w: 4.8, h: 4.0, color: ACCENT2, opacity: 0.22 });
+  const accentLines = addAccentLines(g, 4, 4.6, 3.4, { seed: 505, z: -0.6 });
   return {
-    group: g, layers: [`3D ${ICON} symbol geometry`, "symbol halo ring", "3 orbiting dots",
-      "floating label slab", "label text plane", "kicker plane", "16 drifting particles",
-      "light sweep", "shadow catcher"],
-    cameraMode: "orbit-up", cameraMove: `push ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.52 rad orbit and slight lift`,
-    entrance: 0.48, exit: 0.26, scale: (FULL ? 0.96 : 0.52) * PK, rise: 0.72,
+    group: g, layers: ["animated gradient backdrop", "soft accent halo", `3D ${ICON} symbol geometry`,
+      "symbol halo ring", "3 orbiting dots", "floating label slab", "staggered label text plane",
+      "kicker plane", "4 moving accent lines", "16 drifting particles", "light sweep",
+      "shadow catcher", "edge vignette"],
+    planes: ["kicker", "label"], accentLines: 4, particles: 16, stagger: 0.14,
+    cameraMode: "orbit-up", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.52 rad orbit and slight lift`,
+    entrance: 0.52, exit: 0.28, scale: (FULL ? 0.96 : 0.52) * PK, rise: 0.72,
     update(t, s, fade) {
       g.position.set(0, LAYOUT_CFG[LAYOUT].baseY - 0.72 * (1 - s.e) + 0.012 * Math.sin(t * 1.5) - 0.04 * (1 - s.eo), -0.28 * (1 - s.er));
       g.rotation.set(0.16 * (1 - s.er), -0.30 * (1 - s.er) + 0.025 * Math.sin(t * 0.85), 0.01 * Math.sin(t * 0.6));
       g.scale.setScalar(this.scale * (0.80 + 0.20 * s.e) * (0.97 + 0.03 * s.eo));
       fadeGroup(g, fade);
+      glow.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
+      glow.material.opacity = glow.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
+      accentLines.forEach((ln, i) => {
+        const ap = easeOutCubic(clamp01((t - 0.18 - i * 0.09) / 0.46));
+        ln.mesh.position.set(ln.bx + 0.16 * Math.sin(t * ln.speed + ln.phase), ln.by + 0.04 * Math.cos(t * 0.7 + i), ln.mesh.position.z);
+        ln.mesh.rotation.z = ln.rot + 0.06 * Math.sin(t * 0.55 + i);
+        ln.mesh.scale.set(Math.max(0.001, ap), 1, 1);
+      });
       // symbol spins in 3D, then keeps a slow wobble and gentle bob
       const ip = easeOutBack(clamp01(t / 0.52), 1.35);
       iconG.scale.setScalar(Math.max(0.001, 0.30 + 0.70 * ip));
@@ -1015,8 +1258,14 @@ function buildIcon() {
       const lp = easeOutBack(clamp01((t - 0.20) / 0.46), 1.15);
       labSlab.position.y = labY - 0.28 * (1 - lp);
       labSlab.rotation.x = 0.25 * (1 - lp);
+      const lpo = easeOutCubic(clamp01((t - 0.26) / 0.38));
       labPlane.position.y = labY + 0.02 - 0.28 * (1 - lp) + 0.012 * Math.sin(t * 1.2);
-      if (kPlane) kPlane.position.y = 1.44 + 0.015 * Math.sin(t * 1.15);
+      labPlane.material.opacity = lpo * fade;
+      if (kPlane) {
+        const kp = easeOutCubic(clamp01((t - 0.04) / 0.40));
+        kPlane.position.y = 1.44 + 0.015 * Math.sin(t * 1.15) + 0.12 * (1 - kp);
+        kPlane.material.opacity = kp * fade;
+      }
       sweep.mesh.position.y = labSlab.position.y;
       sweep.mesh.position.z = 0.16;
       particles.forEach((pt) => {
@@ -1038,18 +1287,27 @@ function buildIcon() {
 // ---- scene 6: end-card (closing title) ------------------------------------
 function buildEndCard() {
   const g = new THREE.Group();
-  const kick = KICKER || "धन्यवाद";
-  const fit = makeTextTex({ text: TEXT, kicker: kick, tw: 1500, px: 104, minPx: 54, maxW: 1340, maxLines: 2 });
-  const planeW = fit.w, planeH = fit.h;
+  const kickText = KICKER || "धन्यवाद";
+  const fit = makeLineTex({ text: TEXT, tw: 1500, px: 108, minPx: 54, maxW: 1340, maxLines: 2,
+    padX: 70, padTop: 26, color: "#F7F8FB", letterSpacing: 1 });
+  const kFit = makeLineTex({ text: kickText, tw: 900, px: 52, minPx: 34, maxW: 780, maxLines: 1,
+    padX: 50, padTop: 18, color: ACCENT, letterSpacing: 2 });
+  const kickH = kFit.h * 0.72;
+  const planeW = fit.w, planeH = fit.h + kickH;
+  const mainY = -kickH * 0.24;
   const slabW = planeW + 0.34, slabH = planeH + 0.26, DEPTH = 0.19;
-  const slab = slabMesh(slabW, slabH, DEPTH, 0x0c1220, { opacity: 0.92, rough: 0.36, metal: 0.28, r: 0.22 });
+  const halo = addHalo(g, { x: 0, y: 0, z: -0.45, w: slabW + 2.0, h: slabH + 1.5,
+    color: ACCENT, opacity: 0.26 });
+  const accentLines = addAccentLines(g, 4, slabW + 1.5, slabH + 1.2, { seed: 606, z: -0.55 });
+  const slab = slabMesh(slabW, slabH, DEPTH, 0x0c1220, { opacity: 0.93, rough: 0.34, metal: 0.32, r: 0.22 });
   g.add(slab);
   const inset = new THREE.Mesh(new THREE.PlaneGeometry(planeW + 0.10, planeH + 0.08),
     new THREE.MeshStandardMaterial({ color: 0x131e34, roughness: 0.5, metalness: 0.15, transparent: true, opacity: 0.85 }));
   inset.material.userData.baseOpacity = 0.85;
   inset.position.z = DEPTH / 2 + 0.006;
   g.add(inset);
-  const title = addTextPlane(g, fit, { x: 0, y: 0, z: DEPTH / 2 + 0.065, order: 6 });
+  const title = addTextPlane(g, fit, { x: 0, y: mainY, z: DEPTH / 2 + 0.065, order: 6 });
+  const kickPlane = addTextPlane(g, kFit, { x: 0, y: slabH / 2 - 0.31, z: DEPTH / 2 + 0.072, order: 7 });
   const bar = addGlowBox(g, 0.95, 0.075, 0.075, ACCENT, 1, 1.5);
   bar.position.set(-slabW / 2 + 0.62, slabH / 2 - 0.13, DEPTH / 2 + 0.075);
   const chips = [];
@@ -1068,16 +1326,38 @@ function buildEndCard() {
   const particles = addParticles(g, 20, slabW + 0.9, slabH + 0.6, { seed: 20261224, zBase: -0.25 });
   const sweep = addSweep(g, slabW, slabH, DEPTH / 2 + 0.085);
   return {
-    group: g, layers: ["extruded slab", "inset panel", "title plane", "accent bar", "3 floating chips",
-      "2 accent rings", "20 drifting particles", "light sweep", "shadow catcher"],
-    cameraMode: "orbit-wide", cameraMove: `push ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with wide 0.60 rad orbit`,
-    entrance: 0.52, exit: 0.30, scale: (FULL ? 1.00 : 0.56) * PK, rise: 0.78,
+    group: g, layers: ["animated gradient backdrop", "soft accent halo", "extruded slab",
+      "inset panel", "staggered kicker plane", "main title plane", "accent detail bar",
+      "4 moving accent lines", "3 floating chips", "2 accent rings", "20 drifting particles",
+      "light sweep", "shadow catcher", "edge vignette"],
+    planes: ["kicker", "main", "detail accent bar"],
+    accentLines: 4, particles: 20, stagger: 0.16,
+    cameraMode: "orbit-wide", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with wide 0.60 rad orbit`,
+    entrance: 0.56, exit: 0.32, scale: (FULL ? 1.00 : 0.56) * PK, rise: 0.78,
     update(t, s, fade) {
       g.position.set(0.42 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.78 * (1 - s.e) + 0.012 * Math.sin(t * 1.7) - 0.03 * (1 - s.eo), -0.35 * (1 - s.er));
       g.rotation.set(0.34 * (1 - s.er), -0.44 * (1 - s.er) + 0.025 * Math.sin(t * 0.9), 0.018 * Math.sin(t * 0.65));
       g.scale.setScalar(this.scale * (0.86 + 0.14 * s.e) * (0.965 + 0.035 * s.eo));
       fadeGroup(g, fade);
-      const bp = easeOutCubic(clamp01((t - 0.18) / 0.42));
+      // staggered reveal: kicker first, main title second, accent detail last
+      const kp = easeOutCubic(clamp01((t - 0.04) / 0.42));
+      kickPlane.position.y = slabH / 2 - 0.31 + 0.13 * (1 - kp) + 0.012 * Math.sin(t * 1.1);
+      kickPlane.position.x = -0.22 * (1 - kp);
+      kickPlane.material.opacity = kp * fade;
+      const tp = easeOutBack(clamp01((t - 0.20) / 0.56), 1.1);
+      const to = easeOutCubic(clamp01((t - 0.16) / 0.36));
+      title.scale.setScalar(Math.max(0.001, 0.86 + 0.14 * tp));
+      title.position.y = mainY - 0.24 * (1 - to) + 0.022 * Math.sin(t * 1.2);
+      title.material.opacity = to * fade;
+      halo.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
+      halo.material.opacity = halo.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
+      accentLines.forEach((ln, i) => {
+        const ap = easeOutCubic(clamp01((t - 0.18 - i * 0.09) / 0.46));
+        ln.mesh.position.set(ln.bx + 0.16 * Math.sin(t * ln.speed + ln.phase), ln.by + 0.04 * Math.cos(t * 0.7 + i), ln.mesh.position.z);
+        ln.mesh.rotation.z = ln.rot + 0.06 * Math.sin(t * 0.55 + i);
+        ln.mesh.scale.set(Math.max(0.001, ap), 1, 1);
+      });
+      const bp = easeOutCubic(clamp01((t - 0.34) / 0.42));
       bar.scale.x = Math.max(0.001, bp);
       bar.position.x = -slabW / 2 + 0.15 + 0.475 * bp;
       chips.forEach((c, i) => {
@@ -1146,13 +1426,14 @@ function placeCamera(t, mode) {
     camera.position.set(0.42 * Math.sin(theta), 0.24 + 0.12 * Math.sin(theta * 0.8), CAM_FAR + (CAM_NEAR - CAM_FAR) * p);
     camera.lookAt(0.05 * Math.sin(theta), 0.04, 0);
   }
-  camera.rotation.z += 0.004 * Math.sin(t * 0.8);
+  camera.rotation.z += 0.006 * Math.sin(t * 0.8);
 }
 
 function setTime(t) {
   const s = entranceState(t, built.entrance, built.exit);
   built.update(t, s, s.fade);
   placeCamera(t, built.cameraMode);
+  backdropMat.uniforms.uTime.value = t;
   key.position.x = -3.2 + 0.55 * Math.sin(t * 0.55);
   key.position.y = 4.2 - 0.25 * Math.sin(t * 0.45);
   key.intensity = 2.1 + 0.18 * Math.sin(t * 1.1);
@@ -1207,6 +1488,7 @@ const ms = Date.now() - started;
 // gives the true content bbox for the safe-area and caption-band gates
 const peakIdx = Math.max(0, Math.min(frames - 1, Math.floor(frames / 2)));
 backdrop.visible = false;
+vignette.visible = false;
 setTime(peakIdx / FPS);
 renderer.render(scene, camera);
 readRaw(raw);
@@ -1245,6 +1527,13 @@ const marker = {
     entrance_s: built.entrance, exit_s: built.exit,
     readable_hold_s: Math.round(Math.max(0, DUR - built.entrance - built.exit) * 100) / 100,
     easing: ["easeOutBack entrance", "easeOutCubic stagger", "easeInOutCubic arrow/fill", "easeInOutSine camera/exit"],
+    text_planes: built.planes || ["title"], stagger_s: built.stagger || 0,
+    count_up: built.countUp || null,
+    parallax: "layers at different z depths shift differently under the dolly/orbit camera",
+    backdrop_motion: FULL ? "animated gradient shader (moving glows, bands and grid)" : "none (inset alpha)",
+    rim_light: "animated key / rim / fill lights + soft additive halo",
+    vignette: FULL ? "soft edge vignette over the finished frame" : "none outside the inset panel",
+    accent_particles: built.particles || 0, accent_lines: built.accentLines || 0,
   },
   safe: {
     source: "foreground alpha at peak frame", bbox, alpha_px: alphaPx,
