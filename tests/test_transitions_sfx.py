@@ -4,6 +4,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import json
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -192,3 +194,36 @@ def test_audio_tail_pad_and_verdict():
     assert tail_verdict(10.0, 10.0, -20.0)["ok"] is True
     assert tail_verdict(10.0, 8.0, -20.0)["ok"] is False
     assert tail_verdict(10.0, 10.0, -60.0)["ok"] is False
+
+
+def test_sfx_effects_are_beat_locked_with_no_lead():
+    words = [{"w": "एक", "s": 2.0, "e": 2.4}, {"w": "दो", "s": 2.5, "e": 2.9}]
+    cuts = [{"index": 1, "out_time": 5.1234, "used": True, "type": "slide"}]
+    cards = [{"type": "end-card", "start": 9.71, "end": 12.7}]
+    plan = place_plan(14.0, words, cuts, [], [1.0, 9.0], cards=cards)
+    assert plan and all(p.get("beat_time") is not None for p in plan)
+    assert all(0.0 <= p["offset_ms"] <= 1.0 for p in plan)
+    whoosh = next(p for p in plan if p["type"] == "whoosh" and p["beat"] == "transition_midpoint")
+    assert whoosh["time"] == 5.124 and whoosh["beat_time"] == 5.1234
+    pop = next(p for p in plan if p["beat"] == "card_entrance")
+    assert pop["time"] == 9.71 and pop["beat_time"] == 9.71
+
+
+def test_sfx_sync_gate_fails_on_lead_and_late_effects(tmp_path):
+    import check
+    plan = tmp_path / "sfx-plan.json"
+    ok_rows = [{"time": 5.0, "type": "pop", "beat": "card_entrance", "beat_time": 5.0,
+                "offset_ms": 0.0}]
+    plan.write_text(json.dumps({"placements": ok_rows}), encoding="utf-8")
+    state = {"artifacts": {"sfx": str(plan)}}
+    gate = check.sfx_sync_gates(state)[0]
+    assert gate["status"] == "pass" and gate["value"]["max_lead_ms"] == 0.0
+    early = [{"time": 4.7, "type": "pop", "beat": "card_entrance", "beat_time": 5.0,
+              "offset_ms": -300.0}]
+    plan.write_text(json.dumps({"placements": early}), encoding="utf-8")
+    gate = check.sfx_sync_gates(state)[0]
+    assert gate["status"] == "fail" and gate["value"]["max_lead_ms"] == 300.0
+    late = [{"time": 5.08, "type": "pop", "beat": "card_entrance", "beat_time": 5.0,
+             "offset_ms": 80.0}]
+    plan.write_text(json.dumps({"placements": late}), encoding="utf-8")
+    assert check.sfx_sync_gates(state)[0]["status"] == "fail"

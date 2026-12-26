@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import math
 import shutil
 import subprocess
 import sys
@@ -76,7 +77,7 @@ MIN_RAISE_DB = 3.0           # the gate: at least 3 dB louder than the old mix
 # 0 dB: the effect never rises above the voice RMS; -5 dB is the quietest a
 # clearly audible accent may sit. The trim aims for -1 dB.
 AUDIBLE_DB = (-5.0, 0.0)
-AUDIBLE_TARGET_DB = -1.5
+AUDIBLE_TARGET_DB = -1.0
 PAUSE_MIN = 1.2          # a pause this long earns a riser
 OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
 
@@ -212,6 +213,16 @@ def sentence_groups(words: list, segments: list | None = None) -> list:
     return groups
 
 
+def beat_time(t: float) -> float:
+    """Place an effect at the first millisecond that is not before its beat."""
+    return math.ceil(round(float(t) * 1000.0, 6) - 1e-9) / 1000.0
+
+
+def beat_ms(t: float) -> int:
+    """The adelay value in ms: round up so an onset is never early."""
+    return int(round(beat_time(t) * 1000.0))
+
+
 def on_voice(t: float, words: list) -> dict | None:
     for w in words:
         if float(w.get("s", w.get("start", 0))) - OVERLAP_PAD <= t <= float(w.get("e", w.get("end", 0))) + OVERLAP_PAD:
@@ -228,13 +239,17 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         t = float(cut.get("out_time", cut.get("time", 0)) or 0)
         if not (0.4 < t < duration - 0.3):
             continue
+        # transitions.build_graph writes out_time as the midpoint of a used
+        # transition and as the join time of a hard cut: both are the beat.
         if cut.get("used"):
-            cands.append({"time": t, "type": "whoosh", "prio": 100,
+            cands.append({"time": beat_time(t), "beat_time": t, "beat": "transition_midpoint",
+                          "type": "whoosh", "prio": 100,
                           "reason": f"transition whoosh for {cut.get('type')} at cut {cut.get('index')}"})
         elif float(cut.get("pause") or 0) >= CUT_PAUSE:
             # a whoosh on every breath trim is the classic amateur tell: only
             # cuts that also end a phrase get one
-            cands.append({"time": t, "type": "whoosh", "prio": 90,
+            cands.append({"time": beat_time(t), "beat_time": t, "beat": "cut",
+                          "type": "whoosh", "prio": 90,
                           "reason": f"hard cut {cut.get('index')} after a "
                                     f"{float(cut.get('pause') or 0):.1f}s pause"})
     for a, b in zip(words, words[1:]):
@@ -242,7 +257,8 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         if gap >= PAUSE_MIN:
             at = max(float(a.get("e", 0)) + 0.10, float(b.get("s", 0)) - 1.0)
             if 0.4 < at < duration - 0.3:
-                cands.append({"time": round(at, 3), "type": "riser", "prio": 70,
+                cands.append({"time": beat_time(at), "beat_time": at, "beat": "pause",
+                              "type": "riser", "prio": 70,
                               "reason": f"long pause of {gap:.1f}s before the next line"})
     groups = sentence_groups(words, segments)
     level_of = {id(w): float(lv) for w, lv in zip(words, levels or [])}
@@ -262,7 +278,8 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
                 break
         key_at = float(key_word.get("s", key_word.get("start", 0)) or 0) if key_word else None
         if key_word is not None:
-            cands.append({"time": round(key_at, 3), "type": "impact", "prio": 80,
+            cands.append({"time": beat_time(key_at), "beat_time": key_at, "beat": "word",
+                          "type": "impact", "prio": 80,
                           "reason": f"impact on key word '{key_word.get('w')}' of the strongest line"})
         else:
             key_at = None
@@ -277,19 +294,26 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
                 continue
             loud = max(eligible, key=lambda w: level_of.get(id(w), 0.0))
             at = float(loud.get("s", loud.get("start", 0)) or 0)
-            cands.append({"time": round(at, 3), "type": "pop", "prio": 60,
+            cands.append({"time": beat_time(at), "beat_time": at, "beat": "word",
+                          "type": "pop", "prio": 60,
                           "reason": f"emphasis: '{loud.get('w')}' is the loudest word in its sentence"})
     # a pop lands as each motion card appears
     for card in cards or []:
         at = float(card.get("start") or 0)
         if 0.4 < at < duration - 0.3:
-            cands.append({"time": round(at, 3), "type": "pop", "prio": 85,
+            cands.append({"time": beat_time(at), "beat_time": at, "beat": "card_entrance",
+                          "type": "pop", "prio": 85,
                           "reason": f"pop on the {card.get('type') or 'motion'} card"})
+    # A frame-difference peak is a visual cue only when it sits on a cut. An
+    # unanchored motion whoosh has no beat to hit and is dropped.
+    cut_times = [float(c.get("out_time", c.get("time", 0)) or 0) for c in (cuts or [])]
     for peak in motion or []:
         t = float(peak["t"])
-        if 0.4 < t < duration - 0.3:
-            cands.append({"time": round(t, 3), "type": "whoosh", "prio": 50,
-                          "reason": f"motion cue: frame change {peak['score']} (above the median)"})
+        near = min(cut_times, key=lambda ct: abs(ct - t)) if cut_times else None
+        if near is not None and abs(near - t) <= 0.30 and 0.4 < near < duration - 0.3:
+            cands.append({"time": beat_time(near), "beat_time": near, "beat": "cut",
+                          "type": "whoosh", "prio": 50,
+                          "reason": f"motion cue {peak['score']} snapped to cut at {near:.2f}s"})
 
     # keep the strongest candidate inside MIN_GAP, then hold the density band
     cands.sort(key=lambda c: (-c["prio"], c["time"]))
@@ -322,7 +346,8 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
                 at = float(word.get("s", target)) if word else target
                 if not (0.4 < at < duration - 0.3) or any(abs(at - t) < MIN_GAP for t in times):
                     at = target
-                c = {"time": round(at, 3), "type": "click", "prio": 10,
+                c = {"time": beat_time(at), "beat_time": at, "beat": "cadence",
+                     "type": "click", "prio": 10,
                      "reason": "quiet cadence accent to maintain the one-per-10-second sound bed"}
             kept.append(c)
             times.append(c["time"])
@@ -345,7 +370,11 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         reason = c["reason"]
         if w:
             reason += f"; ducked to {gain:.0f} dB under the word '{w.get('w')}'"
-        out.append({"time": round(c["time"], 3), "type": c["type"], "gain_db": round(gain, 1),
+        bt = c.get("beat_time", c["time"])
+        out.append({"time": round(c["time"], 3), "beat_time": round(float(bt), 6),
+                    "beat": c.get("beat", "cut"),
+                    "offset_ms": round((float(c["time"]) - float(bt)) * 1000.0, 1),
+                    "type": c["type"], "gain_db": round(gain, 1),
                     "baseline_db": baseline, "raise_db": round(gain - baseline, 1),
                     "overlaps_voice": bool(w), "reason": reason})
     return out
@@ -545,9 +574,14 @@ def density(placements: list, duration: float) -> dict:
 
 
 def plan_table(placements: list) -> str:
-    lines = ["| # | time | type | level | reason |", "|---|---|---|---|---|"]
+    lines = ["| # | time | beat | offset | type | level | reason |",
+             "|---|---|---|---|---|---|---|"]
     for i, p in enumerate(placements, 1):
-        lines.append(f"| {i} | {p['time']:.2f} s | {p['type']} | {p['gain_db']:.1f} dB | {p['reason']} |")
+        beat = p.get("beat", "cut")
+        off = p.get("offset_ms")
+        off_txt = f"{off:+.1f} ms" if isinstance(off, (int, float)) else "-"
+        lines.append(f"| {i} | {p['time']:.3f} s | {beat} | {off_txt} | {p['type']} | "
+                     f"{p['gain_db']:.1f} dB | {p['reason']} |")
     return "\n".join(lines)
 
 
@@ -664,7 +698,9 @@ def main(argv=None) -> int:
                     silence = [{"start": round(at - hold, 3), "end": round(at, 3), "before": at,
                                 "why": "the profile holds a beat of silence before the key line"}]
                     if not any(abs(float(p["time"]) - at) < MIN_GAP for p in placements):
-                        placements.append({"time": at, "type": "impact", "gain_db": BASE_GAIN_DB,
+                        placements.append({"time": beat_time(at), "beat_time": round(at, 6),
+                                           "beat": "key_line", "offset_ms": round((beat_time(at) - at) * 1000, 1),
+                                           "type": "impact", "gain_db": BASE_GAIN_DB,
                                            "baseline_db": BASELINE_DB,
                                            "raise_db": round(BASE_GAIN_DB - BASELINE_DB, 1),
                                            "overlaps_voice": True,
@@ -688,8 +724,11 @@ def main(argv=None) -> int:
             # trim each effect into the audible band: up if it is buried, down if it
             # reaches the voice. Three passes are enough; the band is 13.5 dB wide.
             for _ in range(4):
+                # Pull anything above the voice or below the target up to the
+                # target; accents already near the voice stay where they are.
                 moves = [r for r in aud
-                         if r["delta_db"] > AUDIBLE_DB[1] or r["delta_db"] < AUDIBLE_DB[0]]
+                         if r["delta_db"] > AUDIBLE_DB[1]
+                         or r["delta_db"] < AUDIBLE_TARGET_DB - 0.25]
                 if not moves:
                     break
                 for row in moves:
@@ -702,11 +741,18 @@ def main(argv=None) -> int:
                     gain = float(p["gain_db"]) + (want - float(row["delta_db"]))
                     if gain >= floor:
                         p["gain_db"] = round(max(-24.0, min(12.0, gain)), 1)
+                    elif p.get("beat"):
+                        # A synced effect never leaves its visual beat. Clamp to
+                        # the old-mix floor instead of sliding early/late.
+                        p["gain_db"] = round(max(-24.0, min(12.0, floor)), 1)
+                        log(f"clamped {p['type']} at beat {p['time']:.3f}s to {p['gain_db']:.1f} dB "
+                            f"(voice {row['voice_rms_db']:.1f} dB)")
                     else:
-                        # going down would fall under the old mix: move the effect
+                        # legacy unsynced placement: slide to a quieter moment
                         moved = quieter_slot(p, lib, voice_wav, ref, offset, floor)
                         if moved:
                             p["time"], p["gain_db"] = moved
+                            p["offset_ms"] = round((float(p["time"]) - float(p.get("beat_time", p["time"]))) * 1000.0, 1)
                             log(f"moved {p['type']} to {moved[0]:.2f}s: the voice was too loud at "
                                 f"{row['time']:.2f}s for {MIN_RAISE_DB:.0f} dB above the old mix")
                         else:
@@ -715,6 +761,8 @@ def main(argv=None) -> int:
             placements.sort(key=lambda p: p["time"])
             for p in placements:
                 p["raise_db"] = round(float(p["gain_db"]) - float(p.get("baseline_db") or BASELINE_DB), 1)
+                if "beat_time" in p:
+                    p["offset_ms"] = round((float(p["time"]) - float(p["beat_time"])) * 1000.0, 1)
             out_path = work / "sfx-plan.json"
             if not args.dry_run:
                 write_json(out_path, {"schema": 1, "duration": round(duration, 3),
@@ -749,6 +797,20 @@ def main(argv=None) -> int:
             run.add_check("sfx_audible", "pass" if audible and under else "fail",
                           {"delta_db": [round(d, 1) for d in deltas], "under_voice": under},
                           f"peak {AUDIBLE_DB[0]:.0f}..{AUDIBLE_DB[1]:.0f} dB against the voice, never above it")
+            sync_rows = [{"i": i, "type": p["type"], "time": p["time"],
+                          "beat": p.get("beat"), "beat_time": p.get("beat_time"),
+                          "offset_ms": p.get("offset_ms")}
+                         for i, p in enumerate(placements, 1)]
+            sync_ok = bool(sync_rows) and all(
+                r["offset_ms"] is not None and r["offset_ms"] >= 0.0 and r["offset_ms"] <= 50.0
+                for r in sync_rows)
+            run.add_check("sfx_sync", "pass" if sync_ok else "fail",
+                          {"max_lead_ms": max([-float(r["offset_ms"]) for r in sync_rows
+                                               if r["offset_ms"] is not None] or [0.0]),
+                           "max_late_ms": max([float(r["offset_ms"]) for r in sync_rows
+                                               if r["offset_ms"] is not None] or [0.0]),
+                           "offsets": sync_rows},
+                          "no effect before its beat, <= 50 ms late")
             if silence:
                 run.add_check("silence_planned", "pass", len(silence), "silence before the key line")
             run.ok(output=str(out_path), artifacts=[str(out_path)],
@@ -778,7 +840,7 @@ def main(argv=None) -> int:
             cmd += ["-i", str(keep[p["type"]])]
         parts, labels = [], ["[0:a]"]
         for i, p in enumerate(plan, 1):
-            delay = int(float(p["time"]) * 1000)
+            delay = beat_ms(float(p["time"]))
             parts.append(f"[{i}:a]volume={p['gain_db']}dB,adelay={delay}|{delay}[s{i}]")
             labels.append(f"[s{i}]")
         parts.append("".join(labels) + f"amix=inputs={len(plan) + 1}:duration=first:"

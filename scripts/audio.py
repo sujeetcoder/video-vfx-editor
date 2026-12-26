@@ -75,7 +75,7 @@ def extras_graph(voice_chain: str, sfx: list, tp_lin: float, music_db: float = -
         labels.append("[duck]")
         idx += 1
     for i, p in enumerate(sfx):
-        ms = int(float(p["time"]) * 1000)
+        ms = int(round(float(p["time"]) * 1000.0))
         parts.append(f"[{idx}:a]volume={p['gain_db']}dB,aresample=48000,"
                      f"aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={ms}|{ms}[s{i}]")
         labels.append(f"[s{i}]")
