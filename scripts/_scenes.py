@@ -399,11 +399,20 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
         s0 = float(ins.get("start") or 0)
         d0 = float(ins.get("dur") or 0)
         target = max(units, key=lambda u: _overlaps(u["start"], u["end"], s0, s0 + max(d0, 0.1)))
+        # Sit on the b-roll that the credit belongs to: start with the insert and
+        # never run past its end, so the source is never shown over nothing.
+        src_start = max(0.2, s0 + 0.05)
+        src_room = s0 + max(d0, 0.1) - src_start
+        if src_room < MIN_SCENE_S:
+            src_start = max(0.2, s0)
+            src_room = s0 + max(d0, 0.1) - src_start
         cands.append({
-            "start": round(max(0.2, min(target["start"] + 0.05, duration - 3.3)), 2),
+            "start": round(min(src_start, duration - 3.3) if d0 <= 0 else src_start, 2),
+            "max_dur": round(src_room, 3) if d0 > 0 else None,
+            "broll_start": round(s0, 3), "broll_end": round(s0 + max(d0, 0.1), 3),
             "sentence": target["text"], "sentence_s": target["start"], "sentence_e": target["end"],
             "word_range": target.get("word_range"), "unit": target["index"],
-            "type": "source-card", "priority": 106,
+            "type": "source-card", "priority": 128,
             "reason": "b-roll on screen: show its credit so the source is clear",
             "detail": {"kicker": "स्रोत", "text": source_text, "credit": True},
             "covered": True, "presenter_only": False,
@@ -420,6 +429,8 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
             continue
         dur = cand["sentence_e"] - cand["sentence_s"]
         want = min(limit, max(MIN_SCENE_S, min(3.35, dur + 0.22)))
+        if cand.get("max_dur") is not None:
+            want = min(want, float(cand["max_dur"]))
         start = cand["start"]
         last_ok = (duration - (end_end - end_start + 0.35) if has_end else duration - 0.35)
         room = remaining_seconds - selected_total

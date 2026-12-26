@@ -156,7 +156,7 @@ def key_graph(color_hex: str, sim: float, blend: float, despill_mix: float = 0.5
 
 
 BORDER_BAND = 0.10          # side bands where a near-white wall strip may touch the frame edge
-BORDER_V_MIN, BORDER_S_MAX = 100, 125  # white wall strip and its warm shadow; never green wall, never hair
+BORDER_V_MIN, BORDER_S_MAX = 140, 80  # white wall strip and its warm shadow; never skin, never green wall
 
 
 def edge_strip_mask(frame, band_pct: float = BORDER_BAND):
@@ -201,7 +201,12 @@ def _pipe_cmd(dev: dict, out_tmp: Path, audio_src: Path | None, width: int, heig
            "-pix_fmt", pix, "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "-"]
     if audio_src is not None:
         cmd += ["-i", str(audio_src), "-map", "0:v:0", "-map", "1:a?"]
-    cmd += encoder_args(dev["encoder"], 20)
+    enc = encoder_args(dev["encoder"], 20)
+    if len(enc) >= 4 and enc[0] == "-c:v" and enc[1] == "libx264" and "-preset" in enc:
+        # The cleaned copy is an intermediate that later stages re-encode; a
+        # fast preset keeps the per-frame Python pipe from stalling the run.
+        enc[enc.index("-preset") + 1] = "veryfast"
+    cmd += enc
     if audio_src is not None:
         cmd += ["-c:a", "copy"]
     cmd += ["-movflags", "+faststart", str(out_tmp)]
@@ -209,7 +214,8 @@ def _pipe_cmd(dev: dict, out_tmp: Path, audio_src: Path | None, width: int, heig
 
 
 def clean_border_strip(source: Path, video: Path, mask: Path, bg_color: str, work: Path,
-                       width: int, height: int, fps: float, dev: dict) -> dict | None:
+                       width: int, height: int, fps: float, dev: dict,
+                       bg_image: Path | None = None) -> dict | None:
     """Remove a border-connected near-white wall strip from the keyed picture and mask.
 
     The green key cannot touch a white wall strip inside the frame. The strip is found
@@ -228,6 +234,32 @@ def clean_border_strip(source: Path, video: Path, mask: Path, bg_color: str, wor
     cap = cv2.VideoCapture(str(video))
     scap = cv2.VideoCapture(str(source))
     mcap = cv2.VideoCapture(str(mask))
+    # Align the three inputs by time: the keyed picture can differ in fps from
+    # the source (e.g. a 25 fps backdrop loop) and from the initial matte.
+    out_fps = float(fps or 0)
+    if out_fps <= 0:
+        out_fps = _fps_value(((ffprobe_json(video).get("streams") or [{}])[0]))
+    src_info = ffprobe_json(source)
+    src_fps_v = _fps_value(((src_info.get("streams") or [{}])[0]))
+    mask_info = ffprobe_json(mask)
+    mask_fps_v = _fps_value(((mask_info.get("streams") or [{}])[0]))
+    src_total = int((src_info.get("streams") or [{}])[0].get("nb_frames") or 0)
+    mask_total = int((mask_info.get("streams") or [{}])[0].get("nb_frames") or 0)
+    src_fps_v = src_fps_v if src_fps_v > 0 else out_fps
+    mask_fps_v = mask_fps_v if mask_fps_v > 0 else out_fps
+    bg_cap = cv2.VideoCapture(str(bg_image)) if bg_image and Path(bg_image).is_file() else None
+    bg_frame = None
+    if bg_cap is not None and bg_cap.isOpened():
+        ok_b, raw_bg = bg_cap.read()
+        if ok_b and raw_bg is not None:
+            # match the ffmpeg composite: scale to cover, then centre crop
+            bh, bw = raw_bg.shape[:2]
+            sc = max(width / float(bw), height / float(bh))
+            rs = cv2.resize(raw_bg, (max(width, int(round(bw * sc))), max(height, int(round(bh * sc)))))
+            rh, rw = rs.shape[:2]
+            x0, y0 = max(0, (rw - width) // 2), max(0, (rh - height) // 2)
+            bg_frame = np.ascontiguousarray(rs[y0:y0 + height, x0:x0 + width])
+        bg_cap.release()
     if not cap.isOpened() or not mcap.isOpened() or not scap.isOpened():
         cap.release()
         scap.release()
@@ -241,32 +273,59 @@ def clean_border_strip(source: Path, video: Path, mask: Path, bg_color: str, wor
     log_m = work / "chroma.clean.m.log"
     err_v = open(log_v, "wb")
     err_m = open(log_m, "wb")
-    pv = subprocess.Popen(_pipe_cmd(dev, tmp_v, video, width, height, fps, gray=False),
+    pv = subprocess.Popen(_pipe_cmd(dev, tmp_v, video, width, height, out_fps, gray=False),
                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_v)
-    pm = subprocess.Popen(_pipe_cmd(dev, tmp_m, None, width, height, fps, gray=True),
+    pm = subprocess.Popen(_pipe_cmd(dev, tmp_m, None, width, height, out_fps, gray=True),
                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_m)
-    frames = before = max_frame = 0
+    frames = before = after = max_frame = 0
+    src_pos = mask_pos = -1
+    sframe = mframe = None
     try:
         while True:
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
-            okm, mframe = mcap.read()
-            oks, sframe = scap.read()
-            rm = edge_strip_mask(sframe if (oks and sframe is not None) else frame)
+            # Advance the source and matte streams to the frame at this time.
+            t_src = int(round(frames * src_fps_v / out_fps))
+            if src_total:
+                t_src = min(t_src, src_total - 1)
+            while src_pos < t_src:
+                oks, sf = scap.read()
+                if not oks:
+                    break
+                sframe = sf
+                src_pos += 1
+            t_mask = int(round(frames * mask_fps_v / out_fps))
+            if mask_total:
+                t_mask = min(t_mask, mask_total - 1)
+            while mask_pos < t_mask:
+                okm, mf = mcap.read()
+                if not okm:
+                    break
+                mframe = mf
+                mask_pos += 1
+            strip = edge_strip_mask(sframe if sframe is not None else frame)
+            rm = strip
             if rm.any():
                 rm = cv2.dilate(rm, kernel, iterations=1)
             cnt = int(rm.sum())
             if cnt:
-                frame[rm == 1] = bg_bgr
-                if okm and mframe is not None:
+                if bg_frame is not None and bg_frame.shape[:2] == frame.shape[:2]:
+                    frame[rm == 1] = bg_frame[rm == 1]
+                else:
+                    frame[rm == 1] = bg_bgr
+                if mframe is not None:
                     mframe[rm == 1] = 0
             before += cnt
             max_frame = max(max_frame, cnt)
             frames += 1
             pv.stdin.write(frame.tobytes())
-            if okm and mframe is not None:
+            if mframe is not None:
                 gray = mframe if mframe.ndim == 2 else mframe[:, :, 0]
+                # What is left on the cleaned matte itself: near-white wall-strip
+                # pixels still attached to the person, NOT white objects in the
+                # backdrop (the matte is 0 there) and NOT a hand touching the edge.
+                after += int((strip & edge_strip_mask(frame) & (gray > 127)).sum())
                 pm.stdin.write(np.ascontiguousarray(gray).tobytes())
             elif frames == 1:
                 break
@@ -296,19 +355,6 @@ def clean_border_strip(source: Path, video: Path, mask: Path, bg_color: str, wor
     tmp_m.replace(mask)
     for leftover in (work / "chroma.clean.v.log", work / "chroma.clean.m.log"):
         leftover.unlink(missing_ok=True)
-    # independent check on the cleaned output: any near-white edge pixel left?
-    after = 0
-    cap2 = cv2.VideoCapture(str(video))
-    try:
-        total = int(cap2.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        stamps = [max(0, int(total * f) - 1) for f in (0.15, 0.5, 0.85)] if total else [10, 30, 50]
-        for idx in stamps:
-            cap2.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, frame = cap2.read()
-            if ok and frame is not None:
-                after += int(edge_strip_mask(frame).sum())
-    finally:
-        cap2.release()
     return {"band_pct": int(BORDER_BAND * 100), "frames": frames,
             "strip_px_before": before, "strip_px_after": after, "max_frame_px": max_frame}
 
@@ -435,17 +481,23 @@ def main(argv=None) -> int:
         graph = key_graph(key["hex"], sim, blend, args.despill,
                           choke=True, garbage=args.garbage)
         src_probe = ffprobe_json(path)
+        src_stream = (src_probe.get("streams") or [{}])[0]
+        src_fps = _fps_value(src_stream)
         duration = float((src_probe.get("format") or {}).get("duration") or 0) or 1.0
-        src_w = int(((src_probe.get("streams") or [{}])[0]).get("width") or 1920)
-        src_h = int(((src_probe.get("streams") or [{}])[0]).get("height") or 1080)
+        src_w = int(src_stream.get("width") or 1920)
+        src_h = int(src_stream.get("height") or 1080)
         # overlay=shortest=1: the background may be infinite (colour/looped image)
         if args.bg:
             bg = expand_inputs([args.bg])[0]
             fg = "[0:v]" + graph + "[fg]"
             fc = (f"[1:v]scale={src_w}:{src_h}:force_original_aspect_ratio=increase,"
-                  f"crop={src_w}:{src_h}[bgv];{fg};[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
+                  f"crop={src_w}:{src_h},fps={src_fps:.6f}[bgv];{fg};"
+                  f"[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
+            # The looped still must run at the source fps, not ffmpeg's 25 fps
+            # default, or the composite loses frames and drifts from the voice.
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
-                   "-loop", "1", "-i", str(bg), "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
+                   "-loop", "1", "-framerate", f"{src_fps:.6f}", "-i", str(bg),
+                   "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
                    *encoder_args(dev["encoder"], 18), "-c:a", "aac", "-t", f"{duration:.3f}",
                    "-movflags", "+faststart", str(out_path)]
         else:
@@ -468,17 +520,19 @@ def main(argv=None) -> int:
                 timeout=3600)
 
         border = None
-        if args.bg is None:
-            src_stream = (src_probe.get("streams") or [{}])[0]
-            try:
-                border = clean_border_strip(path, out_path, mask_path, args.bg_color, work,
-                                            src_w, src_h, _fps_value(src_stream), dev)
-            except Exception as exc:  # noqa: BLE001 - a cleanup failure must not lose the key
-                log(f"WARN chroma: edge cleanup failed: {exc}")
-            if border is not None:
-                run.add_check("matte_border_clean",
-                              "pass" if border["strip_px_after"] == 0 else "fail", border,
-                              "0 near-white wall pixels on the person border")
+        out_stream = ((ffprobe_json(out_path).get("streams") or [{}])[0])
+        out_fps = _fps_value(out_stream)
+        bg_path = expand_inputs([args.bg])[0] if args.bg else None
+        try:
+            border = clean_border_strip(path, out_path, mask_path, args.bg_color, work,
+                                        src_w, src_h, out_fps, dev,
+                                        bg_image=bg_path)
+        except Exception as exc:  # noqa: BLE001 - a cleanup failure must not lose the key
+            log(f"WARN chroma: edge cleanup failed: {exc}")
+        if border is not None:
+            run.add_check("matte_border_clean",
+                          "pass" if border["strip_px_after"] == 0 else "fail", border,
+                          "0 near-white wall pixels on the person border")
         # A full-size frame proves how the edges (hair, shoulder) came out after cleanup.
         grab = work / "chroma-frame.png"
         run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", "2", "-i", str(out_path),

@@ -54,6 +54,24 @@ def build(root: Path, args) -> dict:
     if not words:
         raise InvalidInput("no transcript for the caption review",
                            fix="run scripts/asr.py on the cut first")
+    # Project glossary repairs known ASR misspellings before the review file is
+    # written, so a cached transcript does not keep showing raw decoder typos.
+    try:
+        from _paths import edit_dir  # local import keeps build light
+        import asr as _asr  # noqa: E402
+        gloss_path = None
+        for name in ("glossary.txt", "glossary.json"):
+            cand = edit_dir(root) / name
+            if cand.is_file():
+                gloss_path = cand
+                break
+        if gloss_path is not None:
+            fixes = (_asr.load_glossary(gloss_path).get("fixes") or {})
+            if fixes:
+                words = [{**w, "w": _asr.fix_word(w.get("w", ""), fixes)} for w in words]
+                log(f"captions: applied glossary fixes to {len(words)} word(s)")
+    except Exception as exc:  # noqa: BLE001 - a glossary must never stop the review
+        log(f"WARN captions: glossary not applied: {exc}")
     plan_path = art.get("plan")
     plan = read_json(Path(plan_path), {}) if plan_path and Path(plan_path).is_file() else {}
     cap_cfg = plan.get("captions", {}) or {}

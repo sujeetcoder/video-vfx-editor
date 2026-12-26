@@ -242,3 +242,28 @@ def test_motion_gates_fail_untraced_long_band_and_short_hold(tmp_path):
     assert gates["motion_length"]["status"] == "fail"
     assert gates["motion_caption_band"]["status"] == "fail"
     assert gates["motion_readable_hold"]["status"] == "fail"
+
+
+def test_source_card_sits_on_its_b_roll():
+    words = [
+        {"w": "भारत", "s": 0.4, "e": 0.8}, {"w": "में", "s": 0.8, "e": 1.0},
+        {"w": "40", "s": 1.0, "e": 1.4}, {"w": "प्रतिशत", "s": 1.4, "e": 1.8},
+        {"w": "भ्रष्टाचार", "s": 1.8, "e": 2.2}, {"w": "है।", "s": 2.2, "e": 2.5},
+        {"w": "यह", "s": 20.0, "e": 20.2}, {"w": "सिस्टम", "s": 20.2, "e": 20.6},
+        {"w": "है।", "s": 20.6, "e": 21.0},
+        {"w": "आखिर", "s": 39.6, "e": 39.9}, {"w": "में", "s": 39.9, "e": 40.1},
+        {"w": "बदलाव", "s": 40.1, "e": 40.5}, {"w": "जरूरी", "s": 40.5, "e": 40.9},
+        {"w": "है।", "s": 40.9, "e": 41.2},
+    ]
+    tr = {"words": words, "segments": [
+        {"s": 0.4, "e": 2.5, "text": "भारत में 40 प्रतिशत भ्रष्टाचार है।"},
+        {"s": 20.0, "e": 21.0, "text": "यह सिस्टम है।"},
+        {"s": 39.6, "e": 41.2, "text": "आखिर में बदलाव जरूरी है।"}]}
+    inserts = [{"start": 39.52, "dur": 4.0, "in": 39.52, "creator": "X", "provider": "P",
+                "license": "L"}]
+    picked = scene_plan(tr, 60.0, broll_inserts=inserts, broll_requested=1,
+                        plan={"profile": {"numbers": {"graphic_max_s": 5.0}}})
+    cards = [c for c in picked["scenes"] if c["type"] == "source-card"]
+    assert cards, picked["scenes"]
+    c = cards[0]
+    assert c["start"] >= 39.52 and c["end"] <= 43.52

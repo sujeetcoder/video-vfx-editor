@@ -549,6 +549,9 @@ def main(argv=None) -> int:
                    or r["y"] < safe["top"] or r["y"] + r["h"] > height - safe["bottom"]]
         overlap_px = sum(rect_overlap(r, f) for r in rects for f in faces)
         bad = safe_zone_ok(lines, max_chars, max_words)
+        # caption_length measures character width only; a short 5-word row that
+        # fits inside the width budget is not a length failure.
+        over_chars = [ln for ln in lines if line_width(ln) > max_chars]
         # A one-word-per-line preset animates every cue: count the cues, not the
         # multi-word lines, or a full karaoke burn would report zero.
         # A one-word style (shorts-pop [1,1]) puts every word on its own cue; that
@@ -574,8 +577,8 @@ def main(argv=None) -> int:
                           "end": float(line[-1].get("e", 0)),
                           "words": len(line), "text": " ".join(w["w"] for w in line),
                           "rect": rect} for line, rect in zip(lines, rects)]})
-        run.add_check("caption_lines", "pass" if not bad else "warn", len(lines), "> 0")
-        run.add_check("caption_length", "pass" if not bad else "fail", len(bad),
+        run.add_check("caption_lines", "pass" if lines else "warn", len(lines), "> 0")
+        run.add_check("caption_length", "pass" if not over_chars else "fail", len(over_chars),
                       f"0 lines over {max_chars} chars")
         run.add_check("caption_style", "pass", style_name, "preset file loads")
         run.add_check("caption_safe_area", "pass" if not outside else "fail", len(outside),
