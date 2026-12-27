@@ -225,7 +225,7 @@ def report_gates(state: dict, duration: float) -> list:
             under = bool(audio_rows) and all(float(r["sfx_peak_db"]) <= float(r["voice_rms_db"])
                                              for r in audio_rows)
             in_band = bool(dv) and all(AUDIBLE_DB[0] - 0.25 <= v <= AUDIBLE_DB[1] for v in dv)
-            delivered_ok = bool(drows) and median_lift >= 0.05 and under and in_band
+            delivered_ok = bool(drows) and median_lift >= 0.12 and under and in_band
             out.append({"id": "sfx_delivered", "status": "pass" if delivered_ok else "fail",
                         "value": {"rows": len(drows), "median_mean_lift_db": round(median_lift, 3),
                                   "mean_lift_db": [round(float(r.get("lift_mean_db") or 0.0), 3) for r in drows],
@@ -233,7 +233,7 @@ def report_gates(state: dict, duration: float) -> list:
                                   "voice_window_s": sorted({r.get("voice_window_s") for r in drows if r.get("voice_window_s")}),
                                   "sfx_vs_voice_db": [round(v, 2) for v in dv],
                                   "under_voice": under},
-                        "target": "measured on the final mix: SFX adds mean energy (median >= 0.05 dB) and stays under voice",
+                        "target": "measured on the final mix: SFX adds mean energy (median >= 0.12 dB) and stays under voice",
                         "fix": None if delivered_ok else
                         "check audio.py delivery log and the sfx gain in sfx.py"})
         silence = sfx.get("silence") or []

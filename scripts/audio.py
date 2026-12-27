@@ -335,10 +335,15 @@ def main(argv=None) -> int:
                             or ref_short.get("peak_db") is None or after.get("mean_db") is None
                             or after.get("peak_db") is None):
                         continue
+                    # the accent must stay under the local syllable as well as the
+                    # 2 s speaker level; pauses still refer to the 2 s level floor
+                    voice_mean = max(float(voice["mean_db"]), float(ref_short["mean_db"]))
                     if kind not in peaks:
                         peaks[kind] = peak_db(lib_dir / f"{kind}.wav")
                     wav_peak = peaks[kind]
-                    voice_rms = float(voice["mean_db"])
+                    voice_rms = voice_mean
+                    voice_window_s = (2.0 if float(voice["mean_db"]) >= float(ref_short["mean_db"])
+                                      else lift_span)
                     ref_mean = float(ref_short["mean_db"])
                     ref_peak = float(ref_short["peak_db"])
                     after_mean = float(after["mean_db"])
@@ -348,7 +353,7 @@ def main(argv=None) -> int:
                         "time": t0, "type": kind,
                         "gain_db": float(p.get("gain_db", 0.0)),
                         "voice_rms_db": round(voice_rms, 2), "voice_peak_db": round(ref_peak, 2),
-                        "voice_window_s": 2.0, "lift_window_s": lift_span,
+                        "voice_window_s": voice_window_s, "lift_window_s": lift_span,
                         "ref_window_mean_db": round(ref_mean, 3),
                         "after_peak_db": after["peak_db"], "after_mean_db": after["mean_db"],
                         "wav_peak_db": wav_peak, "sfx_peak_db": sfx_peak,

@@ -31,7 +31,7 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_j
                     record_stage, run_cmd, work_dir, write_json)
 
 KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh")
-LIBRARY_VERSION = 3     # bump when a synth recipe changes: cached wavs rebuild
+LIBRARY_VERSION = 4     # bump when a synth recipe changes: cached wavs rebuild
 # type -> (seconds, lavfi source). Envelopes use afade, never volume expressions:
 # the expression form evaluates t before the first frame and logs NaN.
 LIBRARY = {
@@ -44,14 +44,16 @@ LIBRARY = {
     "riser": (1.00, "aevalsrc=exprs='0.42*sin(2*PI*(180+640*t)*t)':d=1.0:s=48000,"
                     "afade=t=in:st=0:d=0.85:curve=exp,afade=t=out:st=0.95:d=0.05"),
     # body thump plus a bright transient: a hard, audible key-word hit
-    "impact": (0.62, "aevalsrc=exprs='0.95*sin(2*PI*54*t)*exp(-7*t)"
-                     "+0.42*sin(2*PI*118*t)*exp(-22*t)"
-                     "+0.38*sin(2*PI*2400*t)*exp(-70*t)':d=0.62:s=48000,"
-                     "aecho=0.7:0.45:16:0.16"),
+    # (a slower body decay keeps RMS up at the same peak, so the hit reads in mean level)
+    "impact": (0.75, "aevalsrc=exprs='0.95*sin(2*PI*54*t)*exp(-4.5*t)"
+                     "+0.42*sin(2*PI*118*t)*exp(-16*t)"
+                     "+0.38*sin(2*PI*2400*t)*exp(-70*t)':d=0.75:s=48000,"
+                     "afade=t=out:st=0.58:d=0.17,aecho=0.7:0.45:16:0.16"),
     # a tiny bright marker under a word
     "click": (0.05, "aevalsrc=exprs='0.70*sin(2*PI*2800*t)*exp(-85*t)':d=0.05:s=48000"),
-    # mouth pop: brighter falling pluck
-    "pop": (0.11, "aevalsrc=exprs='0.60*sin(2*PI*(760-3200*t)*t)*exp(-34*t)':d=0.11:s=48000"),
+    # mouth pop: brighter falling pluck with a fuller tail so its mean level is audible
+    "pop": (0.19, "aevalsrc=exprs='0.60*sin(2*PI*(760-3200*t)*t)*exp(-13*t)':d=0.19:s=48000,"
+                   "afade=t=out:st=0.13:d=0.06"),
     # brighter, shorter air for picture transitions / cards
     "swoosh": (0.36, "anoisesrc=color=white:duration=0.36:amplitude=0.98,"
                      "highpass=f=900,lowpass=f=10000,"
@@ -73,11 +75,13 @@ LOW_GAIN_DB = -11.0
 BASELINE_DB = -14.0          # what the previous mix used, per level
 LOW_BASELINE_DB = -20.0
 MIN_RAISE_DB = 3.0           # the gate: at least 3 dB louder than the old mix
-# Effect peak vs the DELIVERED voice RMS at that moment. The top of the band is
-# 0 dB: the effect never rises above the voice RMS; -5 dB is the quietest a
-# clearly audible accent may sit. The trim aims for -1 dB.
+# Effect peak vs the DELIVERED voice RMS at that moment. The reference is the
+# louder of the 2 s speaker level and the local effect-window level, so an accent
+# under a loud syllable is trimmed against that syllable, not a quiet average;
+# in a pause the 2 s floor keeps it at speaker level. The top of the band is 0 dB:
+# the effect never rises above the voice RMS. The trim aims for -0.5 dB.
 AUDIBLE_DB = (-5.0, 0.0)
-AUDIBLE_TARGET_DB = -1.0
+AUDIBLE_TARGET_DB = -0.5
 PAUSE_MIN = 1.2          # a pause this long earns a riser
 OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
 
@@ -545,15 +549,24 @@ def audibility(placements: list, lib: dict, voice_wav: Path,
         if p["type"] not in cache:
             cache[p["type"]] = peak_db(Path(wav))
         peak = cache[p["type"]]
-        raw = rms_at(voice_wav, float(p["time"]), window=2.0)
+        t = float(p["time"])
+        raw = rms_at(voice_wav, t, window=2.0)
+        eff_dur = float((LIBRARY.get(p["type"]) or (0.5, ""))[0] or 0.5)
+        local_span = round(max(0.25, min(0.5, eff_dur)), 2)
+        local = rms_at(voice_wav, t, window=local_span)
         if peak is None or raw is None:
             continue
         if offset is not None:
             voice = round(raw + float(offset), 2)
+            local_db = round(local + float(offset), 2) if local is not None else None
         elif voice_ref is not None:
             voice = round(voice_ref, 2)
+            local_db = local
         else:
             voice = raw
+            local_db = local
+        if local_db is not None:
+            voice = max(voice, local_db)
         sfx_peak = round(peak + float(p["gain_db"]), 2)
         out.append({"time": p["time"], "type": p["type"], "gain_db": p["gain_db"],
                     "raise_db": p.get("raise_db"), "sfx_peak_db": sfx_peak,
