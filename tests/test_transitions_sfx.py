@@ -227,3 +227,37 @@ def test_sfx_sync_gate_fails_on_lead_and_late_effects(tmp_path):
              "offset_ms": 80.0}]
     plan.write_text(json.dumps({"placements": late}), encoding="utf-8")
     assert check.sfx_sync_gates(state)[0]["status"] == "fail"
+
+
+def test_sfx_delivered_gate_fails_when_one_effect_adds_little(tmp_path):
+    import check
+    placements = [
+        {"time": 1.0, "type": "pop", "gain_db": -8.0, "raise_db": 6.0, "baseline_db": -14.0},
+        {"time": 5.0, "type": "whoosh", "gain_db": -9.0, "raise_db": 5.0, "baseline_db": -14.0},
+    ]
+    audibility = [
+        {"time": 1.0, "type": "pop", "delta_db": -0.4, "sfx_peak_db": -15.4, "voice_rms_db": -15.0},
+        {"time": 5.0, "type": "whoosh", "delta_db": -0.4, "sfx_peak_db": -15.4, "voice_rms_db": -15.0},
+    ]
+    plan = tmp_path / "sfx-plan.json"
+    plan.write_text(json.dumps({"placements": placements, "audibility": audibility}), encoding="utf-8")
+    delivery = tmp_path / "delivery.json"
+
+    def gate_for(whoosh_lift):
+        rows = [
+            {"time": 1.0, "type": "pop", "lift_mean_db": 0.25, "lift_window_s": 0.25,
+             "delta_db": -0.4, "sfx_peak_db": -15.4, "voice_rms_db": -15.0},
+            {"time": 5.0, "type": "whoosh", "lift_mean_db": whoosh_lift, "lift_window_s": 0.5,
+             "delta_db": -0.4, "sfx_peak_db": -15.4, "voice_rms_db": -15.0},
+        ]
+        delivery.write_text(json.dumps({"rows": rows}), encoding="utf-8")
+        state = {"artifacts": {"sfx": str(plan)},
+                 "stages": {"audio": {"delivery": str(delivery)}}}
+        return next(g for g in check.report_gates(state, 30.0) if g["id"] == "sfx_delivered")
+
+    low = gate_for(0.08)
+    assert low["status"] == "fail"
+    assert low["value"]["min_mean_lift_db"] == 0.08
+    assert [r["time"] for r in low["value"]["below_0_12"]] == [5.0]
+    ok = gate_for(0.20)
+    assert ok["status"] == "pass" and ok["value"]["min_mean_lift_db"] == 0.2

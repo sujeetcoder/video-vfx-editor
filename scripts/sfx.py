@@ -31,15 +31,18 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_j
                     record_stage, run_cmd, work_dir, write_json)
 
 KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh")
-LIBRARY_VERSION = 4     # bump when a synth recipe changes: cached wavs rebuild
+LIBRARY_VERSION = 9     # bump when a synth recipe changes: cached wavs rebuild
 # type -> (seconds, lavfi source). Envelopes use afade, never volume expressions:
 # the expression form evaluates t before the first frame and logs NaN.
 LIBRARY = {
-    # air moving past: fast pink-noise slap with a punchy short attack
-    "whoosh": (0.50, "anoisesrc=color=pink:duration=0.50:amplitude=0.98,"
+    # air moving past: pink-noise body with a punchy attack. The compressor and
+    # limiter cut the crest factor from ~16 dB to ~13 dB, so the whoosh keeps its
+    # mean level once its peak is trimmed under the voice; a raw noise slap was
+    # all peak and almost no body, so it added no audible energy under a loud line.
+    "whoosh": (0.50, "anoisesrc=color=pink:duration=0.50:amplitude=1.0,"
                      "highpass=f=220,lowpass=f=7200,"
-                     "afade=t=in:st=0:d=0.06:curve=tri,afade=t=out:st=0:d=0.50:curve=tri,"
-                     "aecho=0.8:0.3:8:0.10,volume=4.5"),
+                     "afade=t=in:st=0:d=0.02:curve=tri,afade=t=out:st=0.44:d=0.06:curve=tri,"
+                     "alimiter=limit=0.18:level=false"),
     # build-up: sine that climbs 180 -> 820 Hz while the level swells
     "riser": (1.00, "aevalsrc=exprs='0.42*sin(2*PI*(180+640*t)*t)':d=1.0:s=48000,"
                     "afade=t=in:st=0:d=0.85:curve=exp,afade=t=out:st=0.95:d=0.05"),
@@ -48,12 +51,15 @@ LIBRARY = {
     "impact": (0.75, "aevalsrc=exprs='0.95*sin(2*PI*54*t)*exp(-4.5*t)"
                      "+0.42*sin(2*PI*118*t)*exp(-16*t)"
                      "+0.38*sin(2*PI*2400*t)*exp(-70*t)':d=0.75:s=48000,"
-                     "afade=t=out:st=0.58:d=0.17,aecho=0.7:0.45:16:0.16"),
+                     "afade=t=out:st=0.58:d=0.17,aecho=0.7:0.45:16:0.16,"
+                     "acompressor=threshold=0.25:ratio=6:attack=2:release=100:makeup=2.0,"
+                     "alimiter=limit=0.70:level=false"),
     # a tiny bright marker under a word
     "click": (0.05, "aevalsrc=exprs='0.70*sin(2*PI*2800*t)*exp(-85*t)':d=0.05:s=48000"),
-    # mouth pop: brighter falling pluck with a fuller tail so its mean level is audible
-    "pop": (0.19, "aevalsrc=exprs='0.60*sin(2*PI*(760-3200*t)*t)*exp(-13*t)':d=0.19:s=48000,"
-                   "afade=t=out:st=0.13:d=0.06"),
+    # mouth pop: brighter falling pluck with a fuller body (crest ~7 dB) so its
+    # mean level is audible once its peak is trimmed under the voice
+    "pop": (0.19, "aevalsrc=exprs='0.60*sin(2*PI*(760-2600*t)*t)*exp(-5.5*t)':d=0.19:s=48000,"
+                   "afade=t=out:st=0.16:d=0.03,alimiter=limit=0.65:level=false"),
     # brighter, shorter air for picture transitions / cards
     "swoosh": (0.36, "anoisesrc=color=white:duration=0.36:amplitude=0.98,"
                      "highpass=f=900,lowpass=f=10000,"
@@ -81,7 +87,7 @@ MIN_RAISE_DB = 3.0           # the gate: at least 3 dB louder than the old mix
 # in a pause the 2 s floor keeps it at speaker level. The top of the band is 0 dB:
 # the effect never rises above the voice RMS. The trim aims for -0.5 dB.
 AUDIBLE_DB = (-5.0, 0.0)
-AUDIBLE_TARGET_DB = -0.5
+AUDIBLE_TARGET_DB = -0.2
 PAUSE_MIN = 1.2          # a pause this long earns a riser
 OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
 
@@ -401,9 +407,12 @@ def important_line(words: list, levels: list | None, segments: list | None = Non
     return round(float(best[0].get("s", best[0].get("start", 0)) or 0), 3)
 
 
-def rms_at(wav: Path, t: float, window: float = 0.4, sr: int = 16000) -> float | None:
+def rms_at(wav: Path, t: float, window: float = 0.4, align: str = "center",
+           sr: int = 16000) -> float | None:
     """Voice RMS right where an effect lands, in dBFS.
 
+    align='center' looks around t; align='onset' starts at t, the moment the
+    effect begins, because a synced effect has no audio before its beat.
     Reads the PCM frames through the wave module: np.fromfile on a .wav also
     reads the 44-byte RIFF header as audio, which made the first window look
     up to 1.7 dB louder than it is.
@@ -422,15 +431,16 @@ def rms_at(wav: Path, t: float, window: float = 0.4, sr: int = 16000) -> float |
             frames = wf.getnframes()
             if wf.getsampwidth() != 2:
                 return None
-            a = max(0, int((t - window / 2) * rate))
-            b = min(frames, int((t + window / 2) * rate))
+            start = float(t) if align == "onset" else float(t) - window / 2.0
+            a = max(0, int(start * rate))
+            b = min(frames, int((start + window) * rate))
             if b <= a:
                 return None
             wf.setpos(a)
             raw = wf.readframes(b - a)
         data = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
-        if channels > 1:
-            data = data.reshape(-1, channels).mean(axis=1)
+        # RMS over every channel sample, the same measure ffmpeg astats uses for
+        # the delivered mix; averaging L/R first under-read a stereo voice.
     except (OSError, wave.Error):
         return None
     rms = float(np.sqrt(np.mean(data ** 2))) if len(data) else 0.0
@@ -506,7 +516,7 @@ def delivered_voice_wav(path: Path, plan: dict, work: Path, target: float) -> Pa
     """
     try:
         from audio import build_chain, pad_chain, parse_loudnorm, stream_ends  # noqa: E402
-        tp = float((plan.get("output") or {}).get("true_peak", -1.0)) - 0.8
+        tp = float((plan.get("output") or {}).get("true_peak", -1.0)) - 2.0
         hp = int((plan.get("audio") or {}).get("highpass", 80))
         base = build_chain(denoise=True, dehum=True, deess=True, highpass=hp,
                            loudness=target, true_peak=tp)
@@ -553,7 +563,7 @@ def audibility(placements: list, lib: dict, voice_wav: Path,
         raw = rms_at(voice_wav, t, window=2.0)
         eff_dur = float((LIBRARY.get(p["type"]) or (0.5, ""))[0] or 0.5)
         local_span = round(max(0.25, min(0.5, eff_dur)), 2)
-        local = rms_at(voice_wav, t, window=local_span)
+        local = rms_at(voice_wav, t, window=local_span, align="onset")
         if peak is None or raw is None:
             continue
         if offset is not None:

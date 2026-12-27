@@ -82,7 +82,10 @@ def extras_graph(voice_chain: str, sfx: list, tp_lin: float, music_db: float = -
         idx += 1
     parts.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:"
                                    f"dropout_transition=0:normalize=0[mix]")
-    parts.append(f"[mix]alimiter=limit={tp_lin:.4f}:level=false[a]")
+    # A fast attack and short release clamp only the peaks that cross the ceiling.
+    # The default 50 ms release ducked the whole line after one peak, so an effect
+    # on a loud syllable lost its added energy to the limiter.
+    parts.append(f"[mix]alimiter=limit={tp_lin:.4f}:level=false:attack=1:release=10[a]")
     return ";".join(parts)
 
 
@@ -141,13 +144,18 @@ def pad_chain(chain: str, video_duration: float) -> str:
             f"atrim=start=0:end={video_duration:.3f}")
 
 
-def _window_levels(path: Path, t: float, span: float = 0.5) -> dict:
+def _window_levels(path: Path, t: float, span: float = 0.5, align: str = "center") -> dict:
     """Peak and mean level of a window in a real audio stream, to 0.001 dB.
 
     astats prints six decimals, while volumedetect prints one: a short pop that
-    adds 0.08 dB to a 0.5 s window must not round to zero or 0.1.
+    adds 0.08 dB to a 0.5 s window must not round to zero or 0.1. align='onset'
+    starts the window at t: an effect never sounds before its beat, so a window
+    centred at the beat measured half a silent lead-in and diluted every lift.
     """
-    start = max(0.0, float(t) - span / 2.0)
+    if align == "onset":
+        start = max(0.0, float(t))
+    else:
+        start = max(0.0, float(t) - span / 2.0)
     rc, out = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "info",
                        "-ss", f"{start:.3f}", "-t", f"{span:.3f}", "-i", str(path),
                        "-vn", "-af", "astats=metadata=0:reset=0", "-f", "null", "-"], timeout=300)
@@ -191,10 +199,12 @@ def main(argv=None) -> int:
         target = args.loudness if args.loudness is not None else float(
             (plan.get("output") or {}).get("loudness", -14.0))
         work = work_dir(root, f"p-{path.stem}")
-        # PCM intermediate: export is the only lossy audio encode, so loudnorm's
-        # TP target only needs headroom for AAC's own overshoot.
+        # PCM intermediate: export is the only lossy audio encode. The voice
+        # chain aims 2 dB under the plan's true-peak ceiling: that headroom lets
+        # sound effects add energy on a loud line without the final limiter
+        # clamping the voice and absorbing the effect.
         out_path = Path(args.out) if args.out else work / "audio.mov"
-        tp = float((plan.get("output") or {}).get("true_peak", -1.0)) - 0.8
+        tp = float((plan.get("output") or {}).get("true_peak", -1.0)) - 2.0
         chain = build_chain(denoise=not args.no_denoise, dehum=True, deess=True,
                             highpass=int((plan.get("audio") or {}).get("highpass", 80)),
                             loudness=target, true_peak=tp)
@@ -327,10 +337,11 @@ def main(argv=None) -> int:
                         spans[kind] = round(max(0.25, min(0.5, dur)), 2)
                     lift_span = spans[kind]
                     # speaker level over 2 s (a pause still refers to the voice),
-                    # lift over a window matched to the effect on both files
+                    # lift over the effect's own window, starting at its onset,
+                    # matched to the effect on both files
                     voice = _window_levels(ref_path, t0, span=2.0)
-                    ref_short = _window_levels(ref_path, t0, span=lift_span)
-                    after = _window_levels(out_path, t0, span=lift_span)
+                    ref_short = _window_levels(ref_path, t0, span=lift_span, align="onset")
+                    after = _window_levels(out_path, t0, span=lift_span, align="onset")
                     if (voice.get("mean_db") is None or ref_short.get("mean_db") is None
                             or ref_short.get("peak_db") is None or after.get("mean_db") is None
                             or after.get("peak_db") is None):
