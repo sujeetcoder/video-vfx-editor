@@ -267,3 +267,16 @@ def test_source_card_sits_on_its_b_roll():
     assert cards, picked["scenes"]
     c = cards[0]
     assert c["start"] >= 39.52 and c["end"] <= 43.52
+
+
+def test_diagram_has_three_to_five_meaningful_steps():
+    from _scenes import diagram_parts
+    for text in (
+        "पहले भ्रष्टाचार था लेकिन अब पारदर्शिता है।",
+        "नहीं इसलिए हमें कैसी क्रांति चाहिए सविधान और जनता की ताकत।",
+        "यह एक टेस्ट है।",
+    ):
+        parts = diagram_parts(text)
+        assert 3 <= len(parts["steps"]) <= 5
+        assert all(isinstance(s, str) and s.strip() for s in parts["steps"])
+        assert parts["a"] and parts["b"]

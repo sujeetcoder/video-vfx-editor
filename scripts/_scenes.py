@@ -211,7 +211,20 @@ def diagram_parts(text: str) -> dict:
     a, b = short(a, keep_last=True), short(b)
     if norm(a) == norm(b):
         b = "आगे" if norm(a) != norm("आगे") else "बदलाव"
-    return {"a": a, "b": b}
+    # 3-5 connected steps for the diagram layout: use the sentence's own clauses
+    # when it has 3-5, else build an A -> change -> B chain.
+    clause_shorts = [short(c, keep_last=True) for c in split_clauses(raw)]
+    clause_shorts = [c for c in clause_shorts if c and len(c) >= 2]
+    if 3 <= len(clause_shorts) <= 5:
+        steps = clause_shorts
+    else:
+        mids = [c for c in clause_shorts if norm(c) not in (norm(a), norm(b), "आगे", "बदलाव")]
+        if mids:
+            steps = [a] + mids[:3] + [b]
+            steps = steps[:5] if len(steps) >= 3 else [a, "बदलाव", b]
+        else:
+            steps = [a, "बदलाव", b]
+    return {"a": a, "b": b, "steps": steps}
 
 
 def _diagram_ok(parts: dict) -> bool:
@@ -361,8 +374,9 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
             parts = diagram_parts(text)
             if _diagram_ok(parts):
                 looks.append(("diagram", 100 + (12 if empty_here else 0) + (8 if is_claim else 0),
-                              "contrast/flow in the line can be shown as A -> B",
-                              {"a": parts["a"], "b": parts["b"], "kicker": "फ़र्क़"}))
+                              "contrast/flow in the line can be shown as connected steps",
+                              {"a": parts["a"], "b": parts["b"], "steps": parts["steps"],
+                               "kicker": "फ़र्क़"}))
         # main claim or a presenter-only stretch -> phrase emphasis
         if is_claim or claim_hits >= 2 or presenter_only:
             why = ("main claim line: the sentence carries the point"

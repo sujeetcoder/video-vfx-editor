@@ -797,159 +797,209 @@ function buildStat() {
   };
 }
 
-// ---- scene 3: diagram (A -> B flow) ---------------------------------------
+// ---- scene 3: diagram (3-5 connected nodes) --------------------------------
 function buildDiagram() {
   const g = new THREE.Group();
   const VERT = !LANDSCAPE;
-  const nodeW = 2.25, nodeH = 1.18, nodeD = 0.20;
-  const posA = VERT ? [0, 0.92] : [-1.58, 0.0];
-  const posB = VERT ? [0, -0.72] : [1.58, 0.0];
-  const fitTx = (txt) => makeTextTex({ text: txt, tw: 760, px: 88, minPx: 46, maxW: 620, maxLines: 2, padX: 46, padTop: 36, align: "center" });
-
-  function node(label, pos, color) {
-    const ng = new THREE.Group();
-    const slab = slabMesh(nodeW, nodeH, nodeD, 0x0e1830, { opacity: 0.94, rough: 0.4, metal: 0.3, r: 0.2 });
-    ng.add(slab);
-    const face = new THREE.Mesh(
-      new THREE.PlaneGeometry(nodeW - 0.18, nodeH - 0.18),
-      new THREE.MeshStandardMaterial({ color: 0x162644, roughness: 0.5, metalness: 0.15, transparent: true, opacity: 0.75 }),
-    );
-    face.material.userData.baseOpacity = 0.75;
-    face.position.z = nodeD / 2 + 0.012;
-    ng.add(face);
-    const fit = fitTx(label);
-    addTextPlane(ng, fit, { x: 0, y: 0, z: nodeD / 2 + 0.06, order: 6 });
-    const strip = addGlowBox(ng, nodeW * 0.62, 0.075, 0.08, color, 1, 1.5);
-    strip.position.set(0, nodeH / 2 + 0.04, nodeD / 2 + 0.04);
-    const strip2 = addGlowBox(ng, 0.30, 0.05, 0.06, color, 0.8, 1.2);
-    strip2.position.set(0, -nodeH / 2 - 0.04, nodeD / 2 + 0.02);
-    ng.position.set(pos[0], pos[1], 0.05);
-    g.add(ng);
-    return { group: ng, slab, face, strip, strip2, x: pos[0], y: pos[1] };
+  let labels = String(args.steps || "").split("|").map((s) => s.trim()).filter(Boolean);
+  if (labels.length < 3) labels = [A_TEXT || "पहले", "बदलाव", B_TEXT || "आगे"];
+  if (labels.length > 5) labels = labels.slice(0, 5);
+  const n = labels.length;
+  const panelW = VERT ? 3.9 : 5.55, panelH = VERT ? 5.5 : 3.85;
+  const headerY = panelH / 2 - 0.40;
+  const nodeW = VERT ? 2.55 : (n === 3 ? 1.50 : (n === 4 ? 2.10 : 1.38));
+  const nodeH = VERT ? 1.00 : (n === 3 ? 1.30 : 0.90);
+  let pos;
+  if (VERT) {
+    const span = n === 3 ? 1.55 : (n === 4 ? 1.70 : 1.85);
+    pos = labels.map((_, i) => [0, 0.55 - (i - (n - 1) / 2) * span * 0.75]);
+  } else if (n === 3) {
+    pos = [[-1.72, -0.10], [0, -0.10], [1.72, -0.10]];
+  } else if (n === 4) {
+    pos = [[-1.34, 0.56], [1.34, 0.56], [1.34, -0.80], [-1.34, -0.80]];
+  } else {
+    pos = [[-1.70, 0.56], [0, 0.56], [1.70, 0.56], [0.85, -0.80], [-0.85, -0.80]];
   }
-  const nodeA = node(A_TEXT, posA, ACCENT);
-  const nodeB = node(B_TEXT, posB, ACCENT2);
+  const halo = addHalo(g, { x: 0, y: -0.05, z: -0.5, w: panelW + 1.3, h: panelH + 0.5,
+    color: ACCENT2, opacity: 0.25 });
+  const accentLines = addAccentLines(g, 5, panelW + 1.6, panelH + 1.3, { seed: 303, z: -0.6 });
+  const panel = slabMesh(panelW, panelH, 0.16, 0x0a1222, { opacity: 0.92, rough: 0.32, metal: 0.36, r: 0.26 });
+  g.add(panel);
+  const inset = new THREE.Mesh(new THREE.PlaneGeometry(panelW - 0.22, panelH - 0.22),
+    new THREE.MeshStandardMaterial({ color: 0x13223d, roughness: 0.55, metalness: 0.15, transparent: true, opacity: 0.52 }));
+  inset.material.userData.baseOpacity = 0.52;
+  inset.position.z = 0.092;
+  g.add(inset);
 
-  // arrow: shaft box + cone head + 3 travelling dots, built along +X then rotated for portrait
-  const arrowG = new THREE.Group();
-  const shaftStart = VERT ? -0.25 : -0.40;
-  const shaftLen = 0.92;
-  const shaftMat = glowMat("#EAF3FF", 0.95, 1.1);
-  const shaft = new THREE.Mesh(new THREE.BoxGeometry(shaftLen, 0.085, 0.085), shaftMat);
-  shaft.position.set(shaftStart, 0, 0.22);
-  shaft.castShadow = true;
-  arrowG.add(shaft);
-  const headMat = glowMat(ACCENT, 1, 1.4);
-  const head = new THREE.Mesh(new THREE.ConeGeometry(0.21, 0.46, 4), headMat);
-  head.rotation.z = -Math.PI / 2;
-  head.rotation.x = Math.PI / 4;
-  head.position.set(shaftStart + shaftLen + 0.17, 0, 0.22);
-  head.castShadow = true;
-  arrowG.add(head);
-  const dots = [];
-  for (let i = 0; i < 3; i += 1) {
-    const dm = new THREE.MeshBasicMaterial({ color: new THREE.Color(i === 1 ? ACCENT2 : ACCENT), transparent: true, opacity: 0.95, toneMapped: false });
-    dm.userData.baseOpacity = 0.95;
-    const d = new THREE.Mesh(new THREE.SphereGeometry(0.065, 12, 12), dm);
-    d.position.set(shaftStart, 0.16, 0.30);
-    arrowG.add(d);
-    dots.push(d);
-  }
-  if (VERT) arrowG.rotation.z = -Math.PI / 2;
-  const arrowY = VERT ? 0.10 : 0.0;
-  arrowG.position.y = arrowY;
-  g.add(arrowG);
-
-  const kFit = KICKER ? makeLineTex({ text: KICKER, tw: 1100, px: 56, minPx: 38, maxW: 880, maxLines: 1, padX: 50, padTop: 18, align: "center", color: ACCENT, letterSpacing: 2 }) : null;
+  const kFit = KICKER ? makeLineTex({ text: KICKER, tw: 1400, px: 64, minPx: 40, maxW: 1100,
+    maxLines: 1, padX: 70, padTop: 16, align: "center", color: ACCENT, letterSpacing: 2 }) : null;
   let kPlane = null;
-  if (kFit) {
-    kPlane = addTextPlane(g, kFit, { x: 0, y: VERT ? 1.85 : 1.32, z: 0.12, order: 6 });
-  }
-  // tiny step chips under the title: 1 -> 2
-  const stepMats = [glowMat(ACCENT, 0.85, 1.0), glowMat(ACCENT2, 0.85, 1.0)];
-  const steps = stepMats.map((m, i) => {
-    const d = new THREE.Mesh(new THREE.BoxGeometry(0.20, 0.055, 0.05), m);
-    d.position.set((i === 0 ? -0.42 : 0.42), VERT ? 1.55 : 1.02, -0.15);
-    g.add(d);
-    return d;
+  if (kFit) kPlane = addTextPlane(g, kFit, { x: 0, y: headerY, z: 0.26, order: 9 });
+  const headBar = addGlowBox(g, 1.15, 0.060, 0.05, ACCENT, 0.95, 1.4);
+  headBar.position.set(0, headerY - 0.34, 0.16);
+  const headBar2 = addGlowBox(g, 0.42, 0.045, 0.045, ACCENT2, 0.85, 1.2);
+  headBar2.position.set(0, headerY - 0.45, 0.15);
+
+  const nodes = [];
+  labels.forEach((label, i) => {
+    const color = i === 0 ? ACCENT2 : (i === n - 1 ? ACCENT : (i % 2 ? ACCENT : ACCENT2));
+    const ng = new THREE.Group();
+    const slab = slabMesh(nodeW, nodeH, 0.16, 0x0d1931, { opacity: 0.96, rough: 0.38, metal: 0.30, r: 0.18 });
+    ng.add(slab);
+    const face = new THREE.Mesh(new THREE.PlaneGeometry(nodeW - 0.14, nodeH - 0.14),
+      new THREE.MeshStandardMaterial({ color: 0x182b4c, roughness: 0.52, metalness: 0.16, transparent: true, opacity: 0.72 }));
+    face.material.userData.baseOpacity = 0.72;
+    face.position.z = 0.092;
+    ng.add(face);
+    const fit = makeTextTex({ text: label, tw: Math.max(380, Math.round(nodeW * 300)),
+      px: n === 3 ? 66 : (n === 4 ? 64 : 54), minPx: 34,
+      maxW: Math.round((nodeW - 0.34) * 300), maxLines: 2, padX: 26, padTop: 18,
+      align: "center", color: "#F6F9FF" });
+    addTextPlane(ng, fit, { x: 0, y: -0.06, z: 0.155, order: 8 });
+    const chip = addGlowBox(ng, 0.34, 0.24, 0.05, color, 1, 1.3);
+    chip.position.set(-nodeW / 2 + 0.20, nodeH / 2 - 0.02, 0.13);
+    const chipGlyph = makeGlyphTex(DEV_DIGITS[i % 10], 130, "#071120", 160, 160);
+    const chipNum = addTextPlane(ng, { ...chipGlyph, w: 0.22, h: 0.22 },
+      { x: -nodeW / 2 + 0.20, y: nodeH / 2 - 0.02, z: 0.175, order: 9 });
+    chipNum.material.opacity = 1;
+    const strip = addGlowBox(ng, nodeW * 0.52, 0.060, 0.06, color, 1, 1.5);
+    strip.position.set(0, -nodeH / 2 - 0.02, 0.14);
+    ng.position.set(pos[i][0], pos[i][1], 0.10);
+    g.add(ng);
+    nodes.push({ group: ng, slab, face, strip, chip, fit, x: pos[i][0], y: pos[i][1], color, delay: 0.04 + i * 0.10 });
   });
-  const particles = addParticles(g, 14, 5.4, 2.6, { seed: 303, zBase: -0.35, geoSize: 0.045 });
-  const glow = addHalo(g, { x: 0, y: VERT ? 0.1 : -0.05, z: -0.5, w: 6.4, h: VERT ? 4.6 : 3.8,
-    color: ACCENT2, opacity: 0.22 });
-  const accentLines = addAccentLines(g, 4, 5.8, 2.8, { seed: 303, z: -0.6 });
+
+  const linkZ = 0.145;
+  const links = [];
+  const edgeDist = (w, h, ux, uy) => Math.min(w / 2 / Math.max(Math.abs(ux), 1e-6),
+    h / 2 / Math.max(Math.abs(uy), 1e-6));
+  for (let i = 0; i < n - 1; i += 1) {
+    const x0 = pos[i][0], y0 = pos[i][1], x1 = pos[i + 1][0], y1 = pos[i + 1][1];
+    const dx = x1 - x0, dy = y1 - y0, dist = Math.hypot(dx, dy);
+    const ux = dx / dist, uy = dy / dist;
+    const e0 = edgeDist(nodeW, nodeH, ux, uy) + 0.06;
+    const e1 = edgeDist(nodeW, nodeH, ux, uy) + 0.07;
+    const sx = x0 + ux * e0, sy = y0 + uy * e0;
+    const ex = x1 - ux * e1, ey = y1 - uy * e1;
+    const len = Math.hypot(ex - sx, ey - sy);
+    const lx = (sx + ex) / 2, ly = (sy + ey) / 2, ang = Math.atan2(ey - sy, ex - sx);
+    const lg = new THREE.Group();
+    lg.position.set(lx, ly, linkZ);
+    lg.rotation.z = ang;
+    const color = i % 2 ? ACCENT2 : ACCENT;
+    const shaftMat = glowMat("#EAF3FF", 0.95, 1.1);
+    const shaftGeo = new THREE.BoxGeometry(len, 0.072, 0.055);
+    shaftGeo.translate(len / 2, 0, 0);
+    const shaft = new THREE.Mesh(shaftGeo, shaftMat);
+    shaft.position.x = -len / 2;
+    shaft.castShadow = true;
+    lg.add(shaft);
+    const arrowMat = glowMat(color, 1, 1.5);
+    const head = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.30, 4), arrowMat);
+    head.rotation.z = -Math.PI / 2;
+    head.rotation.x = Math.PI / 4;
+    head.position.x = -len / 2;
+    head.castShadow = true;
+    lg.add(head);
+    const dots = [];
+    for (let k = 0; k < 2; k += 1) {
+      const dm = new THREE.MeshBasicMaterial({ color: new THREE.Color(k ? ACCENT2 : ACCENT),
+        transparent: true, opacity: 0.95, toneMapped: false });
+      dm.userData.baseOpacity = 0.95;
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(0.055, 12, 12), dm);
+      dot.position.set(-len / 2, 0.0, 0.10);
+      lg.add(dot);
+      dots.push(dot);
+    }
+    g.add(lg);
+    links.push({ group: lg, shaft, shaftMat, head, arrowMat, dots, len, delay: 0.34 + i * 0.17 });
+  }
+
+  const chips = [];
+  [[-1, 0.18], [1, -0.16], [1, 0.22]].forEach(([side, yy], i) => {
+    const d = addGlowBox(g, 0.34, 0.060, 0.05, i === 1 ? ACCENT2 : ACCENT, 0.9, 1.2);
+    d.position.set(side * (panelW / 2 + 0.18 + i * 0.06), panelH * 0.22 + yy * 2.0, -0.05 - i * 0.10);
+    d.rotation.z = side * 0.35;
+    chips.push(d);
+  });
+  const r1 = addRing(g, 0.62, 0.026, ACCENT, panelW * 0.43, panelH * 0.34, -0.42, 0.75);
+  const r2 = addRing(g, 0.32, 0.018, ACCENT2, -panelW * 0.44, -panelH * 0.36, -0.38, 0.7);
+  const particles = addParticles(g, 18, panelW + 1.1, panelH + 0.9, { seed: 303, zBase: -0.25, geoSize: 0.045 });
   return {
-    group: g, layers: ["animated gradient backdrop", "soft accent halo", "node A slab + face + label",
-      "node B slab + face + label", "accent strips on nodes", "arrow shaft + cone head",
-      "3 travelling energy dots", "step chips", "4 moving accent lines", "title plane",
-      "14 drifting particles", "shadow catcher", "edge vignette"],
-    planes: ["kicker", "node A label", "node B label"],
-    accentLines: 4, particles: 14, stagger: 0.14,
+    group: g, layers: ["animated gradient backdrop", "soft accent halo", "diagram panel + inset",
+      `${n} connected node cards`, "numbered step chips (Devanagari)", `${n - 1} animated connector arrows`,
+      "travelling energy dots", "kicker plane", "accent header bars", "2 accent rings",
+      "5 moving accent lines", "18 drifting particles", "shadow catcher", "edge vignette"],
+    planes: ["kicker", `${n} node labels`],
+    accentLines: 5, particles: 18, stagger: 0.14,
     cameraMode: "orbit-z", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.46 rad orbit and slight descend`,
-    entrance: 0.58, exit: 0.30, scale: (FULL ? 0.88 : 0.48) * PK, rise: 0.65,
+    entrance: 0.56, exit: 0.30, scale: (FULL ? 0.74 : 0.54) * PK, rise: 0.65,
     update(t, s, fade) {
-      g.position.set(0, LAYOUT_CFG[LAYOUT].baseY - 0.62 * (1 - s.e) + 0.012 * Math.sin(t * 1.4) - 0.04 * (1 - s.eo) -
-        (FULL ? 0.38 : 0.28), -0.28 * (1 - s.er));
-      g.rotation.set(0.18 * (1 - s.er), -0.22 * (1 - s.er) + 0.022 * Math.sin(t * 0.8), 0.01 * Math.sin(t * 0.6));
+      g.position.set(0, LAYOUT_CFG[LAYOUT].baseY - 0.105 - 0.55 * (1 - s.e) + 0.012 * Math.sin(t * 1.4) - 0.04 * (1 - s.eo), -0.20 * (1 - s.er));
+      g.rotation.set(0.16 * (1 - s.er), -0.22 * (1 - s.er) + 0.020 * Math.sin(t * 0.8), 0.008 * Math.sin(t * 0.6));
       g.scale.setScalar(this.scale * (0.86 + 0.14 * s.e) * (0.97 + 0.03 * s.eo));
       fadeGroup(g, fade);
-      glow.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
-      glow.material.opacity = glow.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
+      halo.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
+      halo.material.opacity = halo.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
       accentLines.forEach((ln, i) => {
-        const ap = easeOutCubic(clamp01((t - 0.20 - i * 0.09) / 0.46));
+        const ap = easeOutCubic(clamp01((t - 0.18 - i * 0.08) / 0.46));
         ln.mesh.position.set(ln.bx + 0.14 * Math.sin(t * ln.speed + ln.phase), ln.by + 0.04 * Math.cos(t * 0.7 + i), ln.mesh.position.z);
         ln.mesh.rotation.z = ln.rot + 0.05 * Math.sin(t * 0.55 + i);
         ln.mesh.scale.set(Math.max(0.001, ap), 1, 1);
       });
-      // nodes enter from their side, staggered, with a depth tilt
-      const ap = easeOutBack(clamp01(t / 0.46), 1.2);
-      const bp = easeOutBack(clamp01((t - 0.16) / 0.46), 1.2);
-      const adx = VERT ? 0 : -0.85, bdx = VERT ? 0 : 0.85;
-      const ady = VERT ? 0.45 : 0, bdy = VERT ? -0.45 : 0;
-      nodeA.group.position.set(nodeA.x + adx * (1 - clamp01(t / 0.5)), nodeA.y + ady * (1 - clamp01(t / 0.5)),
-        0.05 + 0.02 * Math.sin(t * 1.2));
-      nodeA.group.rotation.y = 0.42 * (1 - clamp01(t / 0.5)) + 0.02 * Math.sin(t * 1.0);
-      nodeA.group.rotation.x = 0.14 * Math.sin(t * 0.9);
-      nodeB.group.position.set(nodeB.x + bdx * (1 - clamp01((t - 0.16) / 0.5)), nodeB.y + bdy * (1 - clamp01((t - 0.16) / 0.5)),
-        0.05 + 0.02 * Math.sin(t * 1.2 + 1.4));
-      nodeB.group.rotation.y = -0.42 * (1 - clamp01((t - 0.16) / 0.5)) - 0.02 * Math.sin(t * 1.0 + 1.2);
-      nodeB.group.rotation.x = 0.14 * Math.sin(t * 0.9 + 1.1);
-      [nodeA, nodeB].forEach((n, i) => {
-        const p = easeOutCubic(clamp01((t - 0.12 - i * 0.12) / 0.4));
-        n.strip.scale.x = Math.max(0.001, p);
-        n.strip2.scale.x = Math.max(0.001, easeOutCubic(clamp01((t - 0.3 - i * 0.1) / 0.36)));
-      });
-      // arrow draws from A to B, head pops, dots stream along
-      const arp = easeOutCubic(clamp01((t - 0.34) / 0.48));
-      const hp = easeOutBack(clamp01((t - 0.55) / 0.40), 1.8);
-      shaft.scale.x = Math.max(0.001, arp);
-      shaft.position.x = shaftStart + (shaftLen * arp) / 2;
-      head.scale.setScalar(Math.max(0.001, hp));
-      head.position.x = shaftStart + shaftLen * arp + 0.17;
-      head.rotation.z = -Math.PI / 2 + 0.03 * Math.sin(t * 1.8);
-      dots.forEach((d, i) => {
-        const tt = ((t * 0.85 + i / 3) % 1);
-        const dp = easeInOutCubic(tt);
-        d.position.x = shaftStart + shaftLen * dp;
-        d.position.y = 0.17 + 0.05 * Math.sin(tt * Math.PI);
-        d.material.opacity = (0.35 + 0.65 * Math.sin(tt * Math.PI)) * fade;
-        d.scale.setScalar(0.6 + 0.7 * Math.sin(tt * Math.PI));
-      });
-      shaftMat.emissiveIntensity = 0.95 + 0.25 * Math.sin(t * 2.2);
-      headMat.emissiveIntensity = 1.15 + 0.35 * Math.sin(t * 2.0 + 0.6);
+      const hp = easeOutCubic(clamp01((t - 0.04) / 0.42));
+      headBar.scale.x = Math.max(0.001, hp);
+      headBar2.scale.x = Math.max(0.001, easeOutCubic(clamp01((t - 0.18) / 0.36)));
       if (kPlane) {
-        const kp = easeOutCubic(clamp01((t - 0.02) / 0.40));
-        kPlane.position.y = (VERT ? 1.85 : 1.32) + 0.015 * Math.sin(t * 1.2) + 0.12 * (1 - kp);
+        const kp = easeOutCubic(clamp01((t - 0.02) / 0.42));
+        kPlane.position.y = headerY + 0.012 * Math.sin(t * 1.2) + 0.10 * (1 - kp);
         kPlane.material.opacity = kp * fade;
       }
-      steps.forEach((d, i) => {
-        const sp = easeOutBack(clamp01((t - 0.25 - i * 0.12) / 0.4), 1.5);
+      const active = Math.floor(t * 0.85) % n;
+      nodes.forEach((nd, i) => {
+        const p = easeOutBack(clamp01((t - nd.delay) / 0.46), 1.25);
+        nd.group.scale.setScalar(Math.max(0.001, 0.72 + 0.28 * p));
+        nd.group.position.set(nd.x, nd.y + 0.08 * (1 - clamp01((t - nd.delay) / 0.5)) + 0.012 * Math.sin(t * 1.3 + i), 0.10);
+        nd.group.rotation.y = 0.24 * (1 - clamp01((t - nd.delay) / 0.5)) + 0.02 * Math.sin(t * 1.0 + i);
+        nd.group.rotation.x = 0.06 * Math.sin(t * 0.9 + i * 0.8);
+        const pulse = i === active && t > 0.55 ? 0.5 + 0.5 * Math.sin(t * 5.0) : 0;
+        nd.strip.scale.x = Math.max(0.001, easeOutCubic(clamp01((t - nd.delay - 0.16) / 0.38)) * (1.0 + 0.18 * pulse));
+        nd.strip.material.emissiveIntensity = 1.2 + 0.6 * pulse;
+        nd.chip.material.emissiveIntensity = 1.1 + 0.8 * pulse;
+        if (nd.face.material) nd.face.material.opacity = (0.62 + 0.20 * pulse) * fade;
+      });
+      links.forEach((lk, i) => {
+        const ap = easeOutCubic(clamp01((t - lk.delay) / 0.42));
+        lk.shaft.scale.x = Math.max(0.001, ap);
+        lk.arrowMat.emissiveIntensity = 1.2 + 0.4 * Math.sin(t * 2.0 + i);
+        const hpp = easeOutBack(clamp01((t - lk.delay - 0.30) / 0.30), 1.6);
+        lk.head.scale.setScalar(Math.max(0.001, hpp));
+        lk.head.position.x = -lk.len / 2 + lk.len * ap;
+        lk.dots.forEach((d, k) => {
+          if (ap < 0.6) { d.scale.setScalar(0.001); return; }
+          const tt = ((t * 0.9 + k * 0.5 + i * 0.2) % 1);
+          d.position.x = -lk.len / 2 + lk.len * tt;
+          d.position.y = 0.09 * Math.sin(tt * Math.PI);
+          d.material.opacity = (0.25 + 0.75 * Math.sin(tt * Math.PI)) * fade;
+          d.scale.setScalar(0.55 + 0.55 * Math.sin(tt * Math.PI));
+        });
+      });
+      chips.forEach((d, i) => {
+        const sp = easeOutBack(clamp01((t - 0.22 - i * 0.10) / 0.4), 1.4);
         d.scale.setScalar(Math.max(0.001, sp));
-        d.rotation.y = 0.6 * Math.sin(t * 1.4 + i * 1.5);
+        d.rotation.y = 0.6 * Math.sin(t * 1.3 + i * 1.4);
+      });
+      [r1, r2].forEach((r, i) => {
+        const rp = easeOutBack(clamp01((t - 0.10 - i * 0.10) / 0.62), 1.1);
+        r.scale.setScalar(Math.max(0.001, rp));
+        r.rotation.z = (i === 0 ? 0.5 : -0.7) * t + 0.4;
+        r.rotation.x = 0.32 * Math.sin(t * 0.55 + i);
+        r.material.emissiveIntensity = 0.7 + 0.3 * Math.sin(t * 1.3 + i);
       });
       particles.forEach((pt) => {
-        const pp = easeOutCubic(clamp01((t - 0.15 - pt.phase * 0.06) / 0.5));
+        const pp = easeOutCubic(clamp01((t - 0.14 - pt.phase * 0.07) / 0.5));
         pt.mesh.position.set(pt.bx + 0.06 * Math.sin(t * pt.speed + pt.phase),
-          pt.by + 0.05 * Math.cos(t * pt.speed * 0.8 + pt.phase), pt.bz + 0.08 * Math.sin(t * 0.6 + pt.phase));
+          pt.by + 0.06 * Math.cos(t * pt.speed * 0.8 + pt.phase), pt.bz + 0.08 * Math.sin(t * 0.6 + pt.phase));
         pt.mesh.rotation.set(t * 0.4 + pt.phase, t * 0.5 + pt.phase, 0);
         pt.mesh.scale.setScalar(Math.max(0.001, pt.baseScale * pp));
       });
@@ -1174,7 +1224,6 @@ function buildIcon() {
     const glyphMesh = addTextPlane(iconG, { ...glyph, w: 0.85, h: 0.85 }, { x: 0, y: 0, z: 0.12, order: 6 });
     glyphMesh.material.opacity = 1;
   } else {
-    // question / default: ring, question mark, two orbiting dots
     const ring = addRing(iconG, 0.62, 0.07, ACCENT2, 0, 0, 0.0, 1);
     const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.50, 0.50, 0.10, 40), glowMat("#101f3a", 0.92, 0.2));
     disc.rotation.x = Math.PI / 2;
@@ -1184,90 +1233,114 @@ function buildIcon() {
     ring.material.emissiveIntensity = 1.05;
   }
 
-  // icon halo ring orbiting the symbol
-  const halo = addRing(g, 0.95, 0.022, ACCENT, 0, 0.56, -0.15, 0.75);
+  const ring1 = addRing(g, 0.96, 0.026, ACCENT, 0, 0.26, 0.14, 0.82);
+  const ring2 = addRing(g, 1.12, 0.016, ACCENT2, 0, 0.26, 0.09, 0.55);
   const orbitDots = [];
   for (let i = 0; i < 3; i += 1) {
-    const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(i === 1 ? ACCENT2 : ACCENT), transparent: true, opacity: 0.95, toneMapped: false });
+    const m = new THREE.MeshBasicMaterial({ color: new THREE.Color(i === 1 ? ACCENT2 : ACCENT),
+      transparent: true, opacity: 0.95, toneMapped: false });
     m.userData.baseOpacity = 0.95;
-    const d = new THREE.Mesh(new THREE.SphereGeometry(0.06, 12, 12), m);
-    d.position.set(0, 0.56, 0.30);
+    const d = new THREE.Mesh(new THREE.SphereGeometry(0.065, 12, 12), m);
+    d.position.set(0, 0.26, 0.34);
     g.add(d);
     orbitDots.push(d);
   }
 
-  const labFit = makeTextTex({ text: TEXT, tw: 1400, px: 82, minPx: 44, maxW: 1160, maxLines: 2, padX: 70, padTop: 34, align: "center", color: "#F5F8FF" });
-  const labW = Math.min(4.15, labFit.w + 0.36), labH = labFit.h + 0.28;
-  const labSlab = slabMesh(labW, labH, 0.14, 0x0c1427, { opacity: 0.9, rough: 0.42, metal: 0.2, r: 0.24 });
-  const labY = -0.78;
-  labSlab.position.set(0, labY, 0.02);
-  g.add(labSlab);
-  const labPlane = addTextPlane(g, labFit, { x: 0, y: labY + 0.02, z: 0.12, order: 7 });
-  const kFit = KICKER ? makeTextTex({ text: KICKER, tw: 1000, px: 56, minPx: 36, maxW: 840, maxLines: 1, padX: 50, padTop: 18, align: "center", kickerColor: ACCENT }) : null;
+  const kFit = KICKER ? makeLineTex({ text: KICKER, tw: 1200, px: 60, minPx: 38, maxW: 960,
+    maxLines: 1, padX: 70, padTop: 16, align: "center", color: ACCENT, letterSpacing: 2 }) : null;
   let kPlane = null;
-  if (kFit) kPlane = addTextPlane(g, { ...kFit, h: kFit.h * 0.8 }, { x: 0, y: 1.44, z: 0.1, order: 6 });
-  const particles = addParticles(g, 16, 4.6, 3.0, { seed: 505, zBase: -0.4, geoSize: 0.05 });
-  const sweep = addSweep(g, labW, 0.7, 0.16);
-  sweep.mesh.position.y = labY;
-  const glow = addHalo(g, { x: 0, y: 0.35, z: -0.5, w: 4.8, h: 4.0, color: ACCENT2, opacity: 0.22 });
-  const accentLines = addAccentLines(g, 4, 4.6, 3.4, { seed: 505, z: -0.6 });
+  if (kFit) kPlane = addTextPlane(g, kFit, { x: 0, y: panelH / 2 - 0.38, z: DEPTH / 2 + 0.075, order: 8 });
+  const labFit = makeTextTex({ text: LABEL || TEXT, tw: 1320, px: 88, minPx: 44, maxW: 1120,
+    maxLines: 2, padX: 80, padTop: 24, align: "center", color: "#F5F8FF" });
+  const labY = -1.02;
+  const labPlane = addTextPlane(g, labFit, { x: 0, y: labY, z: DEPTH / 2 + 0.075, order: 8 });
+  const barY = labY - Math.min(0.62, labFit.h * 0.5 + 0.16);
+  const underBar = addGlowBox(g, 1.25, 0.065, 0.05, ACCENT, 1, 1.5);
+  underBar.position.set(-0.625, barY, DEPTH / 2 + 0.06);
+  const underBar2 = addGlowBox(g, 0.40, 0.045, 0.045, ACCENT2, 0.9, 1.2);
+  underBar2.position.set(0.22, barY, DEPTH / 2 + 0.05);
+  const r1 = addRing(g, 0.55, 0.026, ACCENT, panelW * 0.34, panelH * 0.28, -0.32, 0.75);
+  const r2 = addRing(g, 0.30, 0.018, ACCENT2, -panelW * 0.36, -panelH * 0.30, -0.30, 0.7);
+  const dashes = [];
+  for (let i = 0; i < 3; i += 1) {
+    const d = addGlowBox(g, 0.34, 0.055, 0.05, i === 1 ? ACCENT2 : ACCENT, 0.9, 1.3);
+    d.position.set(-panelW / 2 - 0.18 - i * 0.07, panelH / 2 - 0.34 - i * 0.22, 0.10 - i * 0.12);
+    d.rotation.z = 0.35;
+    dashes.push(d);
+  }
+  const particles = addParticles(g, 18, panelW + 1.0, panelH + 0.9, { seed: 505, zBase: -0.25, geoSize: 0.05 });
   return {
-    group: g, layers: ["animated gradient backdrop", "soft accent halo", `3D ${ICON} symbol geometry`,
-      "symbol halo ring", "3 orbiting dots", "floating label slab", "staggered label text plane",
-      "kicker plane", "4 moving accent lines", "16 drifting particles", "light sweep",
-      "shadow catcher", "edge vignette"],
-    planes: ["kicker", "label"], accentLines: 4, particles: 16, stagger: 0.14,
+    group: g, layers: ["animated gradient backdrop", "soft accent halo", "icon panel + inset",
+      `large 3D ${ICON} symbol`, "two orbited glow rings", "3 orbiting dots", "staggered kicker plane",
+      "large label plane", "accent underline bars", "3 accent dashes", "2 accent rings",
+      "5 moving accent lines", "18 drifting particles", "shadow catcher", "edge vignette"],
+    planes: ["kicker", "label", "accent underline"],
+    accentLines: 5, particles: 18, stagger: 0.14,
     cameraMode: "orbit-up", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.52 rad orbit and slight lift`,
-    entrance: 0.52, exit: 0.28, scale: (FULL ? 0.96 : 0.52) * PK, rise: 0.72,
+    entrance: 0.54, exit: 0.28, scale: (FULL ? 0.80 : 0.54) * PK, rise: 0.72,
     update(t, s, fade) {
-      g.position.set(0, LAYOUT_CFG[LAYOUT].baseY - 0.72 * (1 - s.e) + 0.012 * Math.sin(t * 1.5) - 0.04 * (1 - s.eo), -0.28 * (1 - s.er));
-      g.rotation.set(0.16 * (1 - s.er), -0.30 * (1 - s.er) + 0.025 * Math.sin(t * 0.85), 0.01 * Math.sin(t * 0.6));
-      g.scale.setScalar(this.scale * (0.80 + 0.20 * s.e) * (0.97 + 0.03 * s.eo));
+      g.position.set(0, LAYOUT_CFG[LAYOUT].baseY + 0.29 - 0.62 * (1 - s.e) + 0.012 * Math.sin(t * 1.5) - 0.04 * (1 - s.eo), -0.20 * (1 - s.er));
+      g.rotation.set(0.16 * (1 - s.er), -0.28 * (1 - s.er) + 0.025 * Math.sin(t * 0.85), 0.01 * Math.sin(t * 0.6));
+      g.scale.setScalar(this.scale * (0.82 + 0.18 * s.e) * (0.97 + 0.03 * s.eo));
       fadeGroup(g, fade);
-      glow.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
-      glow.material.opacity = glow.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
+      halo.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
+      halo.material.opacity = halo.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
       accentLines.forEach((ln, i) => {
-        const ap = easeOutCubic(clamp01((t - 0.18 - i * 0.09) / 0.46));
+        const ap = easeOutCubic(clamp01((t - 0.18 - i * 0.08) / 0.46));
         ln.mesh.position.set(ln.bx + 0.16 * Math.sin(t * ln.speed + ln.phase), ln.by + 0.04 * Math.cos(t * 0.7 + i), ln.mesh.position.z);
         ln.mesh.rotation.z = ln.rot + 0.06 * Math.sin(t * 0.55 + i);
         ln.mesh.scale.set(Math.max(0.001, ap), 1, 1);
       });
-      // symbol spins in 3D, then keeps a slow wobble and gentle bob
       const ip = easeOutBack(clamp01(t / 0.52), 1.35);
-      iconG.scale.setScalar(Math.max(0.001, 0.30 + 0.70 * ip));
-      iconG.rotation.y = 1.35 * (1 - clamp01(t / 0.62)) + 0.14 * Math.sin(t * 1.1);
+      iconG.scale.setScalar(Math.max(0.001, (0.30 + 0.70 * ip) * 1.22));
+      iconG.rotation.y = 1.25 * (1 - clamp01(t / 0.62)) + 0.14 * Math.sin(t * 1.1);
       iconG.rotation.x = 0.12 * Math.sin(t * 0.9 + 0.4);
-      iconG.rotation.z = 0.28 * (1 - clamp01(t / 0.6)) + 0.02 * Math.sin(t * 1.2);
-      iconG.position.y = 0.56 + 0.03 * Math.sin(t * 1.45);
+      iconG.rotation.z = 0.22 * (1 - clamp01(t / 0.6)) + 0.02 * Math.sin(t * 1.2);
+      iconG.position.y = 0.26 + 0.025 * Math.sin(t * 1.45);
       if (hands.length === 2) {
-        // clock hands push forward in time
         const p = clamp01(t / DUR);
         hands[0].rotation.z = -1.35 * easeOutCubic(p);
         hands[1].rotation.z = -2.6 * easeInOutCubic(clamp01((t - 0.15) / (DUR * 0.85)));
       }
-      halo.scale.setScalar(Math.max(0.001, easeOutBack(clamp01((t - 0.12) / 0.55), 1.15)));
-      halo.rotation.x = 0.72 + 0.16 * Math.sin(t * 0.8);
-      halo.rotation.y = 0.22 * Math.sin(t * 0.65);
-      halo.rotation.z = 0.40 * t;
-      halo.material.emissiveIntensity = 0.75 + 0.35 * Math.sin(t * 1.5);
+      const hp = easeOutBack(clamp01((t - 0.10) / 0.56), 1.15);
+      ring1.scale.setScalar(Math.max(0.001, hp));
+      ring1.rotation.set(0.62 + 0.10 * Math.sin(t * 0.8), 0.16 * Math.sin(t * 0.65), 0.35 * t);
+      ring1.material.emissiveIntensity = 0.8 + 0.3 * Math.sin(t * 1.5);
+      const hp2 = easeOutBack(clamp01((t - 0.18) / 0.58), 1.1);
+      ring2.scale.setScalar(Math.max(0.001, hp2));
+      ring2.rotation.set(-0.52 + 0.08 * Math.sin(t * 0.7 + 1.0), 0.14 * Math.sin(t * 0.6), -0.28 * t);
       orbitDots.forEach((d, i) => {
-        const a = t * (1.1 + i * 0.15) + i * (Math.PI * 2 / 3);
-        d.position.set(Math.cos(a) * 0.95, 0.56 + Math.sin(a) * 0.33, 0.24 + Math.sin(a) * 0.20);
+        const a = t * (1.05 + i * 0.14) + i * (Math.PI * 2 / 3);
+        d.position.set(Math.cos(a) * 1.02, 0.26 + Math.sin(a) * 0.36, 0.26 + Math.sin(a) * 0.16);
         d.scale.setScalar(Math.max(0.001, easeOutCubic(clamp01((t - 0.15 - i * 0.08) / 0.4))));
       });
-      const lp = easeOutBack(clamp01((t - 0.20) / 0.46), 1.15);
-      labSlab.position.y = labY - 0.28 * (1 - lp);
-      labSlab.rotation.x = 0.25 * (1 - lp);
-      const lpo = easeOutCubic(clamp01((t - 0.26) / 0.38));
-      labPlane.position.y = labY + 0.02 - 0.28 * (1 - lp) + 0.012 * Math.sin(t * 1.2);
-      labPlane.material.opacity = lpo * fade;
+      const lp = easeOutBack(clamp01((t - 0.16) / 0.44), 1.15);
+      labPlane.scale.setScalar(Math.max(0.001, 0.90 + 0.10 * lp));
+      labPlane.position.y = labY + 0.012 * Math.sin(t * 1.2) + 0.07 * (1 - clamp01((t - 0.16) / 0.46));
+      labPlane.material.opacity = easeOutCubic(clamp01((t - 0.12) / 0.40)) * fade;
+      const b1 = easeOutCubic(clamp01((t - 0.28) / 0.42));
+      const b2 = easeOutCubic(clamp01((t - 0.40) / 0.36));
+      underBar.scale.x = Math.max(0.001, b1);
+      underBar.position.x = -0.625 + 0.625 * b1;
+      underBar2.scale.x = Math.max(0.001, b2);
       if (kPlane) {
-        const kp = easeOutCubic(clamp01((t - 0.04) / 0.40));
-        kPlane.position.y = 1.44 + 0.015 * Math.sin(t * 1.15) + 0.12 * (1 - kp);
+        const kp = easeOutCubic(clamp01(t / 0.42));
+        kPlane.position.y = panelH / 2 - 0.38 + 0.012 * Math.sin(t * 1.15) + 0.10 * (1 - kp);
+        kPlane.scale.setScalar(0.97 + 0.03 * kp);
         kPlane.material.opacity = kp * fade;
       }
-      sweep.mesh.position.y = labSlab.position.y;
-      sweep.mesh.position.z = 0.16;
+      dashes.forEach((d, i) => {
+        const dp = easeOutCubic(clamp01((t - 0.20 - i * 0.09) / 0.42));
+        d.position.x = -panelW / 2 - 0.18 - i * 0.07 + 0.24 * (1 - dp);
+        d.scale.setScalar(Math.max(0.001, dp));
+      });
+      [r1, r2].forEach((r, i) => {
+        const rp = easeOutBack(clamp01((t - 0.10 - i * 0.10) / 0.62), 1.1);
+        r.scale.setScalar(Math.max(0.001, rp));
+        r.rotation.z = (i === 0 ? 0.55 : -0.75) * t + 0.4;
+        r.rotation.x = 0.35 * Math.sin(t * 0.6 + i * 1.4);
+        r.material.emissiveIntensity = 0.7 + 0.35 * Math.sin(t * 1.4 + i * 2.0);
+      });
       particles.forEach((pt) => {
         const pp = easeOutCubic(clamp01((t - 0.14 - pt.phase * 0.07) / 0.5));
         pt.mesh.position.set(pt.bx + 0.05 * Math.sin(t * pt.speed + pt.phase),
@@ -1275,11 +1348,6 @@ function buildIcon() {
         pt.mesh.rotation.set(t * 0.4 + pt.phase, t * 0.5 + pt.phase, 0);
         pt.mesh.scale.setScalar(Math.max(0.001, pt.baseScale * pp));
       });
-      const sw = clamp01((t - 0.40) / 0.80);
-      if (sw > 0 && sw < 1) {
-        sweep.mesh.position.x = -(labW / 2 + 0.45) + (labW + 0.9) * easeInOutSine(sw);
-        sweep.mat.opacity = Math.sin(Math.PI * sw) * 0.26 * fade;
-      } else sweep.mat.opacity = 0;
     },
   };
 }
