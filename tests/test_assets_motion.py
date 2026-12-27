@@ -153,3 +153,38 @@ def test_presenter_shot_moves_are_eased_and_clearly_visible():
     eased = camera.eased_zoom_expr(1.0, 1.11, 90)
     assert eased.startswith("1.0000+(0.1100)*") and "on/90" in eased
     assert camera.eased_axis_expr("center", 90, "x") == "(iw-iw/zoom)/2"
+
+
+def test_every_non_pan_move_has_real_zoom_and_pans_are_shift_based():
+    for name in ("push-in", "pull-out", "tilt-up", "tilt-down",
+                 "diagonal-drift", "diagonal-back"):
+        spec = camera.SHOT_MOVES[name]
+        assert abs(spec["zoom_end"] - spec["zoom_start"]) >= camera.SHOT_SCALE_MIN
+    for name in ("pan-left", "pan-right"):
+        spec = camera.SHOT_MOVES[name]
+        assert abs(spec["zoom_end"] - spec["zoom_start"]) < 1e-6
+        assert spec["x_dir"] != "center"
+
+
+def test_camera_gate_needs_scale_on_tilt_and_shift_on_pan(tmp_path):
+    import json
+    import check
+
+    def shot(i, preset, zs, ze, xdir, sd, sh):
+        return {"index": i, "preset": preset, "zoom_start": zs, "zoom_end": ze,
+                "x_dir": xdir, "y_dir": "center",
+                "measured": {"scale_delta": sd, "shift_px": sh, "moving": True}}
+
+    data = {"mode": "per-shot", "shots": [
+        shot(1, "tilt-up", 1.0, 1.10, "center", 0.10, 40.0),
+        shot(2, "pan-left", 1.06, 1.06, "rtl", 0.0, 60.0)]}
+    side = tmp_path / "camera.json"
+    side.write_text(json.dumps(data), encoding="utf-8")
+    state = {"stages": {"camera": {"sidecar": str(side)}}}
+    assert check.camera_gates(state)[0]["status"] == "pass"
+    # a tilt that only shifts (no measured zoom) and a pan that only zooms fail
+    data["shots"][0]["measured"]["scale_delta"] = 0.001
+    data["shots"][1]["measured"]["shift_px"] = 10.0
+    side.write_text(json.dumps(data), encoding="utf-8")
+    gate = check.camera_gates(state)[0]
+    assert gate["status"] == "fail" and gate["value"]["measured_static"] == [1, 2]

@@ -490,12 +490,17 @@ def camera_gates(state: dict) -> list:
                  "target": "every presenter shot moves inside zoom 1.0-1.12",
                  "fix": "run camera.py without --preset so each shot gets a small move"}]
     shots = data.get("shots") or []
+    pans = ("pan-left", "pan-right")
     bad_range, planned_static = [], []
     for s in shots:
         zs, ze = float(s.get("zoom_start") or 0), float(s.get("zoom_end") or 0)
         if not (1.0 - 1e-6 <= zs <= 1.12 + 1e-6 and 1.0 - 1e-6 <= ze <= 1.12 + 1e-6):
             bad_range.append(s.get("index"))
-        if abs(ze - zs) < 0.02 and s.get("x_dir") == "center" and s.get("y_dir") == "center":
+        is_pan = s.get("preset") in pans
+        if is_pan:
+            if s.get("x_dir") == "center" and s.get("y_dir") == "center":
+                planned_static.append(s.get("index"))
+        elif abs(ze - zs) < 0.02 - 1e-6:
             planned_static.append(s.get("index"))
     measured = [s for s in shots if s.get("measured")]
     static_measured = []
@@ -503,7 +508,8 @@ def camera_gates(state: dict) -> list:
         m = s["measured"]
         sd = abs(float(m.get("scale_delta") or 0.0))
         sh = float(m.get("shift_px") or 0.0)
-        if sd < 0.02 and sh < 30.0:
+        is_pan = s.get("preset") in pans
+        if (sh < 30.0) if is_pan else (sd < 0.02):
             static_measured.append(s.get("index"))
     ok = bool(shots) and not bad_range and not planned_static and not static_measured
     status = "pass" if ok else "fail"
@@ -522,7 +528,7 @@ def camera_gates(state: dict) -> list:
                                      "shift_px": (s.get("measured") or {}).get("shift_px"),
                                      "moving": (s.get("measured") or {}).get("moving")}
                                     for s in shots]},
-             "target": "every presenter shot moves: zoom 1.0-1.12 and scale delta >= 0.02 or shift >= 30 px",
+             "target": "every presenter shot moves inside zoom 1.0-1.12: non-pan scale delta >= 0.02; pan shift >= 30 px",
              "fix": None if status == "pass" else
              ("re-run camera.py; every shot needs a visible eased move" if status == "fail" else
               "OpenCV found no trackable features; the planned move still runs")}]

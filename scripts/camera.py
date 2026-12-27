@@ -44,21 +44,23 @@ PRESETS = {
     "tilt-down": {"start": 1.16, "end": 1.16, "x": "center", "y": "ttb"},
     "ken-burns": {"start": 1.05, "end": 1.16, "x": "drift", "y": "drift"},
 }
-# Per-shot presenter motion: visible, eased moves inside 1.0-1.12. Pan/tilt run
-# at 1.06 zoom: at 1920 px wide the crop travels about 108 px across the shot.
+# Per-shot presenter motion: visible, eased moves inside 1.0-1.12. Every move
+# except a pure pan carries a real zoom (>= 0.10 planned); pans hold 1.06 zoom and
+# travel about 108 px across the shot at 1920 px wide.
 SHOT_MOVES = {
     "push-in": {"zoom_start": 1.0, "zoom_end": 1.11, "x_dir": "center", "y_dir": "center"},
     "pull-out": {"zoom_start": 1.11, "zoom_end": 1.0, "x_dir": "center", "y_dir": "center"},
     "pan-left": {"zoom_start": 1.06, "zoom_end": 1.06, "x_dir": "rtl", "y_dir": "center"},
     "pan-right": {"zoom_start": 1.06, "zoom_end": 1.06, "x_dir": "ltr", "y_dir": "center"},
-    "tilt-up": {"zoom_start": 1.06, "zoom_end": 1.06, "x_dir": "center", "y_dir": "btt"},
-    "tilt-down": {"zoom_start": 1.06, "zoom_end": 1.06, "x_dir": "center", "y_dir": "ttb"},
+    "tilt-up": {"zoom_start": 1.0, "zoom_end": 1.10, "x_dir": "center", "y_dir": "btt"},
+    "tilt-down": {"zoom_start": 1.10, "zoom_end": 1.0, "x_dir": "center", "y_dir": "ttb"},
     "diagonal-drift": {"zoom_start": 1.0, "zoom_end": 1.11, "x_dir": "ltr_slow", "y_dir": "ttb_slow"},
     "diagonal-back": {"zoom_start": 1.11, "zoom_end": 1.0, "x_dir": "rtl_slow", "y_dir": "btt_slow"},
 }
+SHOT_PAN_MOVES = ("pan-left", "pan-right")
 SHOT_ZOOM_MIN, SHOT_ZOOM_MAX = 1.0, 1.12
-SHOT_SCALE_MIN = 0.02          # measured scale delta per shot OR...
-SHOT_SHIFT_MIN = 30.0          # ...measured shift in output pixels per shot
+SHOT_SCALE_MIN = 0.02          # measured scale delta for every non-pan shot
+SHOT_SHIFT_MIN = 30.0          # measured shift in output pixels for a pure pan
 # Canvas is 1.6x the deliverable: enough oversampling that a 1.16 zoom still has
 # real pixels to move, without the 4x scale zoompan would otherwise pay for.
 CANVAS = 1.6
@@ -266,17 +268,26 @@ def measure_move(path: Path, samples: int = 8) -> dict:
     return {"scale": round(float(np.median(scales)), 5), "shift_px": round(float(np.median(shifts)), 2)}
 
 
-def measure_shots(path: Path, shots: list, samples: int = 6) -> list:
-    """Measure each shot on the render: did the frame content really move?"""
+def measure_shots(path: Path, shots: list, samples: int = 6, source: Path | str | None = None) -> list:
+    """Measure each shot on the render: did the frame content really move?
+
+    Scale is measured against the source frame at the same time. A moving
+    presenter in the middle of the frame corrupts adjacent-frame feature matches,
+    so a real zoom of 0.10 can measure as 0.00. Matching each rendered frame to
+    its own source frame gives a stable zoom ratio; shift still comes from the
+    rendered frames themselves for the pure pan presets.
+    """
     try:
         import cv2
         import numpy as np
     except ImportError:
         return shots
     cap = cv2.VideoCapture(str(path))
+    src_cap = cv2.VideoCapture(str(source)) if source and Path(source).is_file() else None
     out_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0) or 1920
     out_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0) or 1080
-    orb = cv2.ORB_create(1000)
+    orb = cv2.ORB_create(2000)
+    orb_src = cv2.ORB_create(2000)
     for sh in shots:
         span = float(sh["end"]) - float(sh["start"])
         # Sample the clean middle 60%: skip transition wipes and hard-cut flashes
@@ -284,7 +295,7 @@ def measure_shots(path: Path, shots: list, samples: int = 6) -> list:
         margin = max(0.05, span * 0.2)
         a = float(sh["start"]) + margin
         b = max(float(sh["end"]) - margin, a + 0.1)
-        frames = []
+        frames, times = [], []
         rw, rh = 320, max(2, int(round(320 * out_h / max(out_w, 1))))
         sx, sy = out_w / float(rw), out_h / float(rh)
         for t in np.linspace(a, b, max(samples, 3)):
@@ -292,6 +303,7 @@ def measure_shots(path: Path, shots: list, samples: int = 6) -> list:
             ok, frame = cap.read()
             if ok:
                 frames.append(cv2.cvtColor(cv2.resize(frame, (rw, rh)), cv2.COLOR_BGR2GRAY))
+                times.append(float(t))
         scales, shifts, shifts_x, shifts_y = [], [], [], []
         for fa, fb in zip(frames, frames[1:]):
             ka, da = orb.detectAndCompute(fa, None)
@@ -316,14 +328,50 @@ def measure_shots(path: Path, shots: list, samples: int = 6) -> list:
             shifts_x.append(dx)
             shifts_y.append(dy)
             shifts.append(float((dx ** 2 + dy ** 2) ** 0.5))
+        src_scales = []
+        if src_cap is not None:
+            sw, sh_ = 480, max(2, int(round(480 * out_h / max(out_w, 1))))
+            for t in times:
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000)
+                ok_o, fo = cap.read()
+                src_cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000)
+                ok_s, fs = src_cap.read()
+                if not ok_o or not ok_s:
+                    continue
+                go = cv2.cvtColor(cv2.resize(fo, (sw, sh_)), cv2.COLOR_BGR2GRAY)
+                gs = cv2.cvtColor(cv2.resize(fs, (sw, sh_)), cv2.COLOR_BGR2GRAY)
+                ko, do = orb_src.detectAndCompute(go, None)
+                ks, ds = orb_src.detectAndCompute(gs, None)
+                if do is None or ds is None:
+                    continue
+                matches = cv2.BFMatcher(cv2.NORM_HAMMING).match(ds, do)
+                if len(matches) < 10:
+                    continue
+                ps = np.float32([ks[m.queryIdx].pt for m in matches])
+                po = np.float32([ko[m.trainIdx].pt for m in matches])
+                mat, _ = cv2.estimateAffinePartial2D(ps, po, method=cv2.RANSAC,
+                                                     ransacReprojThreshold=2.0,
+                                                     maxIters=3000, confidence=0.999)
+                if mat is None:
+                    continue
+                sv = float((mat[0, 0] ** 2 + mat[1, 0] ** 2) ** 0.5)
+                if 0.8 <= sv <= 1.25:
+                    src_scales.append(sv)
         if scales:
             # per-step scale change is small; drop a bad match before summing
             good = [v for v in scales if 0.88 <= v <= 1.12]
             scale_total = float(np.prod(good)) if good else float(np.prod(scales))
             shift_total = float(np.sum(shifts))
             # shifts are already in output pixels (resize factors applied above)
+            if len(src_scales) >= 2:
+                first = float(np.median(src_scales[:2]))
+                last = float(np.median(src_scales[-2:]))
+                scale_total = last / first if first else scale_total
             scale_delta = abs(scale_total - 1.0)
-            moving = (scale_delta >= SHOT_SCALE_MIN) or (shift_total >= SHOT_SHIFT_MIN)
+            if sh.get("preset") in SHOT_PAN_MOVES:
+                moving = shift_total >= SHOT_SHIFT_MIN
+            else:
+                moving = scale_delta >= SHOT_SCALE_MIN
             sh["measured"] = {"scale_total": round(scale_total, 5),
                               "scale_delta": round(scale_delta, 5),
                               "shift_px": round(shift_total, 2),
@@ -334,6 +382,8 @@ def measure_shots(path: Path, shots: list, samples: int = 6) -> list:
         else:
             sh["measured"] = None
     cap.release()
+    if src_cap is not None:
+        src_cap.release()
     return shots
 
 
@@ -410,7 +460,7 @@ def main(argv=None) -> int:
                    "-movflags", "+faststart", str(out_path)]
             run_cmd(cmd, dry_run=args.dry_run, timeout=7200, check=not args.dry_run)
             if not args.dry_run:
-                shots = measure_shots(out_path, shots)
+                shots = measure_shots(out_path, shots, source=path)
                 measured = measure_move(out_path)
                 for s in shots:
                     m = s.get("measured") or {}
@@ -422,8 +472,9 @@ def main(argv=None) -> int:
             planned_ok = all(
                 SHOT_ZOOM_MIN - 1e-6 <= float(s["zoom_start"]) <= SHOT_ZOOM_MAX + 1e-6
                 and SHOT_ZOOM_MIN - 1e-6 <= float(s["zoom_end"]) <= SHOT_ZOOM_MAX + 1e-6
-                and (abs(float(s["zoom_end"]) - float(s["zoom_start"])) >= 0.02
-                     or s["x_dir"] != "center" or s["y_dir"] != "center")
+                and ((s.get("preset") in SHOT_PAN_MOVES and (s["x_dir"] != "center" or s["y_dir"] != "center"))
+                     if s.get("preset") in SHOT_PAN_MOVES else
+                     abs(float(s["zoom_end"]) - float(s["zoom_start"])) >= SHOT_SCALE_MIN - 1e-6)
                 for s in shots)
             check = "pass" if planned_ok and not static else "fail"
             if planned_ok and not static and not measured_rows:
@@ -431,7 +482,7 @@ def main(argv=None) -> int:
             run.add_check("motion", check,
                           f"per-shot {len(shots)} shots, static measured {static}",
                           f"every shot moves inside zoom 1.0-{SHOT_ZOOM_MAX:.2f}; "
-                          f"scale delta >= {SHOT_SCALE_MIN:.2f} or shift >= {SHOT_SHIFT_MIN:.0f} px")
+                          f"non-pan scale delta >= {SHOT_SCALE_MIN:.2f}; pan shift >= {SHOT_SHIFT_MIN:.0f} px")
         elif preset == "none":
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                    "-map", "0:v:0", "-map", "0:a?", "-c", "copy", str(out_path)]
