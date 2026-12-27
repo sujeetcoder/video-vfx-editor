@@ -50,14 +50,27 @@ ICON_KICKER = {"alert": "ध्यान दें", "check": "समाधा�
                "rupee": "पैसा", "question": "सवाल"}
 ICON_WORDS = (
     ("alert", ("भ्रष्टाचार", "खतरा", "गलत", "समस्या", "नुकसान", "डर", "संकट", "अपराध",
-               "झूठ", "गिरावट", "रुक", "बंद")),
+               "झूठ", "गिरावट", "रुक", "बंद", "आदत", "खत्म", "चेतावनी", "सावधान")),
     ("check", ("सही", "समाधान", "सफल", "बदलाव", "फायदा", "मदद", "सुरक्षित", "साफ",
-               "न्याय", "जीत", "आसान", "बेहतर")),
+               "न्याय", "जीत", "आसान", "बेहतर", "मिशन", "विजन", "लक्ष्य", "सपना", "जागरूकता")),
     ("clock", ("समय", "वक्त", "साल", "देर", "जल्दी", "रोज", "घंटा", "दिन", "सदी")),
     ("shield", ("सिस्टम", "नियम", "कानून", "सुरक्षा", "अधिकार", "शक्ति", "सरकार",
                 "देश", "जिम्मेदारी")),
     ("rupee", ("पैसा", "पैसे", "रुपये", "रुपया", "खर्च", "महंगा", "कमाई", "बजट", "टैक्स")),
+    ("question", ("सवाल", "जवाब", "क्या", "क्यों")),
 )
+# A cause-and-effect line (क्योंकि / इसलिए / जिससे ...) or a process / steps line
+# (कैसे / चरण / पहले / फिर ...) is shown as a connected diagram, not as a phrase.
+CAUSE_WORDS = ("क्योंकि", "इसलिए", "इसीलिए", "जिससे", "ताकि", "वजह", "कारण", "नतीजा", "परिणाम")
+STEP_WORDS = ("कैसे", "क्यों", "चरण", "स्टेप", "प्रक्रिया", "पहले", "फिर", "बाद", "तरीका",
+              "रास्ता", "अगर", "उसके")
+# A warning, single key idea or one concrete object is shown as a symbol scene.
+WARNING_WORDS = ("खतरा", "सावधान", "चेतावनी", "नुकसान", "समस्या", "भ्रष्टाचार", "गलत", "झूठ",
+                 "संकट", "अपराध", "गिरावट", "खत्म", "बंद")
+ICON_INTENT_WORDS = WARNING_WORDS + (
+    "आदत", "मिशन", "विजन", "सपना", "लक्ष्य", "सवाल", "जवाब", "सच", "मतलब", "सिस्टम",
+    "ताकत", "अधिकार", "जिम्मेदारी", "कानून", "नियम", "समय", "वक्त", "पैसा", "पैसे", "रुपये",
+    "रुपया", "सविधान", "जनता", "नागरिक", "देश", "सरकार", "तंत्र", "इंसान")
 PUNCT = " \t\n\r।.!?,;:\"'“”‘’()[]{}—–-"
 
 
@@ -267,6 +280,14 @@ def icon_for(text: str) -> str:
     return "question"
 
 
+def line_cues(tokens: list[str]) -> dict:
+    """Intent counts per line: cause, process steps and single-symbol ideas."""
+    return {"cause": sum(1 for t in tokens if t in CAUSE_WORDS),
+            "steps": sum(1 for t in tokens if t in STEP_WORDS),
+            "icon": sum(1 for t in tokens if t in ICON_INTENT_WORDS),
+            "warning": sum(1 for t in tokens if t in WARNING_WORDS)}
+
+
 def phrase_text(text: str, max_chars: int = 72) -> str:
     raw = clean(text)
     if len(raw) <= max_chars:
@@ -358,10 +379,13 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
             "covered": covered, "presenter_only": presenter_only,
         }
         looks = []
-        # number / count / percentage -> stat card
+        cues = line_cues(tokens)
+        # number / count / percentage -> stat card. A written digit or percent is
+        # a strong stat; a count word (चार साल) is weaker and must not push a
+        # process or warning line out of the card budget.
         if num and num_score >= 2:
             value = NUM_DIGITS.get(num, num)
-            looks.append(("stat-card", 130 + (8 if empty_here else 0),
+            looks.append(("stat-card", (130 if num_score >= 3 else 106) + (8 if empty_here else 0),
                           f"number/count '{num}' in the sentence; a big stat card makes it land",
                           {"value": value, "raw": num, "kicker": "आँकड़ा", "label": phrase_text(text, 56)}))
         elif num and num_score == 1 and (contrast >= 2 or is_claim or
@@ -369,12 +393,21 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
             looks.append(("stat-card", 84 + (8 if empty_here else 0),
                           "the sentence counts one; a big stat card makes the count land",
                           {"value": "1", "raw": num, "kicker": "एक बात", "label": phrase_text(text, 56)}))
-        # contrast / flow -> diagram
-        if contrast >= 2 or any(t in tokens for t in ("नहीं", "बल्कि", "लेकिन", "मगर", "परंतु", "जबकि")):
+        # contrast / process / cause-and-effect -> diagram
+        flow = (contrast >= 2 or any(t in tokens for t in ("नहीं", "बल्कि", "लेकिन", "मगर", "परंतु", "जबकि"))
+                or cues["cause"] or cues["steps"])
+        if flow:
             parts = diagram_parts(text)
             if _diagram_ok(parts):
-                looks.append(("diagram", 100 + (12 if empty_here else 0) + (8 if is_claim else 0),
-                              "contrast/flow in the line can be shown as connected steps",
+                why = ("cause-and-effect line names steps; a connected diagram shows them"
+                       if cues["cause"] else
+                       ("process/steps line names steps; a connected diagram shows them"
+                        if cues["steps"] else
+                        "contrast/flow in the line can be shown as connected steps"))
+                looks.append(("diagram",
+                              110 + (14 if cues["cause"] else 0) + (8 if cues["steps"] else 0)
+                              + (12 if empty_here else 0) + (8 if is_claim else 0),
+                              why,
                               {"a": parts["a"], "b": parts["b"], "steps": parts["steps"],
                                "kicker": "फ़र्क़"}))
         # main claim or a presenter-only stretch -> phrase emphasis
@@ -388,16 +421,23 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
             looks.append(("phrase", (118 if is_claim else 74) + (12 if empty_here else 0) +
                           (8 if presenter_only else 0), why,
                           {"kicker": "मुख्य बात" if is_claim else "", "emphasis": True}))
-        # a symbol scene for a presenter-only stretch or an empty b-roll slot
-        if presenter_only or empty_here or (contrast >= 1 and num_score == 0):
+        # a symbol scene for a single key idea, object or warning line, or a
+        # presenter-only stretch / empty b-roll slot
+        if presenter_only or empty_here or cues["icon"] or (contrast >= 1 and num_score == 0):
             icon = icon_for(text)
-            why = ("long presenter-only stretch with no b-roll; a symbol scene adds visual support"
-                   if presenter_only else
-                   ("no b-roll found for this sentence; an icon scene fills the gap"
-                    if empty_here else "the line names a concrete idea; a symbol scene shows it"))
-            looks.append(("icon", 88 + (12 if empty_here else 0) + (6 if presenter_only else 0),
-                          why, {"icon": icon, "kicker": ICON_KICKER.get(icon, "सवाल"),
-                                "emphasis": True}))
+            if cues["icon"]:
+                what = "warning" if cues["warning"] else "key idea"
+                why = f"{what} line names one concrete idea; a symbol scene shows it"
+            elif presenter_only:
+                why = "long presenter-only stretch with no b-roll; a symbol scene adds visual support"
+            elif empty_here:
+                why = "no b-roll found for this sentence; an icon scene fills the gap"
+            else:
+                why = "the line names a concrete idea; a symbol scene shows it"
+            looks.append(("icon", 88 + (12 if empty_here else 0) + (6 if presenter_only else 0)
+                          + (14 if cues["icon"] else 0), why,
+                          {"icon": icon, "kicker": ICON_KICKER.get(icon, "सवाल"),
+                           "emphasis": True}))
         # fallback: every sentence can carry a phrase beat if it has enough words
         if not looks or (len(tokens) >= 4 and max(x[1] for x in looks) < 60):
             looks.append(("phrase", 58,

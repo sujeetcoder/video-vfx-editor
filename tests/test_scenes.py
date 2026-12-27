@@ -280,3 +280,34 @@ def test_diagram_has_three_to_five_meaningful_steps():
         assert 3 <= len(parts["steps"]) <= 5
         assert all(isinstance(s, str) and s.strip() for s in parts["steps"])
         assert parts["a"] and parts["b"]
+
+
+def test_chooser_picks_diagram_for_process_line_and_icon_for_warning_line():
+    # a cause-and-effect line picks diagram; a single warning line picks icon
+    def pick(sentences):
+        words, spans = _word_list([(t0, [(w, 0.3) for w in text.split()])
+                                   for t0, text in sentences])
+        tr = {"words": words["words"], "segments": [
+            {"s": t0, "e": e, "text": text}
+            for (t0, text), (_a, e) in zip(sentences, spans)]}
+        return scene_plan(tr, 60.0, plan={"profile": {"numbers": {"graphic_max_s": 5.0}}})
+
+    # cause-and-effect line -> diagram
+    cause = "पहले समस्या थी क्योंकि सिस्टम धीमा था।"
+    picked = pick([(0.5, cause), (9.0, "ये बात है।"), (14.0, "वो बात है।")])
+    diagrams = [c for c in picked["scenes"] if c["type"] == "diagram"]
+    assert diagrams, [(c["type"], c["sentence"]) for c in picked["scenes"]]
+    assert diagrams[0]["sentence"] == cause.rstrip("।")
+    assert 3 <= len(diagrams[0]["detail"]["steps"]) <= 5
+    assert "cause-and-effect" in diagrams[0]["reason"]
+
+    # single warning line -> icon (alert)
+    warning = "भारत में भ्रष्टाचार एक बड़ा खतरा है।"
+    claim = "मेरा मिशन है भारत के हर नागरिक तक जागरूकता पहुंचाना यही मेरा असली सवाल और जवाब है।"
+    picked = pick([(0.5, warning), (8.0, claim), (24.0, "ये बात है।")])
+    icons = [c for c in picked["scenes"] if c["type"] == "icon"]
+    assert icons, [(c["type"], c["sentence"]) for c in picked["scenes"]]
+    assert icons[0]["sentence"] == warning.rstrip("।")
+    assert icons[0]["detail"]["icon"] == "alert"
+    assert "warning" in icons[0]["reason"]
+    assert icons[0]["trace"]["sentence"] == icons[0]["sentence"]
