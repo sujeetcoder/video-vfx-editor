@@ -1010,7 +1010,7 @@ function buildDiagram() {
 // ---- scene 4: source-card (credit / source) --------------------------------
 function buildSource() {
   const g = new THREE.Group();
-  const sheetW = 3.90, sheetH = 2.08, sheetD = 0.07;
+  const sheetW = 4.20, sheetH = 2.15, sheetD = 0.07;
   const sheets = [];
   const specs = [
     { x: 0.30, y: -0.20, z: -0.22, rz: -0.10, color: 0x0b1324, op: 0.82 },
@@ -1037,12 +1037,12 @@ function buildSource() {
     sheets.push({ group, ...sp, slab });
   });
 
-  const kFit = makeTextTex({ text: KICKER || "स्रोत", tw: 1300, px: 64, minPx: 40, maxW: 1080, maxLines: 1, padX: 70, padTop: 16, kickerPx: 1, kicker: "", color: ACCENT, align: "left" });
-  const kPlane = addTextPlane(g, { ...kFit, h: kFit.h * 0.72 }, { x: -0.02, y: sheetH / 2 - 0.34, z: sheetD / 2 + 0.10, order: 7 });
-  const cFit = makeTextTex({ text: TEXT, tw: 1440, px: 84, minPx: 42, maxW: 1200, maxLines: 3, padX: 70, padTop: 30, color: "#F3F7FF", align: "left" });
-  const cPlane = addTextPlane(g, { ...cFit, w: cFit.w * 0.94 }, { x: 0.0, y: -0.02, z: sheetD / 2 + 0.10, order: 7 });
-  const rule = addGlowBox(g, sheetW * 0.78, 0.055, 0.04, ACCENT, 1, 1.4);
-  rule.position.set(0, sheetH / 2 - 0.62, sheetD / 2 + 0.075);
+  const kFit = makeTextTex({ text: KICKER || "स्रोत", tw: 1200, px: 64, minPx: 40, maxW: 980, maxLines: 1, padX: 90, padTop: 16, kickerPx: 1, kicker: "", color: ACCENT, align: "left" });
+  const kPlane = addTextPlane(g, { ...kFit, h: kFit.h * 0.72 }, { x: 0.0, y: sheetH / 2 - 0.36, z: sheetD / 2 + 0.30, order: 7 });
+  const cFit = makeTextTex({ text: TEXT, tw: 1320, px: 84, minPx: 42, maxW: 1080, maxLines: 3, padX: 90, padTop: 30, color: "#F3F7FF", align: "left" });
+  const cPlane = addTextPlane(g, cFit, { x: 0.0, y: -0.06, z: sheetD / 2 + 0.30, order: 7 });
+  const rule = addGlowBox(g, sheetW * 0.74, 0.055, 0.04, ACCENT, 1, 1.4);
+  rule.position.set(0, sheetH / 2 - 0.66, sheetD / 2 + 0.28);
 
   // official-looking seal coin at the lower right of the front sheet
   const seal = new THREE.Group();
@@ -1052,7 +1052,7 @@ function buildSource() {
   coin.castShadow = true;
   seal.add(coin);
   const sealRing = addRing(seal, 0.255, 0.018, ACCENT, 0, 0, 0.045, 0.9);
-  seal.position.set(sheetW / 2 - 0.42, -sheetH / 2 + 0.38, 0.14);
+  seal.position.set(sheetW / 2 - 0.42, -sheetH / 2 + 0.38, 0.30);
   g.add(seal);
 
   // two decorative lines on the front sheet below the credit
@@ -1060,12 +1060,11 @@ function buildSource() {
   lineMat.userData.baseOpacity = 0.35;
   const lines = [0.62, 0.36].map((w, i) => {
     const m = new THREE.Mesh(new THREE.BoxGeometry(sheetW * w, 0.04, 0.02), lineMat);
-    m.position.set(-sheetW / 2 + 0.30 + (sheetW * w) / 2, -sheetH / 2 + 0.46 - i * 0.14, sheetD / 2 + 0.09);
+    m.position.set(-sheetW / 2 + 0.30 + (sheetW * w) / 2, -sheetH / 2 + 0.46 - i * 0.14, sheetD / 2 + 0.28);
     g.add(m);
     return m;
   });
   const particles = addParticles(g, 14, sheetW + 1.2, sheetH + 0.9, { seed: 404, zBase: -0.3, geoSize: 0.045 });
-  const sweep = addSweep(g, sheetW, sheetH, 0.20);
   const glow = addHalo(g, { x: 0, y: 0, z: -0.5, w: sheetW + 2.0, h: sheetH + 1.8,
     color: ACCENT, opacity: 0.24 });
   const accentLines = addAccentLines(g, 4, sheetW + 1.4, sheetH + 1.0, { seed: 404, z: -0.6 });
@@ -1073,15 +1072,17 @@ function buildSource() {
     group: g, layers: ["animated gradient backdrop", "soft accent halo", "3 stacked document sheets",
       "front sheet lines", "staggered kicker plane", "credit plane", "accent rule",
       "4 moving accent lines", "3D seal coin + ring", "14 drifting particles",
-      "light sweep", "shadow catcher", "edge vignette"],
+      "shadow catcher", "edge vignette"],
     planes: ["kicker", "credit", "detail lines"],
     accentLines: 4, particles: 14, stagger: 0.14,
     cameraMode: "orbit-tilt", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.40 rad orbit and gentle roll`,
     entrance: 0.54, exit: 0.28, scale: (FULL ? 0.95 : 0.60) * PK, rise: 0.65,
     update(t, s, fade) {
-      g.position.set(0.16 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.65 * (1 - s.e) + 0.012 * Math.sin(t * 1.4) - 0.04 * (1 - s.eo), -0.28 * (1 - s.er));
-      g.rotation.set(0.16 * (1 - s.er), -0.28 * (1 - s.er) + 0.03 * Math.sin(t * 0.85), 0.018 * Math.sin(t * 0.7));
-      g.scale.setScalar(this.scale * (0.84 + 0.16 * s.e) * (0.97 + 0.03 * s.eo));
+      // scale and fade in place: no horizontal slide across the panel, so no
+      // frame ever shows the credit text cut at its edge
+      g.position.set(0, LAYOUT_CFG[LAYOUT].baseY - 0.45 * (1 - s.e) + 0.012 * Math.sin(t * 1.4) - 0.035 * (1 - s.eo), -0.12 * (1 - s.er));
+      g.rotation.set(0.12 * (1 - s.er), -0.20 * (1 - s.er) + 0.025 * Math.sin(t * 0.85), 0.012 * Math.sin(t * 0.7));
+      g.scale.setScalar(this.scale * (0.94 + 0.06 * s.e) * (0.98 + 0.02 * s.eo));
       fadeGroup(g, fade);
       glow.scale.set(1.0 + 0.05 * Math.sin(t * 0.9), 1.0 + 0.04 * Math.cos(t * 0.8), 1);
       glow.material.opacity = glow.material.userData.baseOpacity * (0.8 + 0.2 * Math.sin(t * 1.15)) * fade;
@@ -1092,20 +1093,23 @@ function buildSource() {
         ln.mesh.scale.set(Math.max(0.001, ap), 1, 1);
       });
       sheets.forEach((sh, i) => {
-        const sp = easeOutBack(clamp01((t - 0.08 - i * 0.11) / 0.48), 1.15);
-        sh.group.position.x = sh.x + (i === 0 ? 0.8 : i === 1 ? 0.38 : 0) * (1 - clamp01((t - 0.06 - i * 0.11) / 0.5));
-        sh.group.position.y = sh.y - 0.30 * (1 - clamp01((t - 0.06 - i * 0.11) / 0.5));
-        sh.group.rotation.z = sh.rz + (i === 0 ? 1 : i === 1 ? 0.5 : 0) * 0.45 * (1 - clamp01((t - 0.06 - i * 0.11) / 0.56));
+        const sp = easeOutBack(clamp01((t - 0.02 - i * 0.06) / 0.44), 1.08);
+        // sheets pop in place with a small rise and tilt, never a sideways slide
+        sh.group.position.set(sh.x, sh.y - 0.12 * (1 - clamp01((t - 0.02 - i * 0.06) / 0.44)), sh.z);
+        sh.group.rotation.z = sh.rz + (i === 0 ? 1 : i === 1 ? 0.5 : 0) * 0.10 * (1 - clamp01((t - 0.02 - i * 0.06) / 0.50));
         sh.group.rotation.y = 0.05 * Math.sin(t * 0.8 + i * 0.8) * (i === 2 ? 1 : 0.5);
-        sh.group.scale.setScalar(Math.max(0.001, 0.35 + 0.65 * sp));
+        sh.group.scale.setScalar(Math.max(0.001, 0.90 + 0.10 * sp));
       });
-      const kp = easeOutCubic(clamp01((t - 0.06) / 0.40));
-      kPlane.position.y = sheetH / 2 - 0.34 + 0.012 * Math.sin(t * 1.2) + 0.12 * (1 - kp);
+      const kp = easeOutCubic(clamp01(t / 0.42));
+      kPlane.position.y = sheetH / 2 - 0.36 + 0.012 * Math.sin(t * 1.2);
+      kPlane.scale.setScalar(0.97 + 0.03 * kp);
       kPlane.material.opacity = kp * fade;
-      const crp = easeOutCubic(clamp01((t - 0.24) / 0.44));
-      rule.scale.x = Math.max(0.001, easeOutCubic(clamp01((t - 0.28) / 0.40)));
-      rule.position.x = -sheetW * 0.39 + (sheetW * 0.78 * easeOutCubic(clamp01((t - 0.28) / 0.40))) / 2;
-      cPlane.position.y = -0.02 + 0.012 * Math.sin(t * 1.1 + 0.8) - 0.16 * (1 - crp);
+      const rlp = easeOutCubic(clamp01((t - 0.16) / 0.42));
+      rule.scale.x = Math.max(0.001, rlp);
+      rule.position.x = -sheetW * 0.37 + (sheetW * 0.74 * rlp) / 2;
+      const crp = easeOutCubic(clamp01((t - 0.06) / 0.46));
+      cPlane.position.y = -0.06 + 0.012 * Math.sin(t * 1.1 + 0.8);
+      cPlane.scale.setScalar(0.96 + 0.04 * crp);
       cPlane.material.opacity = crp * fade;
       lines.forEach((ln, i) => {
         ln.scale.x = Math.max(0.001, easeOutCubic(clamp01((t - 0.34 - i * 0.09) / 0.38)));
@@ -1123,22 +1127,28 @@ function buildSource() {
         pt.mesh.rotation.set(t * 0.4 + pt.phase, t * 0.5 + pt.phase, 0);
         pt.mesh.scale.setScalar(Math.max(0.001, pt.baseScale * pp));
       });
-      const sw = clamp01((t - 0.40) / 0.80);
-      if (sw > 0 && sw < 1) {
-        sweep.mesh.position.x = -(sheetW / 2 + 0.55) + (sheetW + 1.1) * easeInOutSine(sw);
-        sweep.mat.opacity = Math.sin(Math.PI * sw) * 0.26 * fade;
-      } else sweep.mat.opacity = 0;
     },
   };
 }
 
-// ---- scene 5: icon (symbol scene) -----------------------------------------
+// ---- scene 5: icon (large symbol scene) -----------------------------------
 function buildIcon() {
   const g = new THREE.Group();
-  const iconG = new THREE.Group();
-  iconG.position.set(0, 0.56, 0.22);
-  g.add(iconG);
+  const panelW = 4.55, panelH = 3.60, DEPTH = 0.18;
+  const halo = addHalo(g, { x: 0, y: 0.10, z: -0.5, w: panelW + 1.2, h: panelH + 0.4,
+    color: ACCENT2, opacity: 0.28 });
+  const accentLines = addAccentLines(g, 5, panelW + 1.6, panelH + 1.2, { seed: 505, z: -0.6 });
+  const panel = slabMesh(panelW, panelH, DEPTH, 0x0b1325, { opacity: 0.93, rough: 0.30, metal: 0.36, r: 0.26 });
+  g.add(panel);
+  const inset = new THREE.Mesh(new THREE.PlaneGeometry(panelW - 0.22, panelH - 0.22),
+    new THREE.MeshStandardMaterial({ color: 0x13223d, roughness: 0.55, metalness: 0.15, transparent: true, opacity: 0.55 }));
+  inset.material.userData.baseOpacity = 0.55;
+  inset.position.z = DEPTH / 2 + 0.006;
+  g.add(inset);
 
+  const iconG = new THREE.Group();
+  iconG.position.set(0, 0.26, DEPTH / 2 + 0.16);
+  g.add(iconG);
   let hands = [];
   if (ICON === "alert") {
     const triShape = new THREE.Shape();
