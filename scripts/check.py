@@ -256,7 +256,64 @@ def report_gates(state: dict, duration: float) -> list:
                         "value": measured, "target": "<= -45 dBFS in the held beat",
                         "fix": None if measured and measured <= -45 else
                         "the silence is written by audio.py; check the sfx plan windows"})
+    out.extend(music_gates(state))
     return out
+
+
+def music_gates(state: dict) -> list:
+    """Gate: the music bed exists, covers the video, loops clean, sits under the
+    voice, is audible in the mix and ducks under speech (or is off on purpose)."""
+    art = state.get("artifacts") or {}
+    audio_stage = (state.get("stages") or {}).get("audio") or {}
+    if not audio_stage:
+        return []
+    plan = read_json(Path(art["plan"]), {}) if art.get("plan") and Path(art["plan"]).is_file() else {}
+    enabled = bool((plan.get("audio") or {}).get("music_enabled"))
+    side = audio_stage.get("music")
+    if not side or not Path(side).is_file():
+        if not enabled:
+            return [{"id": "music_bed", "status": "pass", "value": "off (music is off in the profile)",
+                     "target": "bed exists, under voice, audible, ducked (or off by profile)"}]
+        return [{"id": "music_bed", "status": "warn",
+                 "value": "no music-mix.json for this run (audio stage recorded no music decision)",
+                 "target": "bed exists, under the voice, audible, ducked",
+                 "fix": "re-run audio.py; it writes work/music/music-mix.json"}]
+    data = read_json(Path(side), {})
+    if not data.get("applied"):
+        if not data.get("in_storyboard"):
+            return [{"id": "music_bed", "status": "pass",
+                     "value": {"off": "keep: no in the storyboard", "music_enabled": data.get("music_enabled")},
+                     "target": "music row keep: no leaves the bed out"}]
+        if not data.get("music_enabled"):
+            return [{"id": "music_bed", "status": "pass",
+                     "value": {"off": "music is off in the profile", "reason": data.get("reason")},
+                     "target": "music on/off comes from the profile"}]
+        return [{"id": "music_bed", "status": "fail",
+                 "value": {"applied": False, "reason": data.get("reason")},
+                 "target": "bed exists, long enough, seamless, under the voice, audible, ducked",
+                 "fix": "the profile asks for music: check the local generator in scripts/_music.py"}]
+    checks = data.get("checks") or {}
+    ok = bool(data.get("ok")) and all(checks.values())
+    return [{"id": "music_bed", "status": "pass" if ok else "fail",
+             "value": {"generated": data.get("generated"), "bed": data.get("bed"),
+                       "duration": data.get("bed_duration"), "video_duration": data.get("duration"),
+                       "seam_db": ((data.get("bed_info") or {}).get("seam") or {}).get("seam_jump_db"),
+                       "loop_s": (data.get("bed_info") or {}).get("loop_s"),
+                       "voice_rms_db": data.get("voice_rms_db"),
+                       "bed_speech_ducked_db": data.get("bed_speech_ducked_db"),
+                       "bed_speech_unducked_db": data.get("bed_speech_unducked_db"),
+                       "bed_gap_db": data.get("bed_pause_db"),
+                       "bed_vs_voice_db": data.get("bed_vs_voice_db"),
+                       "duck_depth_db": data.get("duck_depth_db"),
+                       "quiet_gain_db": data.get("quiet_gain_db"),
+                       "settings": data.get("settings"), "checks": checks,
+                       "windows": {k: (data.get("windows") or {}).get(k) for k in ("speech", "pauses")}},
+             "target": "bed exists and covers the video, loop seam smooth, bed 3..40 dB under the voice, "
+                       "audible in quiet word gaps of the delivered mix, ducked >= 2 dB under speech",
+             "fix": None if ok else
+             ("re-run audio.py; raise music_db or lower it to sit 3..40 dB under the voice"
+              if not checks.get("under_voice") else
+              "check the sidechain duck in audio.py extras_graph (duck depth >= 2 dB required)")}]
 
 
 def measure_silence(state: dict, windows: list) -> float | None:
@@ -909,22 +966,49 @@ def profile_gates(state: dict, plan: dict) -> list:
     grade = read_json(Path(art["grade"]).with_name("grade.json"), {}) \
         if art.get("grade") else {}
     if grade:
+        from grade import grade_pass  # local helper: same rule as the grade stage
         measured = grade.get("measured") or {}
         inside = max(measured.get("in_beat") or [1.0])
         outside = max(measured.get("out_beat") or [1.0])
         mode = str(grade.get("mode") or "none")
-        if mode == "bw-beats":
-            ok = inside <= 0.08 and (not measured.get("out_beat") or outside >= inside + 0.06)
-        elif mode == "bw":
-            ok = inside <= 0.08
-        else:
-            ok = mode == str((plan.get("grade") or {}).get("mode") or mode)
+        spec = grade.get("spec") or grade_spec_local(plan, grade)
+        ok, reasons = grade_pass(spec, measured, str(grade.get("chain") or ""))
+        plan_look = str((plan.get("grade") or {}).get("look") or (plan.get("grade") or {}).get("mode") or mode)
+        if mode != plan_look:
+            ok, reasons = False, [f"plan look '{plan_look}' but the render used '{mode}'"]
+        after = measured.get("after") or {}
         out.append({"id": "grade_applied", "status": "pass" if ok else "fail",
-                    "value": {"mode": mode, "beat_saturation": inside,
-                              "plain_saturation": outside},
-                    "target": "measured on the render",
-                    "fix": None if ok else "re-run grade.py; the beat window must be B&W"})
+                    "value": {"mode": mode, "look": spec.get("look"),
+                              "strength": spec.get("strength"),
+                              "chain": grade.get("chain") or "none",
+                              "delta": measured.get("delta") or {},
+                              "before": measured.get("before") or {},
+                              "after": after,
+                              "beat_saturation": inside, "plain_saturation": outside},
+                    "target": "measured before/after on the render: the look changes saturation/colour/luma, "
+                              "frames keep readable contrast; B&W beats read 0 saturation",
+                    "fix": None if ok else
+                    (reasons[0] if reasons else "re-run grade.py with the profile's grade look")})
+        if after:
+            readable = (float(after.get("p5") or 0.0) >= 6.0 and float(after.get("p95") or 255.0) <= 250.0
+                        and 20.0 <= float(after.get("luma") or 0.0) <= 235.0)
+            out.append({"id": "grade_readable", "status": "pass" if readable else "fail",
+                        "value": {"luma_mean": after.get("luma"), "luma_p5": after.get("p5"),
+                                  "luma_p95": after.get("p95"),
+                                  "text_after_grade": "captions and graphics stages run after grade"},
+                        "target": "graded frames keep readable contrast (p5 >= 6, p95 <= 250, mean luma 20..235) "
+                                  "and text/graphics are drawn after the grade",
+                        "fix": None if readable else "lower contrast/grain in the profile grade block"})
     return out
+
+
+def grade_spec_local(plan: dict, grade: dict) -> dict:
+    """Fallback spec for an old grade.json that has no `spec` block."""
+    from grade import grade_spec
+    spec = grade_spec(plan.get("grade") or {"look": grade.get("mode")})
+    if grade.get("mode") and spec.get("look") != grade.get("mode"):
+        spec = {**spec, "look": grade["mode"], "mode": grade["mode"]}
+    return spec
 
 
 def find_broll(state: dict) -> tuple[Path | None, Path | None]:

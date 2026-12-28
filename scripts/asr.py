@@ -563,6 +563,10 @@ def topic_prompt(result: dict, limit: int = 12) -> str:
     return " ".join(ranked)
 
 
+from _guard import heavy_step  # noqa: E402 - local helper
+
+
+@heavy_step("whisper")
 def load_model(size: str, plan: dict):
     _pyav_compat()
     try:
@@ -582,6 +586,13 @@ def load_model(size: str, plan: dict):
 
 def decode(model, path: Path, lang: str, prompt: str, settings: dict,
            use_prompts: bool = True) -> dict:
+    """One decode call, serialised with the other heavy tools."""
+    return _decode_work(model, path, lang, prompt, settings, use_prompts)
+
+
+@heavy_step("whisper")
+def _decode_work(model, path: Path, lang: str, prompt: str, settings: dict,
+                 use_prompts: bool = True) -> dict:
     """One decode call: segments and words of one audio file.
 
     ``use_prompts`` is off for the hole repair: a prompt on a stretch the decoder

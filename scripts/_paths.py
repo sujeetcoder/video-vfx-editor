@@ -410,16 +410,18 @@ def run_cmd(cmd, dry_run: bool = False, timeout: int | None = 3600, check: bool 
         log("DRY-RUN " + printable)
         return 0, ""
     log(printable if len(printable) < 400 else printable[:397] + "...")
+    from _guard import heavy  # lazy: _guard imports _paths helpers at call time
     try:
-        proc = subprocess.run(
-            [str(c) for c in cmd],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-            errors="replace",
-            text=True,
-            env=env,
-        )
+        with heavy("ffmpeg"):
+            proc = subprocess.run(
+                [str(c) for c in cmd],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+                errors="replace",
+                text=True,
+                env=env,
+            )
     except FileNotFoundError:
         raise MissingCapability(f"executable not found: {cmd[0]}", fix="run python install/ensure.py --check")
     except subprocess.TimeoutExpired:

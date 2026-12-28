@@ -350,6 +350,12 @@ class StageRun:
 
 
 def stage(name: str, args=None) -> StageRun:
+    try:
+        from _guard import set_project, set_stage
+        set_stage(name)
+        set_project(getattr(args, "project", None))
+    except Exception:  # noqa: BLE001 - the guard must never stop a stage
+        pass
     return StageRun(name, args)
 
 

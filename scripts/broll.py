@@ -748,6 +748,10 @@ SCREEN_CONCEPTS = {"phone", "mobile", "internet", "computer", "screen", "camera"
                    "system", "media", "social", "device", "app"}
 
 
+from _guard import heavy_step  # noqa: E402 - local helper
+
+
+@heavy_step("image")
 def frame_features(path: Path, samples: int = 4) -> dict:
     """Read a few frames of the downloaded clip: light, contrast, motion, faces, bright screens."""
     import cv2
@@ -819,6 +823,7 @@ def frame_features(path: Path, samples: int = 4) -> dict:
         return {"ok": True, "frames": 0, "note": f"frame probe skipped: {exc}"}
 
 
+@heavy_step("image")
 def frame_check(path: Path, text: str, concepts: dict) -> dict:
     """Drop a clip whose own frames do not match the sentence, or that has real bars."""
     feat = frame_features(path)

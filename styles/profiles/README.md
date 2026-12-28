@@ -40,10 +40,12 @@ profile of that kind whose topic matches, else the playbook's built-in profile.
 | `punch_in.every` | seconds | shortest gap between two punch-ins |
 | `caption_preset` | name | file in `styles/captions/`: `shorts-pop`, `minimal`, `bold-yellow`, `accuse` |
 | `caption_words_per_line` | `[min, max]` | words per caption line; `[1, 1]` gives one word at a time |
-| `colour_grade` | `none`, `warm`, `cool`, `bw`, `bw-beats` | the grade stage. `bw-beats` turns the picture black and white around the hard cuts only |
+| `colour_grade` | `none`, `neutral`, `warm`, `warm-cinematic`, `cool`, `cool-cinematic`, `teal-orange`, `bw`, `bw-beats` | fallback grade look when no `grade` block is set. `bw-beats` turns the picture black and white around the hard cuts only (awareness profile) |
+| `grade` | object or `null` | optional grade block: `look` (one of the names above), `strength` 0..1, `white_balance` (signed: + warm, - cool), `vibrance`, `grain`, `vignette` (0 = off) and an optional `lut` `.cube` file path. FFmpeg colour filters only; text and graphics are drawn after the grade |
+| `music` | `true` or `false` | music bed on/off. When `true` and no track file is given, `audio.py` generates a soft ambient bed locally with Python (no download, no API); the bed ducks under speech. Storyboard `keep: no` leaves it out |
 | `graphic_cards` | list | motion cards to allow, same names as `_motioncards.py`: `lower-third`, `stat-callout`, `key-claim`, `source-card`, `end-card` |
 | `sfx_db` | dB | sound-effect gain. `-14` was the old mix; `-10` is 4 dB louder, still under the voice |
-| `music_db` | dB | music bed level under the voice, before the sidechain duck. `-24` is very low |
+| `music_db` | dB | music bed level under the voice, before the sidechain duck. `-24` is very low, `-20` is soft, `-18` the default |
 | `hero_broll` | `0` or `1` | allow one hero insert: the circular split-screen with the speaker in a moving circle over full-frame b-roll |
 | `bw_beats` | seconds | length of the black-and-white window around each hard cut for `bw-beats` |
 | `silence_before_line` | seconds | silence held before the most important line, followed by a low impact (SFX stage) |

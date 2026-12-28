@@ -13,6 +13,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from _guard import heavy_step
 from _paths import log
 
 # every scene type that has its own three.js layout (old profile names map too)
@@ -60,6 +61,7 @@ def pick_3d(cards: list) -> tuple[list, list]:
     return flat, big
 
 
+@heavy_step("three.js")
 def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
                 width: int = 1920, height: int = 1080, fps: int = 30) -> dict:
     """Render one card to a PNG sequence. Returns the marker from the renderer."""
@@ -90,6 +92,18 @@ def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
            "--duration", str(duration), "--fps", str(fps),
            "--width", str(width), "--height", str(height),
            "--out", str(out_dir), "--json"]
+    # local icon set first, then Kenney; built-in shapes stay when both are missing
+    icon_local = None
+    if scene == "icon":
+        try:
+            from _icons import resolve as resolve_icon  # noqa: E402 - optional local pack
+            icon_local = resolve_icon(root, str(detail.get("icon") or card.get("icon") or "question"))
+        except Exception as exc:  # noqa: BLE001 - the renderer has its own shapes
+            log(f"WARN icons: {exc}")
+            icon_local = None
+        if icon_local:
+            cmd += ["--icon-svg", icon_local["path"], "--icon-set", icon_local["set"],
+                    "--icon-name", icon_local["name"]]
     if fonts:
         cmd += ["--fonts", str(fonts)]
     started = time.time()
@@ -100,6 +114,12 @@ def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
     marker = json.loads((done.stdout or "").strip().splitlines()[-1])
     marker["wall_ms"] = int((time.time() - started) * 1000)
     marker["frames_dir"] = str(out_dir)
+    if icon_local:
+        marker["icon_set"] = icon_local["set"]
+        marker["icon_name"] = icon_local["name"]
+        marker["icon_source"] = icon_local["source"]
+        marker["icon_license"] = icon_local.get("license")
+        marker["icon_file"] = icon_local["path"]
     return marker
 
 
@@ -126,6 +146,7 @@ def overlay_chain(three_d: list, base: str = "0:v", first_input: int = 1) -> tup
     return inputs, ";".join(chain), label
 
 
+@heavy_step("image")
 def frame_stats(png: Path, safe: dict) -> dict:
     """Prove a rendered frame is visible and inside the safe area (RGBA PNG)."""
     import cv2  # local import: only the gate needs it

@@ -49,6 +49,62 @@ noun, not only titles that happen to contain the word. These files carry their
 category names as evidence for the fit rule. Openverse retries 401, 429 and 503
 responses after 2 and 4 seconds.
 
+## Keyless sources are permanent
+
+No new API and no key are added for assets. Wikimedia Commons and NASA stay the
+keyless fallbacks, and three more local-first sources sit beside them:
+
+- **Wikimedia Commons** — when the MediaWiki search backend answers `busy` or
+  fails, `stock.py` reads files straight from the topic category
+  (`generator=categorymembers`, e.g. `Category:Waterfalls`), which does not use
+  the search backend. Stills download their 1920 px render, never a multi-MB
+  original. The source page URL is the credit URL.
+- **NASA** — `images-api.nasa.gov` search; public domain, no key.
+- **Kenney CC0 packs** — `scripts/kenney.py` holds a small built-in catalogue
+  (`interface-sounds`, `game-icons`), resolves Kenney's own download link, unpacks
+  into `edit/library/kenney/<pack>/`, keeps the pack's licence text beside the
+  files and writes `source.json` (pack, page, licence, sha256, bytes).
+  `sfx.py` converts matching sounds (trim, crest shaping to ~8.5 dB, -1 dBFS) as
+  the first source and records the pack and file in `sfx-plan.json` under
+  `library`; `riser` has no Kenney match and stays a synth recipe. Icons fall back
+  to the Kenney white PNGs after the local Iconify set.
+  `python scripts/kenney.py fetch --json | list --json | select --kind sfx --type pop --json`
+- **Local Iconify icon sets** — `@iconify-json/lucide` and `@iconify-json/mdi`
+  are npm dependencies. `scripts/_icons.py` copies the scene icons into
+  `edit/library/icons/<set>/` with a `source.json`; the icon layout loads that
+  local SVG. No request goes to `api.iconify.design`. The set name is written in
+  `graphics.json` (`cards_3d[].icon_set`, `icon_sets`) and in the `icon_set`
+  check. If `node_modules` is missing and npm cannot fetch, the sets are skipped
+  with one warning and the renderer keeps its built-in 3D symbols.
+
+Every fetch is a quiet skip on failure: offline, a moved link, a bad zip or a
+missing folder logs one `WARN` line and the stage carries on. Proof command:
+
+```
+python scripts/assets_sources.py prove --provider wikimedia --query "waterfall" --json
+python scripts/assets_sources.py prove --provider nasa --query "earth" --json
+```
+
+It does a real search, a real download into the project cache, the same fetch
+again with the network disabled (must be served from the cache), a short clip
+with the credit line burned on it, `credits-*.json`/`credits-*.txt` and a
+`proof-*.json` with paths and hashes.
+
+## One heavy tool at a time (8 GB machines)
+
+`scripts/_guard.py` wraps every heavy call in one machine-wide lock
+(`~/.vfe/locks/heavy.lock`, override with `VFE_HEAVY_LOCK`), so FFmpeg, the
+three.js render, whisper, music synthesis and image analysis (OpenCV) never run
+together; they wait in line, slower is fine. The lock records pid, process start
+time, stage and label. A crashed run leaves a stale lock that the next caller
+breaks by dead pid, a reused pid (start time differs) or age
+(`VFE_HEAVY_STALE`). Before each heavy step free RAM is checked
+(`VFE_MIN_FREE_MB`, default 512; waits up to `VFE_MEM_WAIT` seconds, then logs a
+warning and continues; `VFE_HEAVY_STRICT=1` makes low RAM a hard stop). Every
+acquire/release/wait/stale-break is written with the stage, label and held
+seconds to `~/.vfe/locks/heavy.log` and to the project's
+`edit/work/heavy-lock.jsonl`.
+
 ## Cache
 
 Every download lands in `edit/library/broll/` and is indexed by URL. A second run

@@ -297,9 +297,9 @@ vertical, and `broll`/`camera` are skipped as `none` without shrinking the video
 ## 11b. Style profiles (video type as data)
 
 `styles/profiles/<type>.json` holds the numbers for one video type:
-`cut_rhythm`, `shot_len`, `push_in`, `punch_in`, `caption_preset`,
-`caption_words_per_line`, `colour_grade`, `graphic_cards`, `sfx_db`, `music_db`,
-`hero_broll`, `bw_beats`, `silence_before_line`, `transition`, `min_silence`.
+`cut_rhythm`, `shot_len`, `push_in`, `punch_in`, `caption_preset`, `grade`,
+`caption_words_per_line`, `colour_grade`, `graphic_cards`, `sfx_db`, `music`,
+`music_db`, `hero_broll`, `bw_beats`, `silence_before_line`, `transition`, `min_silence`.
 See `styles/profiles/README.md` for every field.
 
 ```bash
@@ -335,8 +335,9 @@ jump, light-leak for a light change, zoom for a phrase on a drifting frame. All
 four are built-ins (`xfade` + `acrossfade`), 0.2–0.4 s, picture and sound together.
 `transitions.json` lists every cut with index, time, type, length and why.
 
-**Sound design** is six synthesised effects — `whoosh, riser, impact, click,
-pop, swoosh` — made by `aevalsrc`/`anoisesrc` in `sfx.py`. No samples, no key.
+**Sound design** is six effects — `whoosh, riser, impact, click, pop, swoosh`.
+A CC0 Kenney pack (`scripts/kenney.py`, fetched once into `edit/library/kenney/`)
+is the first source, shaped to the same body; `sfx.py` synth stays the fallback.
 Placement is measured: cut joins get a swoosh (transition) or whoosh (hard cut
 that also ends a phrase),
 pauses ≥1.2 s get a riser, the loudest word of each sentence gets a pop, and
@@ -345,7 +346,21 @@ level and reason in `edit/work/sfx/sfx-plan.json`. Effects that land on a word
 are cut 6 dB lower. Density: at least one per 10 s, never more than one per 8 s
 (a breath trim gets nothing).
 The mix keeps `amix normalize=0`, so the voice is not divided down, and ends in a
-true-peak limiter. Details: `references/transitions.md`, `references/sound-design.md`.
+true-peak limiter.
+
+**Music bed.** With profile `music: true` and no track file, `audio.py` builds a
+soft ambient pad in Python (`scripts/_music.py`): an 8 s loop tiled to cover the
+video (no click), `music_db` under the voice with the sidechain duck.
+`audio/music-mix.json` and the `music_bed` gate prove it exists, loops clean, sits
+3–40 dB under the voice, adds level in pauses and ducks ≥ 2 dB; `keep: no` drops it.
+
+**Colour grade.** `grade.py` applies the profile look in one FFmpeg pass, built-in
+filters only (`colortemperature`, `colorbalance`, `eq`/`hue`, `vibrance`, `noise`,
+`vignette`, optional `lut3d`); looks `warm-cinematic`, `cool-cinematic`, `teal-orange`,
+`warm`, `cool`, `bw`, `bw-beats`. It runs before text, captions and graphics; `grade.json` proves the change.
+
+**Resource guard.** One lock (`scripts/_guard.py`) for all heavy calls: free-RAM check,
+stale-lock recovery by pid and start time, stage and hold-time log; see `references/stock-media.md`.
 
 ## 13. Keeping the skill current
 

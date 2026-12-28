@@ -173,6 +173,161 @@ def _window_levels(path: Path, t: float, span: float = 0.5, align: str = "center
             "peak_db": round(float(peak.group(1)), 3) if peak else None}
 
 
+def speech_windows(state: dict, duration: float) -> tuple[list, list]:
+    """Speech sample windows and the quiet gaps between words (seconds).
+
+    A fast talk has almost no silent pause: the longest gap between two words
+    is the best quiet window to hear the bed alone in the mix. Gaps come from
+    the ASR word timings of this run.
+    """
+    art = state.get("artifacts") or {}
+    path = art.get("asr")
+    data = read_json(Path(path), {}) if path and Path(path).is_file() else {}
+    words = []
+    for w in data.get("words") or []:
+        s = float(w.get("s", w.get("start", 0.0)) or 0.0)
+        e = float(w.get("e", w.get("end", 0.0)) or 0.0)
+        if e > s:
+            words.append((s, e))
+    words.sort()
+    gaps = []
+    for a, b in zip(words, words[1:]):
+        gap = b[0] - a[1]
+        if gap >= 0.20:
+            gaps.append((a[1], b[0], round(gap, 3)))
+    gaps.sort(key=lambda g: g[2], reverse=True)
+    speech_t = []
+    if duration > 0:
+        span = round(min(0.8, max(0.3, duration * 0.05)), 3)
+        for frac in (0.15, 0.35, 0.55, 0.75):
+            t = max(0.0, min(duration - span, duration * frac - span / 2.0))
+            speech_t.append((round(t, 3), span))
+    return speech_t, gaps[:4]
+
+
+def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: str,
+                  bed: Path, bed_db: float, tp_lin: float, music_info: dict | None,
+                  plan: dict, duration: float) -> dict | None:
+    """Measure the bed in the delivered mix: present, under the voice, ducked by speech.
+
+    Three short probe renders go through the same voice chain and the same
+    sidechain duck as the mix: voice only, bed only at the same gain (un-ducked),
+    and the bed after the duck. Levels are mean RMS of short windows.
+    """
+    mdir = Path(work) / "music"
+    mdir.mkdir(parents=True, exist_ok=True)
+    dur = max(float(duration), 0.5)
+    speech_t, gaps = speech_windows(state, dur)
+    sfx_times = []
+    sfx_path = (state.get("artifacts") or {}).get("sfx")
+    if sfx_path and Path(sfx_path).is_file():
+        try:
+            sfx_times = [float(p.get("time") or 0.0)
+                         for p in (read_json(Path(sfx_path), {}).get("placements") or [])]
+        except Exception:  # noqa: BLE001 - keep the mix check; it only loses the exclusion
+            sfx_times = []
+    pause_t = []
+    for s, e, gap in gaps:
+        span = round(min(0.5, max(0.15, gap - 0.04)), 3)
+        mid = (s + e) / 2.0
+        t = round(max(0.0, mid - span / 2.0), 3)
+        if any(t - 0.45 <= x <= t + span + 0.45 for x in sfx_times):
+            continue            # an effect would hide the bed in this window
+        pause_t.append((t, span))
+    plain = mdir / "probe-bed-plain.wav"
+    ducked = mdir / "probe-bed-ducked.wav"
+    voice = mdir / "probe-voice.wav"
+    vgraph = extras_graph(chain2, [], tp_lin, music=False)
+    r1, _o1 = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                       "-filter_complex", vgraph, "-map", "[a]", "-c:a", "pcm_s24le", "-ar", "48000",
+                       str(voice)], timeout=3600)
+    bgraph = (f"[0:a]volume={bed_db:.1f}dB,aloop=loop=-1:size=2e9,"
+              f"aformat=channel_layouts=stereo,apad=whole_dur={dur:.3f},atrim=start=0:end={dur:.3f}[a]")
+    r2, _o2 = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-stream_loop", "-1", "-i", str(bed),
+                       "-filter_complex", bgraph, "-map", "[a]", "-c:a", "pcm_s24le", "-ar", "48000",
+                       str(plain)], timeout=3600)
+    dgraph = (f"[0:a]{chain2},asplit=2[v][sc];[v]anullsink;[sc]aformat=channel_layouts=stereo[scs];"
+              f"[1:a]volume={bed_db:.1f}dB,aloop=loop=-1:size=2e9,aformat=channel_layouts=stereo[bed0];"
+              f"[bed0][scs]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400:makeup=1[duck];"
+              f"[duck]apad=whole_dur={dur:.3f},atrim=start=0:end={dur:.3f},"
+              f"alimiter=limit={tp_lin:.4f}:level=false:attack=1:release=10[a]")
+    r3, _o3 = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                       "-stream_loop", "-1", "-i", str(bed), "-filter_complex", dgraph, "-map", "[a]",
+                       "-c:a", "pcm_s24le", "-ar", "48000", str(ducked)], timeout=3600)
+    if (r1 or r2 or r3 or not voice.is_file() or not plain.is_file()
+            or not ducked.is_file() or not speech_t):
+        log(f"WARN music: mix probe failed (rc {r1}/{r2}/{r3}); music check skipped")
+        return None
+
+    def mean_at(p: Path, wins: list) -> float | None:
+        vals = []
+        for t, span in wins:
+            lv = _window_levels(p, t, span=span).get("mean_db")
+            if lv is not None:
+                vals.append(float(lv))
+        return round(sum(vals) / len(vals), 3) if vals else None
+
+    v_speech = mean_at(voice, speech_t)
+    b_plain = mean_at(plain, speech_t)
+    b_duck = mean_at(ducked, speech_t)
+    b_pause = mean_at(ducked, pause_t) if pause_t else None
+    v_pause = mean_at(voice, pause_t) if pause_t else None
+    mix_pause = mean_at(out_path, pause_t) if pause_t else None
+    duck_depth = (round(b_plain - b_duck, 3)
+                  if b_plain is not None and b_duck is not None else None)
+    bed_vs_voice = (round(b_duck - v_speech, 3)
+                    if b_duck is not None and v_speech is not None else None)
+    quiet_gain = (round(mix_pause - v_pause, 3)
+                  if mix_pause is not None and v_pause is not None else None)
+    bed_dur = float((music_info or {}).get("duration") or 0.0)
+    if bed_dur <= 0:
+        try:
+            bed_dur = float((ffprobe_json(bed).get("format") or {}).get("duration") or 0.0)
+        except Exception:  # noqa: BLE001 - keep the report; the exists check fails instead
+            bed_dur = 0.0
+    seam = (music_info or {}).get("seam") or {}
+    # is the bed really in the delivered mix? In a quiet gap between words the
+    # final mix must be louder than the voice-only probe by the bed's energy.
+    # With no usable gap (continuous speech) the bed stem level itself answers.
+    if pause_t:
+        audible_in_mix = bool((quiet_gain is not None and quiet_gain >= 0.08)
+                              or (b_pause is not None and b_pause >= -55.0))
+    else:
+        audible_in_mix = bool(b_duck is not None and b_duck >= -55.0)
+    checks = {
+        "exists": bool(Path(bed).is_file()),
+        "long_enough": bool(bed_dur + 0.05 >= dur),
+        "seamless": bool(seam.get("seamless")),
+        "under_voice": bool(bed_vs_voice is not None and -40.0 <= bed_vs_voice <= -3.0),
+        "audible_bed_level": bool(b_duck is not None and b_duck >= -55.0),
+        "audible_in_mix": audible_in_mix,
+        "ducked": bool(duck_depth is not None and duck_depth >= 2.0),
+    }
+    out = {
+        "applied": True, "in_storyboard": True, "generated": bool(music_info),
+        "bed": str(bed), "bed_info": music_info,
+        "settings": {"music_db": float((plan.get("audio") or {}).get("music_db") or -20.0),
+                     "bed_gain_db": round(float(bed_db), 2),
+                     "music_enabled": bool((plan.get("audio") or {}).get("music_enabled"))},
+        "duration": round(dur, 3), "bed_duration": round(bed_dur, 3),
+        "windows": {"speech": len(speech_t), "pauses": len(pause_t),
+                    "speech_at": speech_t, "pauses_at": pause_t},
+        "voice_rms_db": v_speech, "bed_speech_unducked_db": b_plain,
+        "bed_speech_ducked_db": b_duck, "bed_pause_db": b_pause,
+        "voice_gap_db": v_pause, "mix_gap_db": mix_pause, "quiet_gain_db": quiet_gain,
+        "duck_depth_db": duck_depth, "bed_vs_voice_db": bed_vs_voice,
+        "checks": checks, "ok": all(checks.values()),
+        "probes": {"voice": str(voice), "bed_plain": str(plain), "bed_ducked": str(ducked)},
+        "note": "short-window RMS on probe renders through the same chain; duck depth = "
+                "un-ducked bed minus ducked bed in speech windows; quiet_gain = final mix "
+                "minus voice-only level in the longest word gaps (no sound effect there)",
+    }
+    sidecar = mdir / "music-mix.json"
+    write_json(sidecar, out)
+    out["sidecar"] = str(sidecar)
+    return out
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Clean and normalise audio")
     add_common(parser)
@@ -252,10 +407,27 @@ def main(argv=None) -> int:
                             fix=f'python scripts/sfx.py design "{path}" --json  # rebuilds the library')
         tp_lin = min(0.99, 10 ** (float((plan.get("output") or {}).get("true_peak", -1.0)) / 20.0))
 
-        music = None if not music_on else (args.music or (plan.get("audio") or {}).get("music"))
+        audio_cfg = plan.get("audio") or {}
+        gen_enabled = bool(audio_cfg.get("music_enabled"))
+        music = None if not music_on else (args.music or audio_cfg.get("music"))
+        music_info = None
         if not music_on:
             log("audio: music off in the storyboard - no music bed")
-        want_bed = float((plan.get("audio") or {}).get("music_db") or -18.0)
+        elif not music and gen_enabled:
+            # no track file: build a local ambient bed with Python, quiet skip on failure
+            need = max(float(video_dur or ends.get("format") or 0.0), 1.0)
+            if args.dry_run:
+                log(f"music: would generate a local ambient bed of {need:.1f}s")
+            else:
+                try:
+                    from _music import generate_bed  # noqa: E402 - local generator
+                    music_info = generate_bed(work / "music" / "music-bed.wav", need)
+                    if music_info:
+                        music = music_info["bed"]
+                except Exception as exc:  # noqa: BLE001 - no music is better than a failed run
+                    log(f"WARN music: generated bed skipped: {str(exc)[:160]}")
+                    music_info = None
+        want_bed = float(audio_cfg.get("music_db") or -18.0)
         bed_db = args.music_db if args.music_db is not None else want_bed
         if music:
             bed = expand_inputs([music])[0]
@@ -305,6 +477,8 @@ def main(argv=None) -> int:
 
         heard = None if args.dry_run else measure_lufs(out_path)
         delivery_path = None
+        music_mix = None
+        music_sidecar = None
         if not args.dry_run:
             state = ensure_edit(root)
             delivery = []
@@ -380,15 +554,46 @@ def main(argv=None) -> int:
                 write_json(delivery_path, {"source": str(path), "output": str(out_path),
                                            "rows": delivery,
                                            "true_peak_target": float((plan.get("output") or {}).get("true_peak", -1.0))})
+            if music and music_on:
+                # prove the bed in the delivered mix: present, under the voice, ducked
+                try:
+                    music_mix = measure_music(state, path, out_path, work, chain2, expand_inputs([music])[0],
+                                              bed_db, tp_lin, music_info, plan, video_dur or 0.0)
+                except Exception as exc:  # noqa: BLE001 - a failed measure must not lose the render
+                    log(f"WARN music: mix check skipped: {str(exc)[:160]}")
+                    music_mix = None
+            if music_mix:
+                music_sidecar = music_mix.get("sidecar")
+            else:
+                # record the decision, so check.py can pass an off bed instead of guessing
+                mdir = work / "music"
+                mdir.mkdir(parents=True, exist_ok=True)
+                reason = ("keep: no in the storyboard" if not music_on else
+                          "mix measurement failed (see WARN line)" if music else
+                          "bed generation skipped" if gen_enabled else
+                          "music is off in the profile")
+                off = {"applied": False, "in_storyboard": bool(music_on),
+                       "generated": bool(music_info), "music_enabled": gen_enabled,
+                       "bed": str(music) if music else None, "reason": reason}
+                music_sidecar = str(mdir / "music-mix.json")
+                write_json(music_sidecar, off)
             record_stage(root, state, "audio", out_path, target_lufs=target, sfx=len(sfx_plan),
                          bleeps=len(bleep_items),
-                         delivery=str(delivery_path) if delivery_path else None)
+                         delivery=str(delivery_path) if delivery_path else None,
+                         music=music_sidecar)
         on_target = heard is not None and abs(heard - target) <= 1.0
         run.add_check("loudness_target", "pass" if on_target else "warn",
                       f"{heard} LUFS" if heard is not None else "not measured",
                       f"{target}±1 LUFS")
         run.add_check("sfx_mixed", "pass" if (sfx_plan or args.no_sfx) else "warn",
                       len(sfx_plan), f"effects in the mix, {want_bed:.0f} dB bed")
+        if music_mix:
+            run.add_check("music_bed", "pass" if music_mix.get("ok") else "fail",
+                          {"bed_vs_voice_db": music_mix.get("bed_vs_voice_db"),
+                           "duck_depth_db": music_mix.get("duck_depth_db"),
+                           "quiet_gain_db": music_mix.get("quiet_gain_db"),
+                           "checks": music_mix.get("checks")},
+                          "bed exists, is under the voice, audible in the mix and ducked")
         run.ok(output=str(out_path), artifacts=[str(out_path)],
                next_cmd=f'python scripts/export.py "{out_path}" --json')
         if not args.json:

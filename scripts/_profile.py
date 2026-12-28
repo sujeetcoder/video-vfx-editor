@@ -22,12 +22,13 @@ KEYS = ("name", "cut_rhythm", "shot_len", "push_in", "punch_in", "caption_preset
         "caption_words_per_line", "colour_grade", "graphic_cards", "sfx_db", "music_db",
         "hero_broll", "bw_beats", "silence_before_line", "transition", "min_silence")
 # optional newer numbers: old or learned profiles keep working with a safe default
-OPTIONAL_KEYS = {"graphic_max_s": 5.0}
+OPTIONAL_KEYS = {"graphic_max_s": 5.0, "music": False, "grade": None}
 NAME_MAX = 31
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,30}$")
 TYPES = ("tutorial", "documentary", "awareness", "motivational", "product", "news")
 KINDS = ("documentary", "awareness", "tutorial", "reel", "other")
-GRADES = ("none", "warm", "cool", "bw", "bw-beats")
+GRADES = ("none", "neutral", "warm", "warm-cinematic", "cool", "cool-cinematic",
+          "teal-orange", "bw", "bw-beats")
 
 
 def _folder(folder=None) -> Path:
@@ -66,6 +67,19 @@ def load_profile(name: str, folder: Path | None = None) -> dict:
     if data["colour_grade"] not in GRADES:
         raise InvalidInput(f"profile {path.name} has colour_grade '{data['colour_grade']}'",
                            fix=f"choose one of {list(GRADES)}")
+    g = data.get("grade")
+    if isinstance(g, dict):
+        look = g.get("look")
+        if look is not None and str(look) not in GRADES:
+            raise InvalidInput(f"profile {path.name} has grade.look '{look}'",
+                               fix=f"choose one of {list(GRADES)}")
+        for key in ("strength", "white_balance", "vibrance", "grain", "vignette"):
+            if g.get(key) is not None and not isinstance(g.get(key), (int, float)):
+                raise InvalidInput(f"profile {path.name} grade.{key} must be a number",
+                                   fix="write a number: strength 0..1, amounts 0 = off")
+    elif g is not None:
+        raise InvalidInput(f"profile {path.name} grade must be an object or null",
+                           fix='use {"look": "warm-cinematic", "strength": 0.6}')
     # a learned profile carries its source block in the JSON; older learned files
     # keep it in the .meta.json sidecar instead
     data["file"] = str(path)
@@ -108,12 +122,22 @@ def apply_profile(plan: dict, profile: dict) -> dict:
     captions = out.setdefault("captions", {})
     captions["style"] = profile["caption_preset"]
     captions["words_per_line"] = [int(x) for x in profile["caption_words_per_line"]]
-    out["grade"] = {"mode": profile["colour_grade"], "beats": float(profile["bw_beats"])}
+    try:
+        from grade import grade_spec
+        out["grade"] = grade_spec(profile)
+    except Exception:  # noqa: BLE001 - keep the plan readable if the helper is missing
+        g = profile.get("grade") if isinstance(profile.get("grade"), dict) else {}
+        look = str(g.get("look") or profile["colour_grade"])
+        out["grade"] = {"mode": look, "look": look,
+                        "strength": float(g.get("strength") if g.get("strength") is not None else 1.0),
+                        "beats": float(profile["bw_beats"])}
     out["graphics"] = {"cards": list(profile["graphic_cards"]),
                        "max_seconds": float(profile.get("graphic_max_s") or 5.0)}
     audio = out.setdefault("audio", {})
     audio["sfx_db"] = float(profile["sfx_db"])
     audio["music_db"] = float(profile["music_db"])
+    # music on/off comes from the profile; the bed itself is generated locally
+    audio["music_enabled"] = bool(profile.get("music"))
     audio["silence_before_line"] = float(profile["silence_before_line"])
     broll = out.setdefault("broll", {})
     broll["hero"] = int(profile["hero_broll"])

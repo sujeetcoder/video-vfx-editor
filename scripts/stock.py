@@ -175,7 +175,13 @@ def _get(url: str, timeout: int = 30, key: str | None = None) -> dict | list:
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8", "replace"))
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            # MediaWiki answers 200 with an error body (for example the search
+            # backend is busy): raise so the caller falls back or skips cleanly
+            if isinstance(data, dict) and isinstance(data.get("error"), dict):
+                err = data["error"]
+                raise RuntimeError(f"{err.get('code') or 'api-error'}: {err.get('info') or 'error'}")
+            return data
         except urllib.error.HTTPError as exc:
             if attempt == 0 and exc.code == 503:
                 time.sleep(1.5)
@@ -331,11 +337,27 @@ def search_openverse(query: str, count: int) -> list:
     return out
 
 
+def _wiki_category_fallback(query: str, count: int, kind: str | None = None) -> list:
+    """When MediaWiki search is busy, read files straight from the topic category."""
+    try:
+        got = search_wikimedia_category(query, max(count, 3) * 2)
+    except Exception as exc:  # noqa: BLE001 - a busy API must never fail the stage
+        log(f"WARN stock: wikimedia category fallback failed: {str(exc)[:140]}")
+        return []
+    if kind:
+        got = [a for a in got if a.get("kind") == kind]
+    return got[:count]
+
+
 def search_wikimedia(query: str, count: int) -> list:
     params = {"action": "query", "generator": "search", "gsrsearch": f"filetype:bitmap {query}",
               "gsrnamespace": "6", "gsrlimit": str(count), "prop": "imageinfo",
-              "iiprop": "url|size|extmetadata", "iiurlwidth": "640", "format": "json"}
-    data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params))
+              "iiprop": "url|size|extmetadata", "iiurlwidth": "1920", "format": "json"}
+    try:
+        data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params))
+    except Exception as exc:  # noqa: BLE001 - search backend busy: use the category listing
+        log(f"WARN stock: wikimedia search busy or failed ({str(exc)[:90]}): trying topic categories")
+        return _wiki_category_fallback(query, count, kind="image")
     pages = (data.get("query") or {}).get("pages") or {}
     out = []
     for page in pages.values():
@@ -344,16 +366,20 @@ def search_wikimedia(query: str, count: int) -> list:
         license_short = ((meta.get("LicenseShortName") or {}).get("value") or "").lower()
         if any(bad in license_short.replace("_", "-") for bad in BAD_LICENSES):
             continue
+        # originals can be 50 MB RAW/TIFF files; the 1920 px render is the usable still
+        thumb = info.get("thumburl")
         out.append({
             "provider": "wikimedia", "title": page.get("title", query),
-            "url": info.get("url"), "thumb": info.get("thumburl"),
-            "width": info.get("width"), "height": info.get("height"),
+            "url": thumb or info.get("url"), "thumb": thumb,
+            "original_url": info.get("url"), "kind": "image",
+            "width": info.get("thumbwidth") or info.get("width"),
+            "height": info.get("thumbheight") or info.get("height"),
             "license": license_short or "see file page",
             "creator": (meta.get("Artist") or {}).get("value"),
             "source": info.get("descriptionurl"),
             "orientation": "portrait" if (info.get("height") or 0) > (info.get("width") or 0) else "landscape",
         })
-    return out
+    return out or _wiki_category_fallback(query, count, kind="image")
 
 
 def search_nasa(query: str, count: int) -> list:
@@ -645,7 +671,8 @@ def search_nasa_videos(query: str, count: int) -> list:
         # NASA ids and titles end up in the path with spaces; quote them or urlopen refuses
         href = urllib.parse.quote(href, safe=":/?=&%")
         try:
-            files = _get(href)
+            # a short timeout: a slow asset endpoint must not hold the search
+            files = _get(href, timeout=12)
         except Exception as exc:  # noqa: BLE001 - one collection must not stop the search
             log(f"WARN nasa collection failed: {exc}")
             continue
@@ -665,7 +692,11 @@ def search_wikimedia_videos(query: str, count: int) -> list:
               "gsrnamespace": "6", "gsrlimit": str(count), "prop": "imageinfo|categories",
               "clshow": "!hidden", "cllimit": "20",
               "iiprop": "url|size|extmetadata|mime", "format": "json"}
-    data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params))
+    try:
+        data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params))
+    except Exception as exc:  # noqa: BLE001 - search backend busy: use the category listing
+        log(f"WARN stock: wikimedia video search busy or failed ({str(exc)[:90]}): trying categories")
+        return _wiki_category_fallback(query, count, kind="video")
     pages = (data.get("query") or {}).get("pages") or {}
     out = []
     for page in pages.values():
@@ -697,26 +728,37 @@ def search_wikimedia_videos(query: str, count: int) -> list:
     return out
 
 
+def _category_pages(title: str, count: int) -> dict:
+    """Files in one Commons category (generator=categorymembers: no search backend)."""
+    data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(
+        {"action": "query", "generator": "categorymembers", "gcmtitle": title,
+         "gcmtype": "file", "gcmlimit": str(max(count * 4, 12)), "prop": "imageinfo|categories",
+         "clshow": "!hidden", "cllimit": "20", "iiurlwidth": "1920",
+         "iiprop": "url|size|extmetadata|mime", "format": "json"}))
+    return (data.get("query") or {}).get("pages") or {}
+
+
 def search_wikimedia_category(topic: str, count: int, max_categories: int = 2) -> list:
     """Files that live in the category named after the topic, not just its words.
 
     A free-text search answers with titles that mention the word; a category answers
-    with files that *are* the thing (Category:Protests in India). This is the supply
-    the strict fit rule needs.
+    with files that *are* the thing (Category:Waterfalls). This also works when the
+    CirrusSearch backend is busy, because generator=categorymembers does not use it:
+    the category names are tried directly first, then Cirrus is asked for categories.
     """
-    cats = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(
-        {"action": "query", "list": "search", "srsearch": topic, "srnamespace": "14",
-         "srlimit": str(max_categories), "format": "json"}))
-    titles = [h.get("title") for h in ((cats.get("query") or {}).get("search") or [])
-              if str(h.get("title") or "").startswith("Category:")]
+    topic = str(topic or "").strip()
+    if not topic:
+        return []
+    cap = topic[:1].upper() + topic[1:]
+    titles = []
+    for base in (cap, topic, cap + "s", topic + "s"):
+        title = "Category:" + base.replace(" ", "_")
+        if title not in titles:
+            titles.append(title)
     out = []
-    for title in titles:
-        data = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(
-            {"action": "query", "generator": "categorymembers", "gcmtitle": title,
-             "gcmtype": "file", "gcmlimit": str(count * 3), "prop": "imageinfo|categories",
-             "clshow": "!hidden", "cllimit": "20",
-             "iiprop": "url|size|extmetadata|mime", "format": "json"}))
-        for page in ((data.get("query") or {}).get("pages") or {}).values():
+
+    def take(title: str) -> None:
+        for page in _category_pages(title, count).values():
             info = (page.get("imageinfo") or [{}])[0]
             meta = info.get("extmetadata") or {}
             lic = ((meta.get("LicenseShortName") or {}).get("value") or "see file page").lower()
@@ -726,14 +768,20 @@ def search_wikimedia_category(topic: str, count: int, max_categories: int = 2) -
             mime = str(info.get("mime") or "")
             if not url:
                 continue
-            kind = "video" if (mime.startswith("video/") or url.lower().endswith(VIDEO_EXT)) else \
-                   ("image" if mime.startswith("image/") or url.lower().endswith(
+            kind = "video" if (mime.startswith("video/") or url.lower().endswith(VIDEO_EXT)) else                    ("image" if mime.startswith("image/") or url.lower().endswith(
                        (".jpg", ".jpeg", ".png", ".webp")) else None)
             if not kind:
                 continue
+            thumb = urllib.parse.urlsplit(info.get("thumburl") or "")._replace(query="").geturl()                 if kind == "image" else None
+            if kind == "image":
+                # scans and documents are in categories too: keep real pictures
+                if mime in ("image/tiff", "image/gif") or (info.get("width") or 0) < 640:
+                    continue
+                url = thumb or url
             asset = _asset("wikimedia", title=page.get("title", topic), url=url,
                            page=info.get("descriptionurl"), kind=kind,
-                           width=info.get("width"), height=info.get("height"),
+                           width=info.get("thumbwidth") or info.get("width"),
+                           height=info.get("thumbheight") or info.get("height"),
                            creator=re.sub(r"<[^>]+>", "",
                                          (meta.get("Artist") or {}).get("value") or "").strip() or None,
                            license_name=lic,
@@ -742,13 +790,42 @@ def search_wikimedia_category(topic: str, count: int, max_categories: int = 2) -
                               for c in page.get("categories") or []])
             if kind == "video":
                 name = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
-                asset["alt_url"] = ("https://upload.wikimedia.org/wikipedia/commons/transcoded/"
-                                    + urllib.parse.urlsplit(url).path.split("/commons/", 1)[-1]
-                                    + f"/{name}.480p.vp9.webm")
+                if "/commons/" in urllib.parse.urlsplit(url).path:
+                    asset["alt_url"] = ("https://upload.wikimedia.org/wikipedia/commons/transcoded/"
+                                        + urllib.parse.urlsplit(url).path.split("/commons/", 1)[-1]
+                                        + f"/{name}.480p.vp9.webm")
             out.append(asset)
             if len(out) >= count:
-                return out
-    return out
+                return
+
+    for title in titles:
+        if len(out) >= count:
+            break
+        try:
+            take(title)
+        except Exception as exc:  # noqa: BLE001 - a missing category is normal
+            log(f"WARN stock: wikimedia category {title} skipped: {str(exc)[:100]}")
+    if len(out) >= count:
+        return out[:count]
+    # last resort: ask the search backend which categories exist for the topic
+    try:
+        cats = _get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(
+            {"action": "query", "list": "search", "srsearch": topic, "srnamespace": "14",
+             "srlimit": str(max_categories), "format": "json"}))
+        found = [str(h.get("title")) for h in ((cats.get("query") or {}).get("search") or [])
+                 if str(h.get("title") or "").startswith("Category:")]
+    except Exception as exc:  # noqa: BLE001 - busy backend: keep what the direct titles gave
+        log(f"WARN stock: wikimedia category lookup skipped: {str(exc)[:100]}")
+        found = []
+    seen = set(titles)
+    for title in [t for t in found if t not in seen][:max_categories]:
+        if len(out) >= count:
+            break
+        try:
+            take(title)
+        except Exception:  # noqa: BLE001
+            continue
+    return out[:count]
 
 
 def search_videos(query: str, count: int) -> list:

@@ -151,6 +151,12 @@ def main(argv=None) -> int:
                     if any("\u0900" <= ch <= "\u097f" for ch in "".join(c["text"] for c in cards))
                     else "Inter")
             from _motion3d import pick_3d, render_card, renderer, overlay_chain  # noqa: E402
+            icon_sets = {}
+            try:
+                from _icons import ensure_local  # noqa: E402 - optional local packs
+                icon_sets = ensure_local(root)
+            except Exception as exc:  # noqa: BLE001 - icons never stop the graphics stage
+                log(f"WARN icons: local sets skipped: {str(exc)[:140]}")
             if three_off:
                 # the storyboard turned the 3D card off: the card stays flat
                 flat, big = list(cards), []
@@ -226,8 +232,15 @@ def main(argv=None) -> int:
                               "engine": d["marker"].get("engine"),
                               "revision": d["marker"].get("revision"),
                               "render_ms": d["marker"].get("render_ms"),
+                              "icon": d["card"].get("icon") or (d["card"].get("detail") or {}).get("icon"),
+                              "icon_set": d["marker"].get("icon_set"),
+                              "icon_name": d["marker"].get("icon_name"),
+                              "icon_source": d["marker"].get("icon_source"),
+                              "icon_license": d["marker"].get("icon_license"),
+                              "icon_file": d["marker"].get("icon_file"),
                               "safe": d["marker"].get("safe"),
                               "animation": d["marker"].get("animation")} for d in three_d],
+                "icon_sets": icon_sets,
                 "renderer": (f"three.js {three_d[0]['marker'].get('revision')}" if three_d
                              else "unavailable"),
                 "three_d_off": bool(sb_rows is not None and three_off),
@@ -261,10 +274,17 @@ def main(argv=None) -> int:
                           coverage_pct, "<= 20% of the video")
             run.add_check("motion_traced", "pass" if traced else "fail", len(cards),
                           "every graphic traced to a transcript sentence")
+            three_d_sets = sorted({d["marker"].get("icon_set") or d["marker"].get("icon_source")
+                                   for d in three_d if d["card"]["type"] == "icon"}
+                                  - {None})
             run.add_check("motion_3d", "pass" if len(three_d) == len(big) else "fail",
                           [f"{d['card']['type']} {d['marker'].get('render_ms')}ms" for d in three_d]
                           or "renderer not available, flat cards only",
                           "each chosen scene rendered locally with three.js")
+            run.add_check("icon_set", "pass" if (not three_d or not any(
+                d["card"]["type"] == "icon" for d in three_d) or three_d_sets) else "warn",
+                          three_d_sets or sorted((icon_sets or {}).get("sets") or {}) or "built-in shapes",
+                          "icon layout uses a local icon set (Iconify local copy, then Kenney CC0)")
             run.ok(output=str(out_path), artifacts=[str(out_path), str(card_ass), str(manifest)],
                    next_cmd=f'python scripts/audio.py "{out_path}" --json')
             if not args.json:

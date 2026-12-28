@@ -208,8 +208,15 @@ def main(argv=None) -> int:
         lines.append("[sound]")
         audio = plan.get("audio") or {}
         music = audio.get("music")
-        data["music"] = music
-        mtext = f"on: {music}" if music else "off (profile has no music bed)"
+        generated = bool(audio.get("music_enabled")) and not music
+        data["music"] = music or ("generated ambient bed (local)" if generated else None)
+        if music:
+            mtext = f"on: {music}"
+        elif generated:
+            mtext = (f"on: generated ambient bed (local, Python), {float(audio.get('music_db') or -20.0):.0f} dB "
+                     "under the voice, ducks with speech; set keep to no to leave it out")
+        else:
+            mtext = "off (profile has no music bed; set music true in the profile)"
         rows.append(("music", format_row("music", None, None, True, "music", mtext)))
         lines.append(rows[-1][1])
         sfx_path = art.get("sfx")

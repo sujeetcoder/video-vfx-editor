@@ -47,6 +47,10 @@ const KICKER = String(args.kicker || "");
 const A_TEXT = String(args.a || "पहले");
 const B_TEXT = String(args.b || "बाद में");
 const ICON = String(args.icon || "question").toLowerCase();
+// local icon pack: an SVG from a local Iconify set (or a PNG from Kenney)
+const ICON_SVG = String(args["icon-svg"] || "");
+const ICON_SET = String(args["icon-set"] || "");
+const ICON_NAME = String(args["icon-name"] || "");
 const LABEL = String(args.label || "");
 const ACCENT = String(args.accent || "#FFB020");
 const ACCENT2 = String(args.accent2 || "#5AC8FA");
@@ -59,7 +63,7 @@ const PK = LANDSCAPE ? 1.0 : 0.46;
 const CAPTION_BAND_FRAC = LANDSCAPE ? 0.72 : 0.78;
 
 // ---- canvas + text ---------------------------------------------------------
-const { createCanvas, GlobalFonts } = require("@napi-rs/canvas");
+const { createCanvas, GlobalFonts, loadImage } = require("@napi-rs/canvas");
 for (const dir of [FONTS_DIR, path.join(repo, "assets", "fonts")]) {
   if (!fs.existsSync(dir)) continue;
   for (const f of fs.readdirSync(dir)) {
@@ -197,6 +201,44 @@ function makeGlyphTex(glyph, px, color = ACCENT, tw = 320, th = 320) {
   ctx.font = `bold ${px}px "${family}"`;
   ctx.fillStyle = color;
   ctx.fillText(glyph, tw / 2, th / 2);
+  return { tex: dataTexture(canvas), w: tw / PX, h: th / PX };
+}
+
+// ---- local icon image (Iconify SVG or Kenney PNG), loaded once --------
+// No network: the file was already resolved to a local set by scripts/_icons.py.
+let ICON_IMG = null;
+let ICON_SRC = "built-in-shapes";
+if (ICON_SVG && fs.existsSync(ICON_SVG)) {
+  try {
+    const buf = fs.readFileSync(ICON_SVG);
+    if (/\.svg$/i.test(ICON_SVG)) {
+      // stroke icons use currentColor: paint them white for the dark panel
+      const tinted = Buffer.from(buf.toString("utf8").replace(/currentColor/g, "#ffffff"), "utf8");
+      ICON_IMG = await loadImage(tinted);
+    } else {
+      ICON_IMG = await loadImage(buf);
+    }
+    ICON_SRC = ICON_SET ? `local:${ICON_SET}` : "local";
+  } catch (err) {
+    console.error(`WARN motion3d: icon image skipped (${ICON_SVG}): ${err && err.message ? err.message : err}`);
+    ICON_IMG = null;
+  }
+}
+
+function makeIconTex(img, tw = 430, th = 430) {
+  const canvas = createCanvas(tw, th);
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, tw, th);
+  const pad = 20;
+  const scale = Math.min((tw - pad * 2) / img.width, (th - pad * 2) / img.height);
+  const w = img.width * scale, h = img.height * scale;
+  const dx = (tw - w) / 2, dy = (th - h) / 2;
+  ctx.shadowColor = "rgba(90,200,250,0.85)";
+  ctx.shadowBlur = 20;
+  ctx.drawImage(img, dx, dy, w, h);
+  ctx.shadowColor = "transparent";
+  ctx.shadowBlur = 0;
+  ctx.drawImage(img, dx, dy, w, h);
   return { tex: dataTexture(canvas), w: tw / PX, h: th / PX };
 }
 
@@ -1150,7 +1192,12 @@ function buildIcon() {
   iconG.position.set(0, 0.26, DEPTH / 2 + 0.16);
   g.add(iconG);
   let hands = [];
-  if (ICON === "alert") {
+  if (ICON_IMG) {
+    // local icon set artwork (Iconify SVG or Kenney PNG) on a lit plane
+    const plane = addTextPlane(iconG, makeIconTex(ICON_IMG), { x: 0, y: 0, z: 0.0, order: 4 });
+    plane.material.userData.baseOpacity = 1;
+    addRing(iconG, 0.96, 0.026, ACCENT2, 0, 0, -0.10, 0.8);
+  } else if (ICON === "alert") {
     const triShape = new THREE.Shape();
     triShape.moveTo(0, 0.72); triShape.lineTo(-0.72, -0.52); triShape.lineTo(0.72, -0.52); triShape.closePath();
     const tri = new THREE.Mesh(new THREE.ExtrudeGeometry(triShape, { depth: 0.18, bevelEnabled: true, bevelThickness: 0.04, bevelSize: 0.04, bevelSegments: 3 }),
@@ -1596,6 +1643,9 @@ const marker = {
   webgl: gl.getParameter(gl.VERSION), renderer: "webgl-raub + glfw-raub (invisible window)",
   frames, fps: FPS, duration: DUR, width: W, height: H, alpha: !FULL,
   text: TEXT, kicker: KICKER, label: LABEL || undefined, a: A_TEXT, b: B_TEXT, icon: ICON,
+  icon_set: ICON_SET || undefined, icon_name: ICON_NAME || undefined,
+  icon_source: ICON_IMG ? ICON_SRC : "built-in-shapes",
+  icon_file: ICON_IMG ? ICON_SVG : undefined,
   lines: (SCENE === "phrase" || SCENE === "end-card" || SCENE === "stat-card" || SCENE === "source-card") ? TEXT : undefined,
   font: family, render_ms: ms,
   out: OUT, marker: path.join(OUT, "marker.json"), generated: new Date().toISOString(),

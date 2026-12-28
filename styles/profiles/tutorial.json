@@ -18,12 +18,21 @@
     3,
     4
   ],
-  "colour_grade": "none",
+  "colour_grade": "warm",
+  "grade": {
+    "look": "warm-cinematic",
+    "strength": 0.65,
+    "white_balance": 0.22,
+    "vibrance": 0.25,
+    "grain": 0.06,
+    "vignette": 0.22
+  },
   "graphic_cards": [
     "lower-third",
     "end-card"
   ],
   "sfx_db": -16.0,
+  "music": true,
   "music_db": -20.0,
   "hero_broll": 0,
   "bw_beats": 0.0,

@@ -31,7 +31,10 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_j
                     record_stage, run_cmd, work_dir, write_json)
 
 KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh")
-LIBRARY_VERSION = 9     # bump when a synth recipe changes: cached wavs rebuild
+LIBRARY_VERSION = 12    # bump when a recipe or the Kenney conversion changes: cached wavs rebuild
+# converted Kenney wav peak (dBFS) by kind; the noisy sweeps sit lower so their
+# peak stays under the voice at the gain floor
+SFX_PEAK_DB = {"whoosh": -9.0, "swoosh": -9.0}
 # type -> (seconds, lavfi source). Envelopes use afade, never volume expressions:
 # the expression form evaluates t before the first frame and logs NaN.
 LIBRARY = {
@@ -110,27 +113,72 @@ def synth(path: Path, kind: str, sr: int = 48000) -> Path:
     return path
 
 
-def ensure_library(work: Path, dry_run: bool = False) -> dict:
-    """Every type on disk once; cached across runs, rebuilt when the recipe changes."""
+def ensure_library(work: Path, dry_run: bool = False, root: Path | None = None) -> dict:
+    """Every type on disk once; cached across runs, rebuilt when the recipe changes.
+
+    A CC0 Kenney pack is the first source (when `root` is given): the pack is
+    fetched once into the project's asset folder, the matching file is trimmed
+    and limiter-shaped into the wav. Offline or pack missing: the synth recipe
+    builds the wav instead. Every wav records where it came from in library.json.
+    """
     out = {}
     stamp = work / "library.json"
-    old = int((read_json(stamp, {}) or {}).get("version") or 0) if stamp.is_file() else 0
+    old_data = read_json(stamp, {}) if stamp.is_file() else {}
+    old = int((old_data or {}).get("version") or 0)
     rebuild = old != LIBRARY_VERSION
+    picks: dict = {}
+    if root is not None and not dry_run:
+        try:
+            from kenney import ensure_for, select_sfx  # noqa: E402 - optional local pack
+            ensure_for(Path(root), "sfx")
+            for kind in KINDS:
+                picks[kind] = select_sfx(Path(root), kind)
+        except Exception as exc:  # noqa: BLE001 - an asset source never stops sfx
+            log(f"WARN sfx: Kenney pack skipped: {str(exc)[:140]}")
+    prev_sources = (old_data or {}).get("sources") or {}
+    sources: dict = {}
+    changed = False
     for kind in KINDS:
         p = work / f"{kind}.wav"
         if (rebuild or not p.is_file()) and not dry_run:
-            synth(p, kind)
+            changed = True
+            made = False
+            pick = picks.get(kind)
+            if pick:
+                try:
+                    from kenney import build_wav  # noqa: E402 - local helper
+                    cap = 0.40 if kind == "impact" else min(0.5, float(LIBRARY[kind][0]))
+                    if build_wav(pick, p, max_s=cap, peak_db=SFX_PEAK_DB.get(kind)):
+                        made = True
+                        sources[kind] = {"source": pick["source"], "pack": pick["pack"],
+                                         "file": pick["file"], "license": pick["license"],
+                                         "page": pick.get("page"), "synth": False}
+                        log(f"sfx: {kind} from Kenney {pick['pack']}/{pick['file']} (CC0)")
+                except Exception as exc:  # noqa: BLE001 - fall back to the synth
+                    log(f"WARN sfx: Kenney {kind} failed ({str(exc)[:100]}), synth used")
+            if not made:
+                synth(p, kind)
+                sources[kind] = {"source": "synth", "synth": True}
+        if kind not in sources:
+            sources[kind] = prev_sources.get(kind) or {"source": "synth", "synth": True}
         out[kind] = p
-    if rebuild and not dry_run:
-        write_json(stamp, {"version": LIBRARY_VERSION, "kinds": list(KINDS)})
+    if changed:
+        write_json(stamp, {"version": LIBRARY_VERSION, "kinds": list(KINDS), "sources": sources})
     return out
+
+
+def library_sources(work: Path) -> dict:
+    """Where each effect wav came from (Kenney file or synth), for the reports."""
+    return (read_json(work / "library.json", {}) or {}).get("sources") or {}
 
 
 # --------------------------------------------------------------------------
 # measurement
 # --------------------------------------------------------------------------
 def _raw(cmd: list, timeout: int = 600) -> bytes:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    from _guard import heavy
+    with heavy("ffmpeg"):
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
     return proc.stdout or b""
 
 
@@ -558,10 +606,18 @@ def audibility(placements: list, lib: dict, voice_wav: Path,
             continue
         if p["type"] not in cache:
             cache[p["type"]] = peak_db(Path(wav))
+            try:
+                import wave
+                with wave.open(str(wav), "rb") as wf:
+                    cache[("dur", p["type"])] = wf.getnframes() / float(wf.getframerate() or 48000)
+            except Exception:  # noqa: BLE001 - fall back to the recipe duration
+                cache[("dur", p["type"])] = float((LIBRARY.get(p["type"]) or (0.5, ""))[0] or 0.5)
         peak = cache[p["type"]]
         t = float(p["time"])
         raw = rms_at(voice_wav, t, window=2.0)
-        eff_dur = float((LIBRARY.get(p["type"]) or (0.5, ""))[0] or 0.5)
+        # the real wav length, not the synth recipe: a converted Kenney blip is
+        # shorter, and audio.py measures delivery over max(0.25, min(0.5, length))
+        eff_dur = float(cache[("dur", p["type"])])
         local_span = round(max(0.25, min(0.5, eff_dur)), 2)
         local = rms_at(voice_wav, t, window=local_span, align="onset")
         if peak is None or raw is None:
@@ -710,7 +766,7 @@ def main(argv=None) -> int:
             placements = place_plan(duration, words, info.get("cuts") or [], peaks, levels,
                                     segments=segments, cards=cards)
             # the mix reads these wavs; a plan without them is a silent plan
-            lib = {} if args.dry_run else ensure_library(work)
+            lib = {} if args.dry_run else ensure_library(work, root=root)
 
             # profile: a beat of silence before the most important line, then a low hit
             silence = []
@@ -794,7 +850,7 @@ def main(argv=None) -> int:
                                       "motion_peaks": peaks, "placements": placements,
                                       "audibility": aud, "voice_ref_db": ref,
                                       "source_lufs": src_lufs, "target_lufs": target,
-                                      "silence": silence})
+                                      "silence": silence, "library": library_sources(work)})
                 state = ensure_edit(root)
                 record_stage(root, state, "sfx", out_path, count=stat["count"])
                 (work / "sfx.md").write_text(
@@ -845,7 +901,7 @@ def main(argv=None) -> int:
             return 0
 
         # place: mix the plan (or --at) straight into a video copy
-        keep = ensure_library(work, args.dry_run)
+        keep = ensure_library(work, args.dry_run, root=root)
         if args.at:
             times = [float(x) for x in args.at.split(",") if x.strip()]
             kind = args.type or "impact"
