@@ -59,6 +59,30 @@ CATALOGUE = {
         "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
         "note": "CC0 game icons (PNG 1x/2x, black/white, vector SVG)",
     },
+    "impact-sounds": {
+        "kind": "sfx", "title": "Impact Sounds", "version": "1.0",
+        "page": "https://kenney.nl/assets/impact-sounds",
+        "pack_id": "6173736574732f696d706163742d736f756e6473",
+        "author": "Kenney (kenney.nl)", "license": "CC0 1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "note": "130 CC0 impacts, bells, metal and glass hits (ogg)",
+    },
+    "ui-audio": {
+        "kind": "sfx", "title": "UI Audio", "version": "1.0",
+        "page": "https://kenney.nl/assets/ui-audio",
+        "pack_id": "6173736574732f75692d617564696f",
+        "author": "Kenney (kenney.nl)", "license": "CC0 1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "note": "52 CC0 UI clicks, switches and rollovers (ogg)",
+    },
+    "board-game-icons": {
+        "kind": "icons", "title": "Board Game Icons", "version": "1.0",
+        "page": "https://kenney.nl/assets/board-game-icons",
+        "pack_id": "6173736574732f626f6172642d67616d652d69636f6e73",
+        "author": "Kenney (kenney.nl)", "license": "CC0 1.0",
+        "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "note": "CC0 board game icons (PNG 1x/2x, vector SVG)",
+    },
 }
 MAX_ZIP_BYTES = 40 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 20
@@ -66,11 +90,16 @@ DOWNLOAD_TIMEOUT = 20
 # Scene SFX type -> candidate file stems in a Kenney sfx pack, in order.
 SFX_MAP = {
     "whoosh": ("maximize_002", "maximize"),
-    "swoosh": ("minimize_002", "minimize"),
-    "impact": ("drop_004", "bong_001", "drop"),
-    "pop": ("pluck_002", "pluck_001", "pluck"),
-    "click": ("click_001", "click"),
+    "swoosh": ("minimize_002", "minimize", "rollover1"),
+    "impact": ("drop_004", "bong_001", "drop", "impactGeneric_light_000", "impactMetal_light_000"),
+    "pop": ("pluck_002", "pluck_001", "pluck", "switch1", "click1"),
+    "click": ("click_001", "click", "click1", "switch1"),
     "riser": (),                    # no Kenney match: the synth riser stays
+    "tick": ("click1", "switch1", "click_001"),
+    "zoom": ("rollover1", "maximize_002", "switch2"),
+    "swish": ("rollover2", "minimize_002", "rollover1"),
+    "chime": ("impactBell_heavy_000", "bong_001", "pluck_001"),
+    "thud": ("impactGeneric_light_000", "drop_004", "impactSoft_light_000"),
 }
 # Scene icon name -> candidate file stems in a Kenney icon pack.
 ICON_MAP = {
@@ -273,7 +302,7 @@ def select_icon(root, name: str) -> dict | None:
 # --------------------------------------------------------------------------
 # Kenney sound -> project wav: trim, give it a mean body, keep it short
 # --------------------------------------------------------------------------
-TARGET_CREST_DB = 6.5
+TARGET_CREST_DB = 5.0
 # Peak of a converted Kenney wav. The synth wavs sit a few dB below full scale
 # (limiter at 0.18-0.70); a -1 dBFS peak would push the effect over the voice at
 # the gain floor. -6 dBFS leaves the trim loop room to land the peak under the

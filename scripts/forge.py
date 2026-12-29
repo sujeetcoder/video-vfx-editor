@@ -23,8 +23,8 @@ from _paths import (Lock, append_decision, edit_dir, ensure_edit, full_path, is_
                     write_json)
 
 EDIT_STAGES = ["ingest", "probe", "intake", "plan", "cut", "transitions", "asr", "sfx",
-               "storyboard", "camera", "chroma", "broll", "grade", "textbehind", "captions",
-               "review", "bleep", "caption", "graphics", "audio", "export", "check"]
+               "storyboard", "camera", "chroma", "broll", "sources", "gradelooks", "grade", "textbehind",
+               "captions", "review", "bleep", "caption", "graphics", "audio", "export", "check"]
 CLIP_STAGES = ["ingest", "probe", "intake", "asr", "plan", "approve", "clips", "check"]
 
 STAGE_SCRIPT = {
@@ -37,6 +37,8 @@ STAGE_SCRIPT = {
     "audio": "audio.py", "export": "export.py", "check": "check.py", "clips": "clips.py",
     "clipfind": "clipfind.py", "style": "style.py", "graphics": "graphics.py",
     "grade": "grade.py",
+    "gradelooks": "grade.py",
+    "sources": "assets_sources.py",
 }
 
 
@@ -96,6 +98,15 @@ def stage_command(state: dict, name: str) -> str:
         target = (art.get("chroma") or art.get("camera") or art.get("transitions")
                   or art.get("cut") or art.get("ingest", src))
         return f'{base} "{target}"'
+    if name == "sources":
+        # keyless Wikimedia + NASA proof: cached proof from the last N days is reused,
+        # a busy API or slow endpoint is retried once and then skipped cleanly
+        return f'{base} ensure'
+    if name == "gradelooks":
+        # 3 grade looks on one main-video frame, for the user to choose one
+        target = (art.get("broll") or art.get("chroma") or art.get("camera")
+                  or art.get("transitions") or art.get("cut") or art.get("ingest", src))
+        return f'{base} previews "{target}"'
     if name == "grade":
         # the grade sits on the picture, under the captions and the graphics
         target = (art.get("broll") or art.get("chroma") or art.get("camera")
@@ -198,6 +209,35 @@ KIND_MAP = {"missing_capability": MissingCapability, "invalid_input": InvalidInp
             "needs_user_input": NeedsUserInput, "failed_check": FailedCheck}
 
 
+def disabled_stage(root: Path, state: dict, name: str) -> dict | None:
+    """A feature the user switched off skips quietly and passes its input on."""
+    art = state.get("artifacts") or {}
+    plan_path = art.get("plan")
+    if not plan_path or not Path(plan_path).is_file():
+        return None
+    plan = read_json(plan_path, {}) or {}
+    picture = (art.get("textbehind") or art.get("grade") or art.get("broll")
+               or art.get("chroma") or art.get("camera") or art.get("transitions")
+               or art.get("cut") or art.get("ingest"))
+    if name == "sfx" and (plan.get("audio") or {}).get("sfx_enabled") is False:
+        return {"reason": "sfx off (user/profile choice)", "artifact": None}
+    if name == "graphics" and (plan.get("graphics") or {}).get("enabled") is False:
+        return {"reason": "graphics off (user/profile choice)",
+                "artifact": art.get("caption") or picture}
+    if name in ("gradelooks", "grade") and (plan.get("grade") or {}).get("enabled") is False:
+        return {"reason": "grade off (user/profile choice)",
+                "artifact": (art.get("broll") or art.get("chroma") or art.get("camera")
+                             or art.get("transitions") or art.get("cut") or art.get("ingest"))}
+    if name in ("captions", "review", "caption", "bleep") \
+            and (plan.get("captions") or {}).get("enabled") is False:
+        if name in ("captions", "review"):
+            return {"reason": "captions off (user choice)", "artifact": art.get("asr") or art.get("review")}
+        if name == "bleep":
+            return {"reason": "captions off (user choice)", "artifact": None}
+        return {"reason": "captions off (user choice)", "artifact": picture}
+    return None
+
+
 def do_run(state: dict, root: Path, args):
     """Run stages until done/until/approval/failure. Returns (state, failure|None)."""
     failure = None
@@ -232,6 +272,13 @@ def do_run(state: dict, root: Path, args):
         seq = stages_for(state)
         if args.until and name != args.until and seq.index(name) > seq.index(args.until):
             break
+        skipped = disabled_stage(root, state, name)
+        if skipped is not None:
+            record_stage(root, state, name, skipped.get("artifact"),
+                         skipped=True, reason=skipped["reason"])
+            log(f"SKIP {name}: {skipped['reason']}")
+            state = read_json(edit_dir(root) / "state.json", state)
+            continue
         argv = [sys.executable, str(Path(__file__).parent / STAGE_SCRIPT[name])]
         rest = stage_command(state, name)
         parts = rest.split(" ", 2)

@@ -406,6 +406,7 @@ def main(argv=None) -> int:
                         help="burn a small b-roll credit line over the last 3 s (default off)")
     parser.add_argument("--no-credits", dest="credits", action="store_false",
                         help="keep the credit line off the picture (the default)")
+    parser.add_argument("--no-captions", action="store_true", help="skip captions for this run")
     args = parser.parse_args(argv)
     root = project_root(args.project)
     state = ensure_edit(root)
@@ -420,6 +421,20 @@ def main(argv=None) -> int:
         plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
         cap_cfg = plan.get("captions", {}) or {}
         lang = args.lang or cap_cfg.get("lang", "hi")
+        if args.no_captions or cap_cfg.get("enabled") is False or str(lang).lower() == "none":
+            sidecar = work / "captions.json"
+            if not args.dry_run:
+                write_json(sidecar, {"disabled": True, "skipped": True, "lang": "none",
+                                     "reason": "captions off (user choice)", "cards_cut": 0,
+                                     "lines": [], "face_boxes": []})
+                record_stage(root, state, "caption", path, skipped=True, lang="none",
+                             sidecar=str(sidecar))
+            run.add_check("captions", "pass", "skipped", "captions off (user choice)")
+            run.ok(output=str(path), artifacts=[str(path), str(sidecar)],
+                   next_cmd=f'python scripts/graphics.py "{path}" --from-transcript --json')
+            if not args.json:
+                print("captions skipped (off by choice)")
+            return 0
         style_name = args.style or cap_cfg.get("style", DEFAULT_STYLE)
         try:
             style = load_preset(style_name)
@@ -472,12 +487,18 @@ def main(argv=None) -> int:
         else:
             lines = chunk_words(transcript.get("words", []), max_chars,
                                 budget["min_words"], budget["line_words"])
+        # numbers always read as Arabic digits (do tarah -> 2 tarah, १ -> 1)
+        try:
+            from _numbers import normalize_lines
+            lines = normalize_lines(lines)
+        except Exception:  # noqa: BLE001 - normalisation must never stop the burn
+            pass
         if not lines:
             raise InvalidInput("no caption lines produced", fix="check words.json has timings")
 
-        # Full-screen graphics replace the caption band: hide caption lines that
-        # fall on a full-screen scene. Inset panels stay above the caption band and
-        # leave the captions visible.
+        # Captions are never hidden by a card: full-screen cards reserve the
+        # bottom caption band (transparent) and inset panels sit above it, so
+        # every caption line stays on screen for its whole spoken time.
         cards_cut = 0
         motion_spans = []
         try:
@@ -493,16 +514,8 @@ def main(argv=None) -> int:
             spans = caption_hide_spans(root, state, transcript, _duration, plan)
             motion_spans = [[round(float(a), 3), round(float(b), 3)] for a, b in spans]
             if spans:
-                def _under_card(line) -> bool:
-                    s, e = float(line[0].get("s", 0)), float(line[-1].get("e", 0))
-                    mid = (s + e) / 2.0
-                    return any(a <= mid <= b or (s < b and e > a) for a, b in spans)
-
-                before = len(lines)
-                lines = [line for line in lines if not _under_card(line)]
-                cards_cut = before - len(lines)
-                if cards_cut:
-                    log(f"captions: {cards_cut} line(s) hidden under full-screen graphics")
+                log(f"captions: {len(spans)} full-screen graphic span(s); captions stay on screen "
+                    f"(full cards keep the caption band transparent)")
         except Exception as exc:  # noqa: BLE001 - a span lookup must not stop the burn
             log(f"WARN captions: could not read graphic spans: {exc}")
 

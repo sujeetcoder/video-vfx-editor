@@ -125,6 +125,72 @@ QUESTIONS = [
         "default": "clean",
     },
     {
+        "id": "grade",
+        "header": "Grading",
+        "question": "Colour grading?",
+        "options": [
+            {"label": "profile", "description": "use the profile's colour look", "recommended": True},
+            {"label": "choose", "description": "show 3 grade looks on one frame, then pick one"},
+            {"label": "skip", "description": "no colour grade; grade gates skip"},
+        ],
+        "default": "profile",
+    },
+    {
+        "id": "grade_look",
+        "header": "Look",
+        "question": "If you chose previews (grade=choose), which look? (run grade.py previews first)",
+        "options": [
+            {"label": "auto", "description": "profile look or the chosen preview", "recommended": True},
+            {"label": "warm-cinematic", "description": "warm, soft contrast, light grain"},
+            {"label": "teal-orange", "description": "teal shadows, warm skin"},
+            {"label": "cool-cinematic", "description": "cool, clean, slightly crisp"},
+            {"label": "none", "description": "no colour grade"},
+        ],
+        "default": "auto",
+    },
+    {
+        "id": "music",
+        "header": "Music",
+        "question": "Background music bed?",
+        "options": [
+            {"label": "on", "description": "local ducked bed about 20 dB under the voice", "recommended": True},
+            {"label": "soft", "description": "quieter bed (about -16 dB under the voice)"},
+            {"label": "off", "description": "no music bed; music gates skip"},
+        ],
+        "default": "on",
+    },
+    {
+        "id": "music_db",
+        "header": "Music level",
+        "question": "Music bed level under the voice (dB)?",
+        "options": [
+            {"label": "-12", "description": "clearly audible under speech", "recommended": True},
+            {"label": "-16", "description": "soft bed"},
+            {"label": "-20", "description": "very quiet bed"},
+        ],
+        "default": "-12",
+    },
+    {
+        "id": "sfx",
+        "header": "SFX",
+        "question": "Sound effects?",
+        "options": [
+            {"label": "on", "description": "matched transitions, cards and words", "recommended": True},
+            {"label": "off", "description": "no sound effects; sfx gates skip"},
+        ],
+        "default": "on",
+    },
+    {
+        "id": "graphics",
+        "header": "Graphics",
+        "question": "Motion graphics cards?",
+        "options": [
+            {"label": "on", "description": "three.js cards from the transcript", "recommended": True},
+            {"label": "off", "description": "no cards; graphics gates skip"},
+        ],
+        "default": "on",
+    },
+    {
         "id": "effects",
         "header": "Effects",
         "question": "Any extra finishing?",

@@ -23,13 +23,14 @@ and graphics, every word and card is drawn after the grade and stays readable.
 from __future__ import annotations
 
 import argparse
+import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan, encoder_args, filter_script_flag  # noqa: E402
-from _contract import add_common, stage  # noqa: E402
+from _contract import add_common, log, stage  # noqa: E402
 from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, project_root,  # noqa: E402
                     read_json, record_stage, run_cmd, work_dir, write_json)
 
@@ -63,6 +64,11 @@ LOOKS = {
                  "contrast": 1.10, "mono": True},
 }
 BALANCE_KEYS = ("rs", "gs", "bs", "rm", "gm", "bm", "rh", "gh", "bh")
+# After the look and the luma compensation, the graded mean luma must stay this
+# close to the source mean luma so the picture does not get muddy or washed out.
+LUMA_TOLERANCE = 4.0
+# the three looks shown on one frame for the user to choose from
+PREVIEW_LOOKS = ("warm-cinematic", "teal-orange", "cool-cinematic")
 
 
 def grade_spec(source: dict | None) -> dict:
@@ -105,7 +111,116 @@ def grade_spec(source: dict | None) -> dict:
     }
 
 
-def look_chain(spec: dict, force_mono: bool = False) -> str:
+def luma_compensation(before_luma: float, after_luma: float, strength: float = 1.0,
+                      gain: float = 1.0, clamp: float = 0.12) -> dict:
+    """eq brightness offset that matches the graded mean luma to the source.
+
+    `gain` is the measured luma change per unit brightness (eq brightness 1.0
+    adds about 255 luma units, less when the frame clips). `strength` scales
+    the correction: 0 leaves the look uncompensated, 1 matches the source.
+    """
+    s = max(0.0, min(1.0, float(strength if strength is not None else 1.0)))
+    g = max(0.25, float(gain or 1.0))
+    diff = float(before_luma) - float(after_luma)
+    b = max(-clamp, min(clamp, (diff / 255.0 / g) * s))
+    return {"diff_luma": round(diff, 2), "brightness": round(b, 4),
+            "expected_luma": round(float(after_luma) + b * 255.0 * g, 2),
+            "strength": s}
+
+
+def _probe_mean_luma(path: Path, times: list, chain: str) -> float | None:
+    """Mean luma of a few single frames run through `chain` (no full encode)."""
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    from _guard import heavy
+    vals = []
+    vf = (chain + "," if chain else "") + "scale=160:90"
+    for t in times:
+        with heavy("ffmpeg"):
+            proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "error",
+                                   "-ss", f"{max(0.0, float(t)):.3f}", "-i", str(path),
+                                   "-frames:v", "1", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=300)
+        need = 160 * 90 * 3
+        if proc.returncode != 0 or len(proc.stdout) < need:
+            continue
+        img = np.frombuffer(proc.stdout[:need], dtype=np.uint8).reshape(90, 160, 3)
+        vals.append(float(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).mean()))
+    return round(sum(vals) / len(vals), 2) if vals else None
+
+
+def _with_brightness(chain: str, brightness: float) -> str:
+    if abs(float(brightness or 0.0)) <= 0.0005:
+        return chain
+    b = max(-0.3, min(0.3, float(brightness)))
+    return (chain + "," if chain else "") + f"eq=brightness={b:.4f}"
+
+
+def match_luma(path: Path, times: list, chain: str, src_luma: float, look_luma: float,
+               strength: float = 1.0, tolerance: float = 0.4) -> dict:
+    """Find the eq brightness that matches the graded mean luma to the source.
+
+    eq brightness responds non-linearly on real frames, so the offset is found
+    by bracketing a few single-frame probes: the target is the source luma at
+    strength 1, and slides back to the uncompensated look as strength goes to 0.
+    """
+    s = max(0.0, min(1.0, float(strength if strength is not None else 1.0)))
+    src_l, look_l = float(src_luma), float(look_luma)
+    target = look_l + s * (src_l - look_l)
+    out = {"mode": "luma-match", "brightness": 0.0, "strength": s,
+           "source_luma": round(src_l, 2), "uncompensated_luma": round(look_l, 2),
+           "target_luma": round(target, 2), "compensated_luma": round(look_l, 2),
+           "tolerance": tolerance}
+    if s <= 0.0 or abs(target - look_l) <= 0.05:
+        out["mode"] = "none" if s <= 0.0 else "already-matched"
+        return out
+
+    def at(b: float) -> float | None:
+        return _probe_mean_luma(path, times, _with_brightness(chain, b))
+
+    grid = [-0.12, -0.08, -0.04, 0.0, 0.04, 0.08, 0.12]
+    vals = {0.0: look_l}
+    for b in grid:
+        if b not in vals:
+            v = at(b)
+            if v is not None:
+                vals[b] = v
+    best_b, best_v = min(vals.items(), key=lambda kv: abs(kv[1] - target))
+    if abs(best_v - target) <= tolerance:
+        out.update(brightness=round(best_b, 4), compensated_luma=round(best_v, 2),
+                   probes=len(vals))
+        return out
+    # bracket the target between two measured points, then bisect
+    pts = sorted(vals.items())
+    bracket = None
+    for (b0, v0), (b1, v1) in zip(pts, pts[1:]):
+        if (v0 - target) * (v1 - target) <= 0 and abs(v1 - v0) > 0.05:
+            bracket = (b0, v0, b1, v1)
+            break
+    if bracket:
+        (b0, v0, b1, v1) = bracket
+        for _ in range(5):
+            mid = (b0 + b1) / 2.0
+            vm = at(mid)
+            if vm is None:
+                break
+            if abs(vm - target) < abs(best_v - target):
+                best_b, best_v = mid, vm
+            if abs(vm - target) <= tolerance:
+                break
+            if (v0 - target) * (vm - target) <= 0:
+                b1, v1 = mid, vm
+            else:
+                b0, v0 = mid, vm
+    out.update(brightness=round(best_b, 4), compensated_luma=round(best_v, 2),
+               probes=len(vals) + 1)
+    return out
+
+
+def look_chain(spec: dict, force_mono: bool = False, brightness: float = 0.0) -> str:
     """FFmpeg filter chain for one look. Pure: same spec, same string. "" = no grade."""
     if not spec:
         return ""
@@ -161,6 +276,9 @@ def look_chain(spec: dict, force_mono: bool = False) -> str:
     vig = float(spec.get("vignette") or 0.0) * s
     if vig > 0.005:
         parts.append(f"vignette=angle={min(1.2, vig * 1.0):.3f}")
+    # luma compensation last: brings the graded mean luma back to the source
+    if abs(float(brightness or 0.0)) > 0.0005:
+        parts.append(f"eq=brightness={max(-0.3, min(0.3, float(brightness))):.4f}")
     return ",".join(parts)
 
 
@@ -334,12 +452,26 @@ def grade_pass(spec: dict, measured: dict, chain: str) -> tuple[bool, list]:
         # no look, strength 0 or neutral: nothing is expected to change
         ok = True
     else:
+        look = str(spec.get("look") or spec.get("mode") or "")
         sat_d = abs(float(delta.get("saturation_delta") or 0.0))
         luma_d = abs(float(delta.get("luma_delta") or 0.0))
         rgb_d = max(abs(float(v)) for v in (delta.get("rgb_delta") or [0.0]))
-        ok = bool(after) and (sat_d >= 0.006 or luma_d >= 0.8 or rgb_d >= 1.2)
-        if not ok:
-            reasons.append(f"measured change too small: sat {sat_d}, luma {luma_d}, rgb {rgb_d}")
+        if look == "bw":
+            # a B&W look is proven by zero saturation; luma compensation can leave
+            # rgb deltas large but the picture must read monochrome
+            changed = bool(after) and float(after.get("sat") or 0.0) <= 0.08
+        else:
+            changed = bool(after) and (sat_d >= 0.006 or rgb_d >= 1.2)
+        if not changed:
+            ok = False
+            reasons.append(f"measured colour change too small: sat {sat_d}, rgb {rgb_d}")
+        elif luma_d > LUMA_TOLERANCE:
+            # luma compensation failed: the picture is darker or brighter than the source
+            ok = False
+            reasons.append(f"graded mean luma moved {delta.get('luma_delta')} "
+                           f"(limit {LUMA_TOLERANCE})")
+        else:
+            ok = True
     readable = True
     if after:
         lit = (float(after.get("p5") or 0.0) >= 6.0 and float(after.get("p95") or 255.0) <= 250.0
@@ -353,26 +485,97 @@ def grade_pass(spec: dict, measured: dict, chain: str) -> tuple[bool, list]:
     return bool(ok and readable), reasons[:1]
 
 
+def render_previews(root, state, run, args, path, plan) -> int:
+    """3 grade looks on one main-video frame, as 3 full-path preview images."""
+    import shutil
+    work = work_dir(root, f"p-{path.stem}")
+    out_dir = work_dir(root, "grade_previews")
+    info = ffprobe_json(path, dry_run=args.dry_run)
+    duration = float((info.get("format") or {}).get("duration") or 0)
+    t = max(0.0, round(duration * 0.4, 3)) if duration > 0 else 0.0
+    plan_grade = plan.get("grade") or {}
+    enabled = bool(plan_grade.get("enabled", True))
+    chosen = str(plan_grade.get("look") or plan_grade.get("mode") or "warm-cinematic").lower()
+    if not enabled:
+        meta = {"enabled": False, "skipped": True, "reason": "grade off (user/profile choice)",
+                "source": str(path), "looks": [], "chosen": "none"}
+        meta_path = out_dir / "previews.json"
+        if not args.dry_run:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            write_json(meta_path, meta)
+            record_stage(root, state, "gradelooks", meta_path, skipped=True, chosen="none")
+        run.add_check("grade_previews", "pass", "skipped", "grade off (user/profile choice)")
+        run.ok(output=str(meta_path), artifacts=[str(meta_path)],
+               next_cmd=f'python scripts/grade.py "{path}"')
+        return 0
+    looks = list(PREVIEW_LOOKS)
+    if chosen in GRADES and chosen not in ("none",) and chosen not in looks:
+        looks[2] = chosen
+    strength = float(plan_grade.get("strength") if plan_grade.get("strength") is not None else 0.65)
+    rows = []
+    for look in looks:
+        spec = grade_spec({"look": look, "mode": look, "strength": strength})
+        chain = look_chain(spec)
+        preview = out_dir / f"preview-{look}.jpg"
+        chain_used = chain or "null"
+        if not args.dry_run:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", f"{t:.3f}",
+                     "-i", str(path), "-frames:v", "1", "-vf", chain_used, "-q:v", "2",
+                     str(preview)], timeout=600, check=True)
+        rows.append({"look": look, "preview": str(preview.resolve()),
+                     "chosen": look == chosen, "chain": chain_used})
+    meta = {"enabled": True, "source": str(path), "frame_t": t, "strength": strength,
+            "looks": rows, "chosen": chosen if chosen in looks else looks[0],
+            "skipped": False}
+    meta_path = out_dir / "previews.json"
+    if not args.dry_run:
+        write_json(meta_path, meta)
+        record_stage(root, state, "gradelooks", meta_path, chosen=meta["chosen"],
+                     previews=[r["preview"] for r in rows])
+    run.add_check("grade_previews", "pass", {"count": len(rows), "chosen": meta["chosen"],
+                                           "frame_t": t}, "3 looks on one frame")
+    run.ok(output=str(meta_path), artifacts=[str(meta_path)] + [r["preview"] for r in rows],
+           next_cmd=f'python scripts/grade.py "{path}"')
+    if not args.json:
+        for r in rows:
+            print(f"{r['look']}{'  (chosen)' if r['chosen'] else ''} -> {r['preview']}")
+    return 0
+
+
 def main(argv=None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    previews_mode = bool(raw) and raw[0] == "previews"
+    if previews_mode:
+        raw = raw[1:]
     parser = argparse.ArgumentParser(description="Apply the profile colour grade")
     add_common(parser)
     parser.add_argument("input")
     parser.add_argument("--mode", default=None, choices=sorted(GRADES))
+    parser.add_argument("--look", default=None, choices=sorted(GRADES))
+    parser.add_argument("--no-grade", action="store_true", help="skip colour grading")
     parser.add_argument("--out", default=None)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw)
     root = project_root(args.project)
     state = ensure_edit(root)
     caps = capabilities(root)
     dev = device_plan(args.device, caps)
 
-    with stage("grade", args) as run:
+    with stage("gradelooks" if previews_mode else "grade", args) as run:
         run.device = dev["resolved"]
         path = expand_inputs([args.input])[0]
         plan_path = state.get("artifacts", {}).get("plan")
         plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
+        if previews_mode:
+            return render_previews(root, state, run, args, path, plan)
         spec = grade_spec(plan.get("grade") or {})
-        if args.mode:
-            spec = grade_spec({**spec, "look": args.mode, "mode": args.mode})
+        enabled = bool((plan.get("grade") or {}).get("enabled", True))
+        if args.no_grade:
+            enabled = False
+        override = args.mode or args.look
+        if override:
+            enabled = True
+            spec = grade_spec({**spec, "look": override, "mode": override})
         mode = spec["look"]
         width_s = float(spec.get("beats") or 0.35)
         info = ffprobe_json(path, dry_run=args.dry_run)
@@ -380,9 +583,23 @@ def main(argv=None) -> int:
         fps = int((plan.get("output") or {}).get("fps") or 30)
         work = work_dir(root, f"p-{path.stem}")
         out_path = Path(args.out) if args.out else work / "graded.mp4"
+        sidecar = work / "grade.json"
+        if not enabled:
+            result = {"mode": "none", "look": "none", "enabled": False, "skipped": True,
+                      "reason": "grade off (user/profile choice)",
+                      "source": str(path), "output": str(path)}
+            if not args.dry_run:
+                write_json(sidecar, result)
+                record_stage(root, state, "grade", path, mode="none", skipped=True,
+                             sidecar=str(sidecar))
+            run.add_check("grade_applied", "pass", "skipped", "grade off (user/profile choice)")
+            run.ok(output=str(path), artifacts=[str(path), str(sidecar)],
+                   next_cmd=f'python scripts/textbehind.py "{path}" --json')
+            if not args.json:
+                print("grade skipped (off by choice)")
+            return 0
 
         full_chain = look_chain(spec)
-        beat_chain = look_chain(spec, force_mono=True) if mode == "bw-beats" else full_chain
 
         cuts = []
         art = state.get("artifacts") or {}
@@ -402,6 +619,27 @@ def main(argv=None) -> int:
                        if not any(s < w["end"] and e > w["start"] for s, e in blocked)]
             if not windows:
                 windows = [free_window(blocked, duration, max(width_s, 2.0))]
+        look_times = ([w["start"] + (w["end"] - w["start"]) / 2 for w in windows[:2]]
+                      if mode == "bw-beats" else
+                      [duration * f for f in (0.2, 0.5, 0.8)] if duration > 0 else [0.0])
+        # Compensate the look's luma shift on probe frames before the one full
+        # encode: match the graded mean luma to the source mean luma.
+        compensation = {"mode": "none", "brightness": 0.0, "strength": spec.get("strength")}
+        if full_chain and mode != "bw-beats" and not args.dry_run and look_times:
+            src_luma = summarize(measure_frames(path, look_times)).get("luma")
+            probe_luma = _probe_mean_luma(path, look_times, full_chain)
+            if src_luma is not None and probe_luma is not None:
+                c = match_luma(path, look_times, full_chain, src_luma, probe_luma,
+                               spec.get("strength") or 1.0)
+                full_chain = look_chain(spec, brightness=c["brightness"])
+                compensation = {**c, "mode": c["mode"], "tolerance": LUMA_TOLERANCE}
+                log(f"grade: luma match brightness {c['brightness']:+.4f} "
+                    f"(source {src_luma:.1f}, look {probe_luma:.1f}, target {c['target_luma']:.1f}, "
+                    f"matched {c['compensated_luma']:.1f})")
+            else:
+                compensation = {"mode": "none", "brightness": 0.0, "source_luma": src_luma,
+                                "uncompensated_luma": probe_luma, "reason": "probe unavailable"}
+        beat_chain = look_chain(spec, force_mono=True) if mode == "bw-beats" else full_chain
         if mode == "bw-beats":
             segments = segment_plan(duration, windows)
             for seg in segments:
@@ -409,42 +647,80 @@ def main(argv=None) -> int:
         else:
             segments = [{"start": 0.0, "end": round(duration, 3), "graded": bool(full_chain),
                          "filters": full_chain}]
-        graph = build_graph(segments, fps)
+        def encode_and_measure(seg_list: list, chain_text: str) -> dict:
+            graph_text = build_graph(seg_list, fps)
+            if not args.dry_run:
+                graph_path = work / "grade.filter"
+                graph_path.write_text(graph_text, encoding="utf-8", newline="\n")
+                cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                       filter_script_flag(), str(graph_path), "-map", "[v]", "-map", "0:a?",
+                       *encoder_args(dev["encoder"], 19), "-c:a", "copy", "-movflags", "+faststart",
+                       str(out_path)]
+                run_cmd(cmd, timeout=7200, check=True)
+            m = {"in_beat": [], "out_beat": []}
+            if not args.dry_run:
+                # the middle of the window: a seek on the first frame can land a
+                # keyframe before the grade starts and report a colour frame
+                beat_times = [w["start"] + (w["end"] - w["start"]) / 2
+                              for w in windows[:2]] or [duration * 0.5]
+                plain = [s["start"] + (s["end"] - s["start"]) / 2
+                         for s in seg_list if not s["graded"]]
+                before_samples = measure_frames(path, look_times)
+                after_samples = measure_frames(out_path, look_times)
+                before, after = summarize(before_samples), summarize(after_samples)
+                m["before"], m["after"] = before, after
+                m["delta"] = grade_delta(before, after)
+                if mode in ("bw", "bw-beats"):
+                    m["in_beat"] = measure_saturation(out_path, beat_times)
+                if mode == "bw-beats":
+                    m["out_beat"] = measure_saturation(out_path, plain[:2])
+            return m
+
         chain_used = beat_chain if mode == "bw-beats" else full_chain
-
-        if not args.dry_run:
-            graph_path = work / "grade.filter"
-            graph_path.write_text(graph, encoding="utf-8", newline="\n")
-            cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
-                   filter_script_flag(), str(graph_path), "-map", "[v]", "-map", "0:a?",
-                   *encoder_args(dev["encoder"], 19), "-c:a", "copy", "-movflags", "+faststart",
-                   str(out_path)]
-            run_cmd(cmd, timeout=7200, check=True)
-
-        measured = {"in_beat": [], "out_beat": []}
-        if not args.dry_run:
-            # the middle of the window: a seek on the first frame can land a
-            # keyframe before the grade starts and report a colour frame
-            beat_times = [w["start"] + (w["end"] - w["start"]) / 2 for w in windows[:2]] \
-                or [duration * 0.5]
-            plain = [s["start"] + (s["end"] - s["start"]) / 2 for s in segments if not s["graded"]]
-            look_times = ([w["start"] + (w["end"] - w["start"]) / 2 for w in windows[:2]]
-                          if mode == "bw-beats" else
-                          [duration * f for f in (0.2, 0.5, 0.8)] if duration > 0 else [0.0])
-            before_samples = measure_frames(path, look_times)
-            after_samples = measure_frames(out_path, look_times)
-            before, after = summarize(before_samples), summarize(after_samples)
-            measured["before"] = before
-            measured["after"] = after
-            measured["delta"] = grade_delta(before, after)
-            if mode in ("bw", "bw-beats"):
-                measured["in_beat"] = measure_saturation(out_path, beat_times)
-            if mode == "bw-beats":
-                measured["out_beat"] = measure_saturation(out_path, plain[:2])
+        measured = encode_and_measure(segments, chain_used)
+        # Probe frames are close but a full encode can land off: when the measured
+        # mean luma is outside tolerance, correct brightness and encode again (up to
+        # three encodes total). After two passes the real encode slope is measured.
+        passes = [{"brightness": float(compensation.get("brightness") or 0.0),
+                   "luma_delta": float((measured.get("delta") or {}).get("luma_delta") or 0.0)}]
+        probe_slope = None
+        b_probe = float(compensation.get("brightness") or 0.0)
+        if abs(b_probe) > 1e-4 and compensation.get("uncompensated_luma") is not None \
+                and compensation.get("compensated_luma") is not None:
+            dv = float(compensation["compensated_luma"]) - float(compensation["uncompensated_luma"])
+            if abs(dv) > 0.05:
+                probe_slope = dv / b_probe
+        while (not args.dry_run and full_chain and mode != "bw-beats"
+               and len(passes) < 3 and abs(passes[-1]["luma_delta"]) > LUMA_TOLERANCE):
+            cur = passes[-1]
+            if len(passes) >= 2 and abs(cur["brightness"] - passes[-2]["brightness"]) > 1e-4:
+                slope = ((cur["luma_delta"] - passes[-2]["luma_delta"])
+                         / (cur["brightness"] - passes[-2]["brightness"]))
+            else:
+                slope = max(float(probe_slope or 0.0), 300.0)
+            if slope <= 1.0:
+                slope = 300.0
+            new_b = max(-0.25, min(0.25, cur["brightness"] - cur["luma_delta"] / slope))
+            if abs(new_b - cur["brightness"]) < 1e-4:
+                break
+            full_chain = look_chain(spec, brightness=new_b)
+            chain_used = full_chain
+            segments = [{"start": 0.0, "end": round(duration, 3), "graded": bool(full_chain),
+                         "filters": full_chain}]
+            log(f"grade: luma pass {len(passes) + 1} brightness {new_b:+.4f} "
+                f"(last delta {cur['luma_delta']:+.2f}, slope {slope:.0f})")
+            measured = encode_and_measure(segments, chain_used)
+            passes.append({"brightness": round(new_b, 5),
+                           "luma_delta": float((measured.get("delta") or {}).get("luma_delta") or 0.0)})
+        if len(passes) > 1:
+            compensation = {**compensation, "mode": "luma-match-2pass",
+                            "brightness": round(passes[-1]["brightness"], 4),
+                            "passes": passes}
         ok, reasons = grade_pass(spec, measured, chain_used)
         sidecar = work / "grade.json"
         result = {"mode": mode, "look": mode, "strength": spec.get("strength"),
                   "spec": spec, "chain": chain_used, "beats": width_s,
+                  "compensation": compensation,
                   "windows": windows, "segments": segments,
                   "duration": round(duration, 3), "measured": measured,
                   "applied": bool(chain_used), "ok": bool(ok), "reasons": reasons,
@@ -458,11 +734,13 @@ def main(argv=None) -> int:
         run.add_check("grade_applied", "pass" if ok else "warn",
                       {"mode": mode, "strength": spec.get("strength"),
                        "chain": chain_used or "none",
+                       "compensation": compensation,
                        "delta": measured.get("delta") or {},
                        "before": measured.get("before") or {},
                        "after": measured.get("after") or {},
                        "in_beat": measured.get("in_beat"), "out_beat": measured.get("out_beat")},
-                      "measured on the render: the look changes the frames, contrast stays readable")
+                      "measured on the render: the look changes the frames, the graded mean luma "
+                      "matches the source and contrast stays readable")
         run.ok(output=str(out_path), artifacts=[str(out_path), str(sidecar)],
                next_cmd=f'python scripts/textbehind.py "{out_path}" --json')
         if not args.json:

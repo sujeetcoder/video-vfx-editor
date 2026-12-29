@@ -65,6 +65,7 @@ def main(argv=None) -> int:
     parser.add_argument("--start", type=float, default=0.8)
     parser.add_argument("--duration-on-screen", type=float, default=4.0)
     parser.add_argument("--out", default=None)
+    parser.add_argument("--no-graphics", action="store_true", help="skip motion cards for this run")
     args = parser.parse_args(argv)
     root = project_root(args.project)
     state = ensure_edit(root)
@@ -84,6 +85,20 @@ def main(argv=None) -> int:
         width = int(streams[0].get("width") or 1080)
         height = int(streams[0].get("height") or 1920)
         work = work_dir(root, f"p-{path.stem}")
+        plan_path = state.get("artifacts", {}).get("plan")
+        plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
+        if args.no_graphics or (plan.get("graphics") or {}).get("enabled") is False:
+            sidecar = work / "graphics.json"
+            if not args.dry_run:
+                write_json(sidecar, {"disabled": True, "skipped": True,
+                                     "reason": "graphics off (user/profile choice)", "cards": []})
+                record_stage(root, state, "graphics", path, skipped=True, manifest=str(sidecar))
+            run.add_check("motion_graphics", "pass", "skipped", "graphics off (user/profile choice)")
+            run.ok(output=str(path), artifacts=[str(path), str(sidecar)],
+                   next_cmd=f'python scripts/audio.py "{path}" --json')
+            if not args.json:
+                print("graphics skipped (off by choice)")
+            return 0
         vf_parts, inputs = [], []
 
         if args.from_transcript:
@@ -141,6 +156,11 @@ def main(argv=None) -> int:
                 picked = scene_plan(transcript, duration, args.title, profile=prof, plan=plan,
                                     broll_inserts=inserts, broll_requested=requested)
                 cards = picked["scenes"]
+                try:
+                    from _numbers import normalize_card
+                    cards = [normalize_card(c) for c in cards]
+                except Exception:  # noqa: BLE001 - display numbering is optional here
+                    pass
                 if not cards:
                     raise InvalidInput("the transcript named no beat for a card",
                                        fix="pass --title, or skip --from-transcript")
@@ -151,6 +171,30 @@ def main(argv=None) -> int:
                     if any("\u0900" <= ch <= "\u097f" for ch in "".join(c["text"] for c in cards))
                     else "Inter")
             from _motion3d import pick_3d, render_card, renderer, overlay_chain  # noqa: E402
+            from _motioncards import flat_card_boxes  # noqa: E402
+            # face boxes from the caption stage: an inset card must stay clear of the face
+            face_boxes = []
+            try:
+                cap_side = ((state.get("stages") or {}).get("caption") or {}).get("sidecar")
+                if not cap_side or not Path(cap_side).is_file():
+                    cap_side = art.get("captions")
+                if cap_side and Path(cap_side).is_file():
+                    face_boxes = read_json(Path(cap_side), {}).get("face_boxes") or []
+            except Exception as exc:  # noqa: BLE001 - no face boxes: no face adjustment
+                log(f"WARN motion3d: face boxes unreadable: {str(exc)[:120]}")
+                face_boxes = []
+
+            def face_box_for(card: dict) -> str | None:
+                s0, e0 = float(card.get("start", 0)), float(card.get("end", 0))
+                hit = [b for b in face_boxes if s0 - 2.0 <= float(b.get("t", -99)) <= e0 + 2.0]
+                if not hit:
+                    return None
+                x0 = min(float(b["x"]) for b in hit)
+                y0 = min(float(b["y"]) for b in hit)
+                x1 = max(float(b["x"]) + float(b["w"]) for b in hit)
+                y1 = max(float(b["y"]) + float(b["h"]) for b in hit)
+                return f"{int(x0)},{int(y0)},{int(x1 - x0)},{int(y1 - y0)}"
+
             icon_sets = {}
             try:
                 from _icons import ensure_local  # noqa: E402 - optional local packs
@@ -169,8 +213,9 @@ def main(argv=None) -> int:
                 for i, card in enumerate(big):
                     card_dir = frames_root / f"{i + 1}-{card['type']}-{card.get('placement', 'inset')}"
                     try:
+                        fb = face_box_for(card) if str(card.get("placement") or "") == "inset" else None
                         marker = render_card(root, card, card_dir, fonts=fonts_dir(root),
-                                             width=width, height=height, fps=30)
+                                             width=width, height=height, fps=30, face_box=fb)
                         three_d.append({"card": card, "frames_dir": str(card_dir), "marker": marker})
                         log(f"motion3d: rendered {card['type']} [{card.get('placement', 'inset')}] "
                             f"in {marker.get('render_ms')} ms, {marker.get('frames')} frames")
@@ -201,6 +246,7 @@ def main(argv=None) -> int:
                 "ass": str(card_ass) if flat else None, "source": str(path),
                 "driven_by": "asr transcript",
                 "flat_cards": [c["type"] for c in flat],
+                "flat_boxes": flat_card_boxes(flat, width, height),
                 "scenes": picked.get("log") or [],
                 "content_scene_count": len(content_scenes),
                 "required_scene_count": need_scenes,
@@ -239,6 +285,10 @@ def main(argv=None) -> int:
                               "icon_license": d["marker"].get("icon_license"),
                               "icon_file": d["marker"].get("icon_file"),
                               "safe": d["marker"].get("safe"),
+                              "reserve_bottom": d["marker"].get("reserve_bottom"),
+                              "placement": d["marker"].get("placement"),
+                              "source_layout": d["marker"].get("source_layout"),
+                              "first_frame": d["marker"].get("first_frame"),
                               "animation": d["marker"].get("animation")} for d in three_d],
                 "icon_sets": icon_sets,
                 "renderer": (f"three.js {three_d[0]['marker'].get('revision')}" if three_d

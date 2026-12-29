@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import argparse
+import math
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +21,14 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, projec
                     read_json, record_stage, run_cmd, work_dir, write_json)
 
 DEHUM_FREQS = (50, 60, 100, 120)
+# The ambient bed is a handful of steady, narrow partial lines. In the delivered
+# mix each line is measured against the voice-only stem inside the same window:
+# a real bed lifts its own lines above the speech, a muted bed adds nothing.
+# These thresholds separate the two (a muted bed measures about 0.0 dB).
+BED_LINE_MIN_DB = 0.50          # median lift at the bed partials
+BED_LINE_EACH_DB = 0.30         # lift each counted partial must show
+BED_LINE_MIN_LINES = 3          # at least this many partials carry the bed
+BED_LINE_HALF_HZ = 1.2          # half width of the band around one partial
 
 
 def loudnorm_filter(loudness: float, true_peak: float, measured: dict | None = None) -> str:
@@ -173,6 +183,82 @@ def _window_levels(path: Path, t: float, span: float = 0.5, align: str = "center
             "peak_db": round(float(peak.group(1)), 3) if peak else None}
 
 
+def decode_mono(path: Path, sr: int = 24000):
+    """Decode one audio stream to a mono float array with FFmpeg (numpy)."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None, sr
+    from _guard import heavy
+    with heavy("ffmpeg"):
+        proc = subprocess.run([ffmpeg_bin(), "-v", "error", "-nostdin", "-i", str(path), "-vn",
+                               "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3600)
+    if proc.returncode != 0 or not proc.stdout:
+        return None, sr
+    return np.frombuffer(proc.stdout, dtype="<f4").astype("float64"), sr
+
+
+def bed_line_gain(mix, voice, partials: list, sr: int, starts: list, span: float = 2.0,
+                  half_hz: float = BED_LINE_HALF_HZ) -> dict | None:
+    """dB the bed adds at its own partial lines of `mix` over the voice-only `voice`.
+
+    Pure numpy: same sample rate for both arrays. A muted bed leaves mix == voice,
+    so every partial reads 0.0 dB; a real bed adds coherent power at its lines.
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    if mix is None or voice is None or not partials or not starts:
+        return None
+    n = int(round(float(span) * sr))
+    if n < 256 or len(mix) < n or len(voice) < n:
+        return None
+    win = np.hanning(n)
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    limit = min(len(mix), len(voice))
+    per_partial, gains = {}, []
+    for f in partials:
+        try:
+            hz = float(f)
+        except (TypeError, ValueError):
+            continue
+        band = (freqs >= hz - half_hz) & (freqs <= hz + half_hz)
+        if not band.any():
+            continue
+        pm, pv = [], []
+        for t in starts:
+            a = int(round(float(t) * sr))
+            if a < 0 or a + n > limit:
+                continue
+            xm = np.fft.rfft(mix[a:a + n] * win)[band]
+            xv = np.fft.rfft(voice[a:a + n] * win)[band]
+            pm.append(float(np.sum(np.abs(xm) ** 2)))
+            pv.append(float(np.sum(np.abs(xv) ** 2)))
+        if not pm:
+            continue
+        m, v = float(np.mean(pm)), float(np.mean(pv))
+        if m <= 1e-18 or v <= 1e-18:
+            continue
+        g = round(10.0 * math.log10(m / v), 3)
+        per_partial[f"{hz:g}"] = g
+        gains.append(g)
+    if not gains:
+        return None
+    return {"median_db": round(float(np.median(gains)), 3),
+            "max_db": round(float(np.max(gains)), 3),
+            "lines": len(gains), "lines_above": sum(1 for g in gains if g >= BED_LINE_EACH_DB),
+            "per_partial_db": per_partial}
+
+
+def bed_line_pass(band: dict | None) -> bool:
+    """Gate rule for the partial-line measurement: real bed passes, muted bed fails."""
+    return bool(band and band.get("median_db") is not None
+                and float(band["median_db"]) >= BED_LINE_MIN_DB
+                and int(band.get("lines_above") or 0) >= BED_LINE_MIN_LINES)
+
+
 def speech_windows(state: dict, duration: float) -> tuple[list, list]:
     """Speech sample windows and the quiet gaps between words (seconds).
 
@@ -286,20 +372,20 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
         except Exception:  # noqa: BLE001 - keep the report; the exists check fails instead
             bed_dur = 0.0
     seam = (music_info or {}).get("seam") or {}
-    # is the bed really in the delivered mix? In a quiet gap between words the
-    # final mix must be louder than the voice-only probe by the bed's energy.
-    # With no usable gap (continuous speech) the bed stem level itself answers.
-    if pause_t:
-        audible_in_mix = bool((quiet_gain is not None and quiet_gain >= 0.08)
-                              or (b_pause is not None and b_pause >= -55.0))
-    else:
-        audible_in_mix = bool(b_duck is not None and b_duck >= -55.0)
+    # is the bed really in the delivered mix? Measure the bed's own partial lines
+    # in the final mixed file against the voice-only stem in the same windows.
+    # This works on continuous speech: it does not need a silence to listen in.
+    mix_sig, sr = decode_mono(out_path)
+    vox_sig, _sr2 = decode_mono(voice)
+    partials = list((music_info or {}).get("partials_hz") or [])
+    line_starts = [float(t) for t, span in speech_t]
+    band = bed_line_gain(mix_sig, vox_sig, partials, sr, line_starts, span=2.0)
+    audible_in_mix = bed_line_pass(band)
     checks = {
         "exists": bool(Path(bed).is_file()),
         "long_enough": bool(bed_dur + 0.05 >= dur),
         "seamless": bool(seam.get("seamless")),
         "under_voice": bool(bed_vs_voice is not None and -40.0 <= bed_vs_voice <= -3.0),
-        "audible_bed_level": bool(b_duck is not None and b_duck >= -55.0),
         "audible_in_mix": audible_in_mix,
         "ducked": bool(duck_depth is not None and duck_depth >= 2.0),
     }
@@ -315,12 +401,21 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
         "voice_rms_db": v_speech, "bed_speech_unducked_db": b_plain,
         "bed_speech_ducked_db": b_duck, "bed_pause_db": b_pause,
         "voice_gap_db": v_pause, "mix_gap_db": mix_pause, "quiet_gain_db": quiet_gain,
+        "bed_line_gain_db": band["median_db"] if band else None,
+        "bed_line_max_db": band["max_db"] if band else None,
+        "bed_line_lines": band["lines"] if band else 0,
+        "bed_line_lines_above": band["lines_above"] if band else 0,
+        "bed_line_per_partial_db": band["per_partial_db"] if band else {},
+        "bed_line_thresholds": {"median_db": BED_LINE_MIN_DB, "each_db": BED_LINE_EACH_DB,
+                                "min_lines": BED_LINE_MIN_LINES, "half_hz": BED_LINE_HALF_HZ},
         "duck_depth_db": duck_depth, "bed_vs_voice_db": bed_vs_voice,
         "checks": checks, "ok": all(checks.values()),
         "probes": {"voice": str(voice), "bed_plain": str(plain), "bed_ducked": str(ducked)},
         "note": "short-window RMS on probe renders through the same chain; duck depth = "
-                "un-ducked bed minus ducked bed in speech windows; quiet_gain = final mix "
-                "minus voice-only level in the longest word gaps (no sound effect there)",
+                "un-ducked bed minus ducked bed in speech windows; audible_in_mix = median "
+                "power lift of the final mix over the voice-only stem at the bed's own partial "
+                "lines in 2 s speech windows (0 dB when the bed is muted); quiet_gain is "
+                "reported for reference only",
     }
     sidecar = mdir / "music-mix.json"
     write_json(sidecar, out)
@@ -339,6 +434,7 @@ def main(argv=None) -> int:
     parser.add_argument("--duck-db", type=float, default=1.5)
     parser.add_argument("--no-denoise", action="store_true")
     parser.add_argument("--no-sfx", action="store_true", help="skip the planned sound effects")
+    parser.add_argument("--no-music", action="store_true", help="no music bed for this run")
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
     root = project_root(args.project)
@@ -408,7 +504,11 @@ def main(argv=None) -> int:
         tp_lin = min(0.99, 10 ** (float((plan.get("output") or {}).get("true_peak", -1.0)) / 20.0))
 
         audio_cfg = plan.get("audio") or {}
-        gen_enabled = bool(audio_cfg.get("music_enabled"))
+        gen_enabled = bool(audio_cfg.get("music_enabled", True))
+        if args.no_music:
+            gen_enabled = False
+        if not gen_enabled:
+            music_on = False
         music = None if not music_on else (args.music or audio_cfg.get("music"))
         music_info = None
         if not music_on:

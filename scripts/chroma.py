@@ -487,19 +487,74 @@ def main(argv=None) -> int:
         src_w = int(src_stream.get("width") or 1920)
         src_h = int(src_stream.get("height") or 1080)
         # overlay=shortest=1: the background may be infinite (colour/looped image)
+        bg_motion = {"mode": "static-camera", "reason": "no per-shot camera moves",
+                     "shots": [], "overscan": None}
         if args.bg:
             bg = expand_inputs([args.bg])[0]
             fg = "[0:v]" + graph + "[fg]"
-            fc = (f"[1:v]scale={src_w}:{src_h}:force_original_aspect_ratio=increase,"
-                  f"crop={src_w}:{src_h},fps={src_fps:.6f}[bgv];{fg};"
-                  f"[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
-            # The looped still must run at the source fps, not ffmpeg's 25 fps
-            # default, or the composite loses frames and drifts from the voice.
-            cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
-                   "-loop", "1", "-framerate", f"{src_fps:.6f}", "-i", str(bg),
-                   "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
-                   *encoder_args(dev["encoder"], 18), "-c:a", "aac", "-t", f"{duration:.3f}",
-                   "-movflags", "+faststart", str(out_path)]
+            bg_input = None
+            cam_stage = (state.get("stages") or {}).get("camera") or {}
+            cam_side = cam_stage.get("sidecar")
+            if not cam_side or not Path(cam_side).is_file():
+                cam_art = (state.get("artifacts") or {}).get("camera")
+                cam_side = str(Path(cam_art).with_suffix(".json")) if cam_art else None
+            cam_data = read_json(Path(cam_side), {}) if cam_side and Path(cam_side).is_file() else {}
+            if cam_data.get("mode") == "per-shot" and cam_data.get("shots") and not args.dry_run:
+                # the same face-driven shots camera.py used on the presenter are
+                # applied to the background clip at the same ratio and direction;
+                # camera.build_shot_graph overscans 1.6x so no black edge shows
+                try:
+                    from camera import build_shot_graph  # noqa: E402 - local helper
+                    shots = cam_data["shots"]
+                    bg_base = work / "bg-base.mp4"
+                    still = bg.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+                    loop_args = (["-loop", "1", "-framerate", f"{src_fps:.6f}"] if still
+                                 else ["-stream_loop", "-1"])
+                    run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", *loop_args,
+                             "-i", str(bg), "-t", f"{duration:.3f}", "-an",
+                             "-vf", f"scale={src_w}:{src_h}:force_original_aspect_ratio=increase,"
+                                    f"crop={src_w}:{src_h},fps={src_fps:.6f},setsar=1",
+                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                             "-pix_fmt", "yuv420p", str(bg_base)], timeout=3600, check=True)
+                    bg_graph, bg_label = build_shot_graph(shots, src_w, src_h,
+                                                          max(1, int(round(src_fps))))
+                    bg_moved = work / "bg-camera.mp4"
+                    run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(bg_base),
+                             "-filter_complex", bg_graph, "-map", f"[{bg_label}]", "-an",
+                             "-t", f"{duration:.3f}",
+                             "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+                             "-pix_fmt", "yuv420p", str(bg_moved)], timeout=3600, check=True)
+                    bg_input = bg_moved
+                    bg_motion = {
+                        "mode": "follow-presenter",
+                        "shots": [{k: s.get(k) for k in ("index", "start", "end", "preset",
+                                                         "zoom_start", "zoom_end", "x_dir", "y_dir")}
+                                  for s in shots],
+                        "overscan": 1.6, "source": str(cam_side),
+                        "same_values_as_presenter": True,
+                        "bg_base": str(bg_base), "bg_moved": str(bg_moved)}
+                    log(f"chroma: background follows presenter camera ({len(shots)} shots, overscan 1.6x)")
+                except Exception as exc:  # noqa: BLE001 - a static background beats a lost key
+                    log(f"WARN chroma: background camera follow failed ({str(exc)[:140]}); static background")
+                    bg_input = None
+            if bg_input is not None:
+                fc = (f"[1:v]fps={src_fps:.6f},scale={src_w}:{src_h}[bgv];{fg};"
+                      f"[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
+                cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                       "-i", str(bg_input), "-filter_complex", fc, "-map", "[out]",
+                       "-map", "0:a?", *encoder_args(dev["encoder"], 18), "-c:a", "aac",
+                       "-t", f"{duration:.3f}", "-movflags", "+faststart", str(out_path)]
+            else:
+                fc = (f"[1:v]scale={src_w}:{src_h}:force_original_aspect_ratio=increase,"
+                      f"crop={src_w}:{src_h},fps={src_fps:.6f}[bgv];{fg};"
+                      f"[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
+                # The looped still must run at the source fps, not ffmpeg's 25 fps
+                # default, or the composite loses frames and drifts from the voice.
+                cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                       "-loop", "1", "-framerate", f"{src_fps:.6f}", "-i", str(bg),
+                       "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
+                       *encoder_args(dev["encoder"], 18), "-c:a", "aac", "-t", f"{duration:.3f}",
+                       "-movflags", "+faststart", str(out_path)]
         else:
             src_fps = _fps_value((src_probe.get("streams") or [{}])[0])
             fc = (f"[0:v]{graph}[fg];color=c={args.bg_color}:s={src_w}x{src_h}:d={duration:.3f}:"
@@ -540,6 +595,7 @@ def main(argv=None) -> int:
         leak = green_leak(path, out_path, [1.0, max(duration / 2, 2.0)])
         analysis["clean"] = leak
         analysis["border"] = border
+        analysis["background_motion"] = bg_motion
         write_json(work / "chroma.json", analysis)
         run.add_check("chroma_clean", "pass" if leak["leak"] <= 0.02 else "fail", leak,
                       "<= 2% of the wall pixels stay green after the key")
@@ -552,7 +608,9 @@ def main(argv=None) -> int:
                      "-filter_complex", fc, "-map", "[out]", "-frames:v", "1", str(prev)], timeout=300)
             previews.append(str(prev))
         state = ensure_edit(root)
-        record_stage(root, state, "chroma", out_path, similarity=sim, blend=blend)
+        record_stage(root, state, "chroma", out_path, similarity=sim, blend=blend,
+                     analysis=str(work / "chroma.json"),
+                     background_motion=bg_motion.get("mode"))
         run.ok(output=str(out_path), artifacts=[str(out_path), str(grab), str(mask_path), *previews],
                next_cmd=f'python scripts/check.py "{out_path}" --json')
         if not args.json:

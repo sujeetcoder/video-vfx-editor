@@ -110,3 +110,87 @@ def test_wikimedia_and_nasa_parse_offline_payloads(monkeypatch, tmp_path):
 
 def known_credit(asset: dict) -> bool:
     return bool(asset.get("source")) and str(asset["source"]).startswith("https://")
+
+
+def test_stock_search_cache_first_and_busy_error_retries_once(monkeypatch, tmp_path):
+    cache_file = tmp_path / "search-cache.json"
+    monkeypatch.setattr(stock, "_cache_path", lambda root=None: cache_file)
+    stock.reset_failures()
+    stock._CALLS.clear()
+    stock._PAUSED.clear()
+    calls = []
+
+    def fake_search(query, count):
+        calls.append(query)
+        return [{"title": "x", "url": "https://example.org/a.webm", "source": "https://example.org/a"}]
+
+    assert stock._guarded(fake_search, "waterfall", 2)
+    assert stock._guarded(fake_search, "waterfall", 2)
+    assert len(calls) == 1, "second call must come from the search cache"
+
+    class Resp:
+        def __init__(self, data):
+            self.data = data
+
+        def read(self):
+            return json.dumps(self.data).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    seq, sleeps = [], []
+    monkeypatch.setattr(stock.time, "sleep", lambda s: sleeps.append(s))
+
+    def fake_urlopen(_req, timeout=30):
+        seq.append(1)
+        if len(seq) == 1:
+            return Resp({"error": {"code": "cirrussearch-too-busy-error", "info": "busy"}})
+        return Resp({"query": {"pages": {}}})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert stock._get("https://commons.wikimedia.org/w/api.php") == {"query": {"pages": {}}}
+    assert len(seq) == 2 and sleeps and sleeps[0] > 0
+
+
+def test_sources_ensure_uses_fresh_cache_and_skips_busy_source_cleanly(monkeypatch, tmp_path):
+    import time as _time
+
+    import assets_sources
+    import check
+
+    root = tmp_path / "proj"
+    work = root / "edit" / "work" / "sources"
+    work.mkdir(parents=True)
+    for prov in ("wikimedia", "nasa"):
+        (work / f"proof-{prov}.json").write_text(json.dumps({
+            "provider": prov, "ok": True, "checks": {"search": True},
+            "generated_ts": int(_time.time())}), encoding="utf-8")
+
+    def boom(*_a, **_k):
+        raise AssertionError("network must not be touched when the cached proof is fresh")
+
+    monkeypatch.setattr(assets_sources, "prove", boom)
+    out = assets_sources.ensure(root, days=7)
+    assert out["ok"] and out["cached"] == ["wikimedia", "nasa"] and not out["fresh"]
+    state = {"artifacts": {"export": str(root / "edit" / "out" / "run-1" / "audio.mp4")}}
+    gate = check.keyless_sources_gate(state)[0]
+    assert gate["status"] == "pass", gate
+
+    # a stale proof runs again; a busy/offline source skips cleanly and the gate warns
+    old = int(_time.time()) - 10 * 86400
+    (work / "proof-wikimedia.json").write_text(json.dumps({
+        "provider": "wikimedia", "ok": True, "generated_ts": old}), encoding="utf-8")
+
+    def fails(root_, provider, query):
+        raise RuntimeError("cirrussearch-too-busy-error")
+
+    monkeypatch.setattr(assets_sources, "prove", fails)
+    out2 = assets_sources.ensure(root, days=7)
+    assert out2["ok"] is False and out2["skipped"] == ["wikimedia"] and out2["cached"] == ["nasa"]
+    proof = json.loads((work / "proof-wikimedia.json").read_text(encoding="utf-8"))
+    assert proof["skipped"] is True and proof["ok"] is False
+    gate2 = check.keyless_sources_gate(state)[0]
+    assert gate2["status"] == "warn", gate2

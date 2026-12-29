@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -181,9 +183,13 @@ def report_gates(state: dict, duration: float) -> list:
                         "fix": None if v == 0 else "the blend lands on a still or black frame; change the transition type"})
 
     sfx = sidecar("sfx")
-    if sfx:
+    sfx_stage = (state.get("stages") or {}).get("sfx") or {}
+    plan_all = read_json(Path(art["plan"]), {}) if art.get("plan") and Path(art["plan"]).is_file() else {}
+    sfx_off = bool(sfx_stage.get("skipped") or sfx.get("skipped")) or \
+        (plan_all.get("audio") or {}).get("sfx_enabled") is False
+    if sfx and not sfx_off:
         places = sfx.get("placements") or []
-        from sfx import AUDIBLE_DB, MIN_RAISE_DB, density  # local import
+        from sfx import AUDIBLE_DB, MIN_LIFT_DB, MIN_RAISE_DB, density  # local import
         stat = density(places, duration)
         out.append({"id": "sfx_count", "status": "pass" if stat["ok"] else "warn",
                     "value": stat["count"],
@@ -207,13 +213,20 @@ def report_gates(state: dict, duration: float) -> list:
                     "target": f"peak {AUDIBLE_DB[0]:.0f}..{AUDIBLE_DB[1]:.0f} dB vs the voice, never over it",
                     "fix": None if audible and under else
                     "re-run sfx.py design; it pulls back an effect that measured over the voice"})
-        types = sorted({str(p.get("type")) for p in places})
-        variety_ok = len(types) >= 2
+        from sfx import variety as _variety
+        var = sfx.get("variety") or _variety(places)
+        variety_ok = bool(var.get("ok"))
         out.append({"id": "sfx_variety", "status": "pass" if variety_ok else "fail",
-                    "value": {"types": types, "count": len(places)},
-                    "target": "at least 2 different designed sounds (whoosh, impact, pop)",
+                    "value": {"distinct": var.get("distinct"), "counts": var.get("counts"),
+                              "max_share": var.get("max_share"),
+                              "consecutive_repeats": var.get("consecutive_repeats"),
+                              "sequence": var.get("sequence"), "count": len(places),
+                              "missing_why": sum(1 for p in places
+                                                 if not (p.get("why") or p.get("reason")))},
+                    "target": "no sound above 40% of placements, no two consecutive identical, "
+                              ">= 3 sounds, every placement records sound + why",
                     "fix": None if variety_ok else
-                    "do not let the density cap drop key-word impacts and card pops"})
+                    "re-run sfx.py design; match the sound to the transition, card or insert"})
         delivery_path = ((state.get("stages") or {}).get("audio") or {}).get("delivery")
         if delivery_path and Path(delivery_path).is_file():
             ddata = read_json(Path(delivery_path), {})
@@ -227,8 +240,8 @@ def report_gates(state: dict, duration: float) -> list:
                                              for r in audio_rows)
             in_band = bool(dv) and all(AUDIBLE_DB[0] - 0.25 <= v <= AUDIBLE_DB[1] for v in dv)
             # every single effect must add audible energy, not only the median
-            delivered_ok = bool(drows) and min_lift >= 0.12 and under and in_band
-            low = [r for r in drows if float(r.get("lift_mean_db") or 0.0) < 0.12]
+            delivered_ok = bool(drows) and min_lift >= MIN_LIFT_DB and under and in_band
+            low = [r for r in drows if float(r.get("lift_mean_db") or 0.0) < MIN_LIFT_DB]
             out.append({"id": "sfx_delivered", "status": "pass" if delivered_ok else "fail",
                         "value": {"rows": len(drows),
                                   "min_mean_lift_db": round(min_lift, 3),
@@ -238,13 +251,15 @@ def report_gates(state: dict, duration: float) -> list:
                                                   "lift_mean_db": round(float(r.get("lift_mean_db") or 0.0), 3),
                                                   "lift_window_s": r.get("lift_window_s"),
                                                   "delta_db": r.get("delta_db")} for r in drows],
-                                  "below_0_12": [{"time": r.get("time"), "type": r.get("type"),
-                                                 "lift_mean_db": r.get("lift_mean_db")} for r in low],
+                                  "below_min_lift": [{"time": r.get("time"), "type": r.get("type"),
+                                                      "lift_mean_db": r.get("lift_mean_db")} for r in low],
+                                  "min_lift_target_db": MIN_LIFT_DB,
                                   "lift_window_s": sorted({r.get("lift_window_s") for r in drows if r.get("lift_window_s")}),
                                   "voice_window_s": sorted({r.get("voice_window_s") for r in drows if r.get("voice_window_s")}),
                                   "sfx_vs_voice_db": [round(v, 2) for v in dv],
                                   "under_voice": under},
-                        "target": "measured on the final mix: every single effect adds mean energy (min >= 0.12 dB in its short window) and stays under voice",
+                        "target": f"measured on the final mix: every single effect adds mean energy "
+                                  f"(min >= {MIN_LIFT_DB:.2f} dB in its short window) and stays under voice",
                         "fix": None if delivered_ok else
                         ("raise the low effects or their mean body in sfx.py; keep each peak under the voice"
                          if low else "check audio.py delivery log and the sfx gain in sfx.py")})
@@ -256,6 +271,10 @@ def report_gates(state: dict, duration: float) -> list:
                         "value": measured, "target": "<= -45 dBFS in the held beat",
                         "fix": None if measured and measured <= -45 else
                         "the silence is written by audio.py; check the sfx plan windows"})
+    if sfx_off:
+        out.append({"id": "sfx_variety", "status": "pass",
+                    "value": "skipped: sfx off (user/profile choice)",
+                    "target": "sound effects matched to the edit, or skipped by choice"})
     out.extend(music_gates(state))
     return out
 
@@ -305,11 +324,15 @@ def music_gates(state: dict) -> list:
                        "bed_gap_db": data.get("bed_pause_db"),
                        "bed_vs_voice_db": data.get("bed_vs_voice_db"),
                        "duck_depth_db": data.get("duck_depth_db"),
+                       "bed_line_gain_db": data.get("bed_line_gain_db"),
+                       "bed_line_lines_above": data.get("bed_line_lines_above"),
+                       "bed_line_thresholds": data.get("bed_line_thresholds"),
                        "quiet_gain_db": data.get("quiet_gain_db"),
                        "settings": data.get("settings"), "checks": checks,
                        "windows": {k: (data.get("windows") or {}).get(k) for k in ("speech", "pauses")}},
              "target": "bed exists and covers the video, loop seam smooth, bed 3..40 dB under the voice, "
-                       "audible in quiet word gaps of the delivered mix, ducked >= 2 dB under speech",
+                       "audible in the delivered mix (partial-line lift over the voice-only stem), "
+                       "ducked >= 2 dB under speech",
              "fix": None if ok else
              ("re-run audio.py; raise music_db or lower it to sit 3..40 dB under the voice"
               if not checks.get("under_voice") else
@@ -449,6 +472,13 @@ def accuracy_gate(state: dict) -> list:
 def caption_gates(state: dict) -> list:
     """The animated caption promises, measured on the files the stage wrote."""
     stage = (state.get("stages") or {}).get("caption") or {}
+    plan_path = (state.get("artifacts") or {}).get("plan")
+    plan = read_json(Path(plan_path), {}) if plan_path and Path(plan_path).is_file() else {}
+    if (plan.get("captions") or {}).get("enabled") is False or stage.get("skipped"):
+        return [{"id": "captions", "status": "pass",
+                 "value": {"skipped": True, "reason": "captions off (user choice)",
+                           "lang": (plan.get("captions") or {}).get("lang")},
+                 "target": "captions burned in the chosen language, or none by choice"}]
     side = stage.get("sidecar")
     if not side or not Path(side).is_file():
         return [{"id": "caption_sidecar", "status": "warn", "value": "missing",
@@ -512,6 +542,9 @@ def sfx_sync_gates(state: dict) -> list:
     if not plan or not plan.is_file():
         return []
     data = read_json(plan, {}) or {}
+    if data.get("skipped") or (((state.get("stages") or {}).get("sfx") or {}).get("skipped")):
+        return [{"id": "sfx_sync", "status": "pass", "value": "skipped: sfx off (user/profile choice)",
+                 "target": "every effect hits its beat; or sfx off by choice"}]
     placements = data.get("placements") or []
     rows = []
     for i, p in enumerate(placements, 1):
@@ -603,6 +636,53 @@ def camera_gates(state: dict) -> list:
               "OpenCV found no trackable features; the planned move still runs")}]
 
 
+def background_camera_gate(state: dict) -> list:
+    """A replaced background must follow the presenter camera: same zoom/pan, overscanned."""
+    st = (state.get("stages") or {}).get("chroma") or {}
+    if not st or st.get("effect") == "none" or st.get("skipped") or st.get("effect") == "skipped-no-green":
+        return [{"id": "background_camera_follow", "status": "pass",
+                 "value": {"skipped": True, "reason": "no background replacement on this run"},
+                 "target": "replaced background follows the presenter camera zoom/pan"}]
+    a_path = st.get("analysis")
+    data = read_json(Path(a_path), {}) if a_path and Path(a_path).is_file() else {}
+    bm = data.get("background_motion")
+    if not bm:
+        return [{"id": "background_camera_follow", "status": "fail",
+                 "value": "chroma replaced the background with no background motion record",
+                 "target": "replaced background follows the presenter camera zoom/pan",
+                 "fix": "re-run chroma.py; it copies camera.json shots onto the background"}]
+    if bm.get("mode") == "static-camera":
+        return [{"id": "background_camera_follow", "status": "pass",
+                 "value": {"mode": "static-camera", "reason": bm.get("reason")},
+                 "target": "replaced background follows the presenter camera when the camera moves"}]
+    cs = (state.get("stages") or {}).get("camera") or {}
+    side = cs.get("sidecar")
+    if not side or not Path(side).is_file():
+        art = (state.get("artifacts") or {}).get("camera")
+        side = str(Path(art).with_suffix(".json")) if art else None
+    cam = read_json(Path(side), {}) if side and Path(side).is_file() else {}
+    pshots, bshots = cam.get("shots") or [], bm.get("shots") or []
+    keys = ("start", "end", "zoom_start", "zoom_end", "x_dir", "y_dir", "preset")
+    bad, matched = [], 0
+    if len(pshots) != len(bshots):
+        bad.append(f"shot count presenter {len(pshots)} != background {len(bshots)}")
+    for p, b in zip(pshots, bshots):
+        diffs = [k for k in keys if str(p.get(k)) != str(b.get(k))]
+        if diffs:
+            bad.append(f"shot {p.get('index')}: {', '.join(diffs)} differ")
+        else:
+            matched += 1
+    ok = bool(pshots) and not bad and bool(bm.get("overscan")) and bm.get("mode") == "follow-presenter"
+    return [{"id": "background_camera_follow", "status": "pass" if ok else "fail",
+             "value": {"mode": bm.get("mode"), "shots_presenter": len(pshots),
+                       "shots_background": len(bshots), "matched_shots": matched,
+                       "overscan": bm.get("overscan"), "differences": bad},
+             "target": "every background-replaced shot gets the presenter's zoom/pan values at the "
+                       "same ratio and direction, with overscan (no black edge)",
+             "fix": None if ok else
+             "re-run chroma.py; background_motion must copy the camera.json shots"}]
+
+
 def textbehind_gates(state: dict) -> list:
     """The big claim line must sit behind the presenter, proved on the render."""
     stage = (state.get("stages") or {}).get("textbehind") or {}
@@ -633,6 +713,44 @@ def _transcript_of(state: dict) -> dict:
     return {}
 
 
+def _rect_box(rect: dict | None) -> list | None:
+    if not isinstance(rect, dict):
+        return None
+    x, y, w, h = (float(rect.get(k, 0) or 0) for k in ("x", "y", "w", "h"))
+    return [x, y, x + w, y + h] if w > 0 and h > 0 else None
+
+
+def _box_hit(a, b) -> bool:
+    if not a or not b:
+        return False
+    return (min(float(a[2]), float(b[2])) - max(float(a[0]), float(b[0])) > 0.5
+            and min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1])) > 0.5)
+
+
+def _caption_word_boxes(lines: list) -> list[dict]:
+    """Split every caption line rect into per-word boxes with word time spans."""
+    out = []
+    for ln in lines:
+        s, e = float(ln.get("start", 0) or 0), float(ln.get("end", 0) or 0)
+        r = ln.get("rect") or {}
+        x, y, w, h = (float(r.get(k, 0) or 0) for k in ("x", "y", "w", "h"))
+        words = str(ln.get("text") or "").split()
+        if not words or w <= 0 or h <= 0:
+            continue
+        weights = [max(1, len(wd)) for wd in words]
+        total = float(sum(weights))
+        dur = max(0.0, e - s)
+        cx, acc = x, 0.0
+        for wd, wt in zip(words, weights):
+            ww = w * (wt / total)
+            ws = s + dur * (acc / total)
+            acc += wt
+            we = s + dur * (acc / total)
+            out.append({"start": ws, "end": we, "box": [cx, y, cx + ww, y + h], "word": wd})
+            cx += ww
+    return out
+
+
 def _marker_info(card: dict) -> tuple[dict, dict]:
     """(marker file data, safe block) for a 3D card in the graphics manifest."""
     marker = card.get("marker")
@@ -647,6 +765,12 @@ def _marker_info(card: dict) -> tuple[dict, dict]:
 def motion_gates(state: dict) -> list:
     """Scene picker + three.js set gates: count, trace, limit, safe, band, hold."""
     stage = (state.get("stages") or {}).get("graphics") or {}
+    plan_path = (state.get("artifacts") or {}).get("plan")
+    plan = read_json(Path(plan_path), {}) if plan_path and Path(plan_path).is_file() else {}
+    if (plan.get("graphics") or {}).get("enabled") is False or stage.get("skipped"):
+        return [{"id": "motion_graphics", "status": "pass",
+                 "value": {"skipped": True, "reason": "graphics off (user/profile choice)"},
+                 "target": "three.js scenes driven by the transcript, or skipped by choice"}]
     manifest = stage.get("manifest")
     if not manifest or not Path(manifest).is_file():
         return [{"id": "motion_graphics", "status": "warn", "value": "none",
@@ -786,9 +910,21 @@ def motion_gates(state: dict) -> list:
                 if ox > 0 and oy > 0:
                     rect_hits += 1
         if layout == "full":
-            ok = len(overlapping) == 0
-            detail = {"type": c.get("type"), "layout": layout, "captions_under": len(overlapping),
-                      "ok": ok}
+            reserve = int(info.get("reserve_bottom") or 0)
+            if reserve > 0:
+                # full card draws only in the top part; the bottom caption band stays
+                # transparent so captions are never hidden under the card
+                band_top = int(safe.get("caption_band_top") or round(float(info.get("height") or 1080) * 0.72))
+                full_box = [0, 0, int(info.get("width") or 1920), band_top]
+                hits = sum(1 for ln in overlapping if _box_hit(full_box, _rect_box(ln.get("rect"))))
+                above = bool(safe.get("above_caption_band"))
+                ok = hits == 0 and above
+                detail = {"type": c.get("type"), "layout": layout, "reserve_bottom": reserve,
+                          "captions_under": hits, "above_caption_band": above, "ok": ok}
+            else:
+                ok = len(overlapping) == 0
+                detail = {"type": c.get("type"), "layout": layout, "captions_under": len(overlapping),
+                          "ok": ok}
         else:
             above = bool(safe.get("above_caption_band"))
             ok = above and rect_hits == 0
@@ -810,8 +946,161 @@ def motion_gates(state: dict) -> list:
                    "value": {"items": band_items, "captions_checked": len(cap_lines),
                              "captions_cut": (read_json(Path(cap_side), {}).get("cards_cut", 0)
                                               if cap_side and Path(cap_side).is_file() else None)},
-                   "target": "captions cut under full-screen scenes; inset panels stay above the caption band",
-                   "fix": None if band_status == "pass" else "cut captions under full scenes or lift the inset panel"})
+                   "target": "captions never hidden: full cards keep the bottom caption band transparent; inset panels stay above it",
+                   "fix": None if band_status == "pass" else "reserve the caption band on full cards or lift the inset panel"})
+
+    # every caption word box against every card box (time and pixels): 3D card
+    # boxes come from the marker; flat ASS cards use their estimated style box
+    w3d = int(data.get("width") or 1920)
+    h3d = int(data.get("height") or 1080)
+    card_boxes = []
+    for c in cards3:
+        info, safe = _marker_info(c)
+        layout = c.get("layout") or info.get("layout") or ("full" if c.get("placement") == "full" else "inset")
+        band_top = int(safe.get("caption_band_top") or round(h3d * 0.72))
+        if layout == "full":
+            if int(info.get("reserve_bottom") or 0) > 0:
+                box, kind = [0.0, 0.0, float(w3d), float(band_top)], "opaque-top(caption band reserved)"
+            else:
+                box, kind = [0.0, 0.0, float(w3d), float(h3d)], "opaque-full(legacy)"
+        else:
+            bb = safe.get("bbox")
+            box, kind = ([float(v) for v in bb] if bb else None), "inset-content"
+        card_boxes.append({"type": c.get("type"), "layout": layout, "source": "3d", "kind": kind,
+                           "box": box, "start": float(c["start"]), "end": float(c["end"])})
+    flat_boxes = list(data.get("flat_boxes") or [])
+    if not flat_boxes and data.get("flat_cards"):
+        try:
+            from _motioncards import flat_card_boxes  # noqa: E402 - local helper
+            flat_set = set(data.get("flat_cards") or [])
+            three_keys = {(c.get("type"), round(float(c.get("start", 0)), 3)) for c in cards3}
+            flat_cards = [c for c in cards if c.get("type") in flat_set
+                          and (c.get("type"), round(float(c.get("start", 0)), 3)) not in three_keys]
+            flat_boxes = flat_card_boxes(flat_cards, w3d, h3d)
+        except Exception:  # noqa: BLE001 - keep the gate with the 3D boxes only
+            flat_boxes = []
+    for fb in flat_boxes:
+        card_boxes.append({"type": fb.get("type"), "layout": "flat", "source": fb.get("source") or "ass-estimate",
+                           "kind": "flat-ass", "box": fb.get("box"),
+                           "start": float(fb.get("start", 0)), "end": float(fb.get("end", 0))})
+    word_boxes = _caption_word_boxes(cap_lines)
+    overlaps = []
+    for cb in card_boxes:
+        if not cb["box"]:
+            continue
+        for wb in word_boxes:
+            if min(cb["end"], wb["end"]) - max(cb["start"], wb["start"]) <= 0.02:
+                continue
+            if _box_hit(cb["box"], wb["box"]):
+                overlaps.append({"card": cb["type"], "layout": cb["layout"],
+                                 "card_box": [round(float(v), 1) for v in cb["box"]],
+                                 "word": wb["word"], "t": round((max(cb["start"], wb["start"])
+                                                                  + min(cb["end"], wb["end"])) / 2.0, 2),
+                                 "caption_box": [round(float(v), 1) for v in wb["box"]]})
+    if overlaps:
+        ov_status = "fail"
+    elif not cards3 and not card_boxes:
+        ov_status = "warn"
+    else:
+        ov_status = "pass"
+    checks.append({"id": "motion_caption_overlap", "status": ov_status,
+                   "value": {"overlap_count": len(overlaps), "overlaps": overlaps[:20],
+                             "word_boxes_checked": len(word_boxes), "cards_checked": len(card_boxes),
+                             "card_boxes": [{"type": cb["type"], "layout": cb["layout"], "kind": cb["kind"],
+                                             "start": cb["start"], "end": cb["end"],
+                                             "box": [round(float(v), 1) for v in cb["box"]] if cb["box"] else None}
+                                            for cb in card_boxes]},
+                   "target": "every caption word box stays clear of every card box in time and pixels",
+                   "fix": None if ov_status in ("pass", "warn") else
+                   "keep captions on screen: full cards reserve the caption band, inset cards sit above it"})
+
+    # source card: the yellow rule must not cross the credit text
+    src_items, src_found = [], False
+    for c in cards3:
+        if str(c.get("scene") or c.get("type")) != "source-card":
+            continue
+        src_found = True
+        info, _safe = _marker_info(c)
+        sl = info.get("source_layout") or c.get("source_layout")
+        ok, gap = False, None
+        if isinstance(sl, dict) and isinstance(sl.get("rule"), dict) and isinstance(sl.get("credit"), dict):
+            r, cr = sl["rule"], sl["credit"]
+            gap = max(float(r["y0"]) - float(cr["y1"]), float(cr["y0"]) - float(r["y1"]))
+            ok = bool(sl.get("ok", True)) and gap >= 0.02
+        src_items.append({"type": c.get("type"), "ok": ok,
+                          "gap_y": round(gap, 4) if gap is not None else None,
+                          "rule": sl.get("rule") if isinstance(sl, dict) else None,
+                          "credit": sl.get("credit") if isinstance(sl, dict) else None})
+    if not src_found:
+        checks.append({"id": "motion_source_layout", "status": "pass", "value": "no source-card in this run",
+                       "target": "source-card yellow rule and credit text never overlap", "fix": None})
+    else:
+        s_ok = all(i["ok"] for i in src_items)
+        checks.append({"id": "motion_source_layout", "status": "pass" if s_ok else "fail",
+                       "value": src_items,
+                       "target": "source-card yellow rule sits clear of the credit plane (gap >= 0.02 world)",
+                       "fix": None if s_ok else
+                       "lay out kicker, rule and credit from real text heights in motion3d/render.mjs"})
+
+    # inset cards must not cover the face in their time window
+    cap_data = read_json(Path(cap_side), {}) if cap_side and Path(cap_side).is_file() else {}
+    face_boxes = cap_data.get("face_boxes") or []
+    face_items, face_ok, face_checked, inset_any = [], True, 0, False
+    for c in cards3:
+        info, safe = _marker_info(c)
+        layout = c.get("layout") or info.get("layout") or ("full" if c.get("placement") == "full" else "inset")
+        if layout != "inset":
+            continue
+        inset_any = True
+        bb = safe.get("bbox")
+        s0, e0 = float(c["start"]), float(c["end"])
+        hit_faces = [b for b in face_boxes if s0 - 2.0 <= float(b.get("t", -99)) <= e0 + 2.0]
+        hits = []
+        for b in hit_faces:
+            fb = [float(b["x"]), float(b["y"]), float(b["x"]) + float(b["w"]), float(b["y"]) + float(b["h"])]
+            if bb and _box_hit(bb, fb):
+                hits.append({"t": b.get("t"), "face_box": [round(v, 1) for v in fb]})
+        face_checked += len(hit_faces)
+        placement = info.get("placement") or c.get("placement") or {}
+        ok = bool(bb) and not hits
+        if isinstance(placement, dict) and placement.get("face_box"):
+            ok = ok and bool(placement.get("clear_of_face"))
+        face_items.append({"type": c.get("type"), "layout": layout, "bbox": bb,
+                           "face_boxes_in_window": len(hit_faces), "face_hits": hits,
+                           "adjust": placement.get("adjust") if isinstance(placement, dict) else None,
+                           "clear_of_face": ok})
+        face_ok = face_ok and ok
+    if not inset_any:
+        f_status = "warn" if not cards3 else "pass"
+        face_val = face_items or "no inset card in this run"
+    else:
+        f_status = "pass" if face_ok else "fail"
+        face_val = {"items": face_items, "face_boxes_checked": face_checked}
+    checks.append({"id": "motion_face_clear", "status": f_status, "value": face_val,
+                   "target": "every inset card box stays clear of every face box in its time window",
+                   "fix": None if f_status in ("pass", "warn") else
+                   "shift or shrink the inset away from the face in motion3d/render.mjs"})
+
+    # entrance pop: every card type pops in (about 0.25-0.35 s) and frame 1 is
+    # clearly smaller than the peak frame
+    pop_items, pop_ok = [], True
+    for c in cards3:
+        info, _safe = _marker_info(c)
+        anim = info.get("animation") if isinstance(info.get("animation"), dict) else (c.get("animation") or {})
+        ent = float(anim.get("entrance_s") or 0)
+        ff = info.get("first_frame") or c.get("first_frame") or {}
+        ratio = float(ff.get("size_ratio") or 0)
+        ok = (0.22 <= ent <= 0.36 + 1e-6) and bool(ff.get("visible")) and bool(ff.get("bbox")) and 0 < ratio <= 0.78
+        pop_items.append({"type": c.get("type"), "entrance_s": ent,
+                          "first_frame_bbox": ff.get("bbox"), "first_alpha_px": ff.get("alpha_px"),
+                          "size_ratio": ratio, "ok": ok})
+        pop_ok = pop_ok and ok
+    checks.append({"id": "motion_entrance_pop",
+                   "status": ("pass" if pop_ok and cards3 else ("warn" if not cards3 else "fail")),
+                   "value": pop_items,
+                   "target": "every card entrance 0.22-0.36 s; frame 1 visible and clearly smaller than peak (size ratio <= 0.78)",
+                   "fix": None if pop_ok or not cards3 else
+                   "set entrance 0.30 s and the group pop scale in motion3d/render.mjs"})
 
     hold_items = []
     for c in cards3:
@@ -965,7 +1254,17 @@ def profile_gates(state: dict, plan: dict) -> list:
                     "target": "rhythm joins carry a punch-in"})
     grade = read_json(Path(art["grade"]).with_name("grade.json"), {}) \
         if art.get("grade") else {}
-    if grade:
+    grade_cfg = plan.get("grade") or {}
+    gstage = (state.get("stages") or {}).get("grade") or {}
+    if grade_cfg.get("enabled") is False or gstage.get("skipped"):
+        out.append({"id": "grade_applied", "status": "pass",
+                    "value": {"skipped": True,
+                              "reason": grade.get("reason") or "grade off (user/profile choice)"},
+                    "target": "colour grade applied, or skipped by choice"})
+        out.append({"id": "grade_previews", "status": "pass",
+                    "value": "skipped: grade off (user/profile choice)",
+                    "target": "3 look previews on one frame, or skipped by choice"})
+    elif grade:
         from grade import grade_pass  # local helper: same rule as the grade stage
         measured = grade.get("measured") or {}
         inside = max(measured.get("in_beat") or [1.0])
@@ -981,12 +1280,14 @@ def profile_gates(state: dict, plan: dict) -> list:
                     "value": {"mode": mode, "look": spec.get("look"),
                               "strength": spec.get("strength"),
                               "chain": grade.get("chain") or "none",
+                              "compensation": grade.get("compensation") or {},
                               "delta": measured.get("delta") or {},
                               "before": measured.get("before") or {},
                               "after": after,
                               "beat_saturation": inside, "plain_saturation": outside},
-                    "target": "measured before/after on the render: the look changes saturation/colour/luma, "
-                              "frames keep readable contrast; B&W beats read 0 saturation",
+                    "target": "measured before/after on the render: the look changes saturation/colour, "
+                              "graded mean luma matches the source, frames keep readable contrast; "
+                              "B&W beats read 0 saturation",
                     "fix": None if ok else
                     (reasons[0] if reasons else "re-run grade.py with the profile's grade look")})
         if after:
@@ -999,6 +1300,26 @@ def profile_gates(state: dict, plan: dict) -> list:
                         "target": "graded frames keep readable contrast (p5 >= 6, p95 <= 250, mean luma 20..235) "
                                   "and text/graphics are drawn after the grade",
                         "fix": None if readable else "lower contrast/grain in the profile grade block"})
+    if grade_cfg.get("enabled") is not False:
+        pst = (state.get("stages") or {}).get("gradelooks") or {}
+        p_path = pst.get("artifact")
+        pdata = read_json(Path(p_path), {}) if p_path and Path(p_path).is_file() else {}
+        looks = pdata.get("looks") or []
+        chosen = str(pdata.get("chosen") or "")
+        files_ok = len(looks) >= 3 and all(Path(str(r.get("preview") or "")).is_file()
+                                           for r in looks)
+        plan_look_p = str(grade_cfg.get("look") or grade_cfg.get("mode") or chosen)
+        okp = bool(looks) and files_ok and any(r.get("look") == chosen for r in looks) \
+            and (chosen == plan_look_p or any(r.get("look") == plan_look_p for r in looks))
+        out.append({"id": "grade_previews", "status": "pass" if okp else "fail",
+                    "value": {"looks": [{"look": r.get("look"), "preview": r.get("preview"),
+                                          "chosen": r.get("chosen")} for r in looks],
+                              "chosen": chosen, "plan_look": plan_look_p,
+                              "frame_t": pdata.get("frame_t")},
+                    "target": "3 grade looks on one main-video frame with full paths; "
+                              "the plan applies the chosen look",
+                    "fix": None if okp else
+                    "run: python scripts/grade.py previews <video> --json then choose with --look"})
     return out
 
 
@@ -1151,6 +1472,75 @@ def caption_report(srt: Path) -> dict:
             "last_end": round(last_end, 3)}
 
 
+def keyless_sources_gate(state: dict) -> list:
+    """Gate recorded from the sources stage: Wikimedia + NASA proof (fresh or cached)."""
+    art = state.get("artifacts") or {}
+    root = None
+    exp = art.get("export") or art.get("check")
+    if exp:
+        try:
+            root = Path(str(exp)).resolve().parents[3]
+        except Exception:  # noqa: BLE001
+            root = None
+    try:
+        days = max(1, int(os.environ.get("VFE_PROOF_DAYS", "7")))
+    except ValueError:
+        days = 7
+    if root is None:
+        return [{"id": "keyless_sources", "status": "warn", "value": "no project path",
+                 "target": f"Wikimedia + NASA proof from the last {days} days",
+                 "fix": "run scripts/assets_sources.py ensure"}]
+    work = root / "edit" / "work" / "sources"
+    now = time.time()
+    provs, failed, skipped, stale, missing = {}, [], [], [], []
+    for prov in ("wikimedia", "nasa"):
+        path = work / f"proof-{prov}.json"
+        if not path.is_file():
+            missing.append(prov)
+            provs[prov] = {"status": "missing", "proof": str(path)}
+            continue
+        data = read_json(path, {}) or {}
+        stamp = float(data.get("generated_ts") or path.stat().st_mtime)
+        age = round((now - stamp) / 86400.0, 2)
+        ok = bool(data.get("ok"))
+        if ok and age <= days:
+            st = "pass"
+        elif ok:
+            st = "fail"
+            stale.append(prov)
+        elif data.get("skipped"):
+            st = "warn"
+            skipped.append(prov)
+        else:
+            st = "fail"
+            failed.append(prov)
+        provs[prov] = {"status": st, "ok": ok, "skipped": bool(data.get("skipped")),
+                       "age_days": age, "source": "cache" if ok else "skipped",
+                       "why": data.get("why"), "checks": data.get("checks"),
+                       "proof": str(path)}
+    if all(v.get("status") == "pass" for v in provs.values()):
+        status, value_ok = "pass", True
+    elif failed or missing or stale:
+        status, value_ok = "fail", False
+    else:
+        status, value_ok = "warn", False
+    if missing:
+        fix = "run scripts/forge.py run to run the sources stage (Wikimedia + NASA proof)"
+    elif stale:
+        fix = f"run scripts/assets_sources.py ensure: proof is older than {days} days"
+    elif failed:
+        fix = "read proof checks and rerun scripts/assets_sources.py ensure"
+    elif skipped:
+        fix = None
+    else:
+        fix = None
+    return [{"id": "keyless_sources", "status": status,
+             "value": {"providers": provs, "days": days, "fresh_or_cached_ok": value_ok},
+             "target": f"Wikimedia + NASA keyless proof ok from the last {days} days "
+                       f"(fresh or cached; busy/slow source skips cleanly with a warn)",
+             "fix": fix}]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Run quality gates on rendered files")
     add_common(parser)
@@ -1210,10 +1600,12 @@ def main(argv=None) -> int:
             checks += matte_gates(state)
             checks += sfx_sync_gates(state)
             checks += camera_gates(state)
+            checks += background_camera_gate(state)
             checks += textbehind_gates(state)
             checks += motion_gates(state)
             checks += bleep_gates(state, p)
             checks += accuracy_gate(state)
+            checks += keyless_sources_gate(state)
             checks += profile_gates(state, plan)
             for c in checks:
                 run.add_check(f"{p.stem}:{c['id']}", c["status"], c["value"], c["target"])

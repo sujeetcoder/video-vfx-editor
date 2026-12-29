@@ -42,6 +42,15 @@ const DUR = Math.max(0.5, Number(args.duration || 3.0));
 const SCENE = String(args.scene || "phrase");
 const LAYOUT = String(args.layout || "inset") === "full" ? "full" : "inset";
 const FULL = LAYOUT === "full";
+// full-screen cards reserve the bottom caption band: the card draws in the top
+// W x H_V region and the band stays transparent, so captions are never hidden.
+const RESERVE = FULL ? Math.max(0, Math.min(H - 200, Math.round(Number(args["reserve-bottom"] || 0)))) : 0;
+const H_V = H - RESERVE;
+// face box (x,y,w,h in full-frame pixels) from the caption stage's face boxes
+const FACE_BOX = (() => {
+  const p = String(args.face || "").split(",").map(Number);
+  return p.length === 4 && p.every(Number.isFinite) ? p : null;
+})();
 const TEXT = String(args.text || "यह एक टेस्ट है");
 const KICKER = String(args.kicker || "");
 const A_TEXT = String(args.a || "पहले");
@@ -261,12 +270,13 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setPixelRatio(1);
 renderer.setSize(W, H, false);
 renderer.setClearColor(0x000000, 0);
+if (RESERVE > 0) renderer.setViewport(0, RESERVE, W, H_V);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(32, W / H, 0.1, 100);
+const camera = new THREE.PerspectiveCamera(32, W / H_V, 0.1, 100);
 const CAM_FAR = 9.3;
 const CAM_NEAR = 7.0;
 
@@ -323,7 +333,7 @@ const backdrop = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), backdropMat);
 backdrop.position.set(0, 0, -5);
 backdrop.renderOrder = -100;
 const bgH = 2 * 5 * Math.tan((32 * Math.PI / 180) / 2) * 1.06;
-backdrop.scale.set(bgH * (W / H), bgH, 1);
+backdrop.scale.set(bgH * (W / H_V), bgH, 1);
 backdrop.visible = FULL;
 scene.add(camera);
 camera.add(backdrop);
@@ -344,7 +354,7 @@ const vigMat = new THREE.MeshBasicMaterial({
 });
 const vignette = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), vigMat);
 vignette.position.set(0, 0, -4.55);
-vignette.scale.set(bgH * (W / H), bgH, 1);
+vignette.scale.set(bgH * (W / H_V), bgH, 1);
 vignette.renderOrder = 900;
 vignette.visible = FULL;
 camera.add(vignette);
@@ -522,13 +532,17 @@ const easeInOutCubic = (p) => { const x = clamp01(p); return x < 0.5 ? 4 * x * x
 function easeOutBack(p, s = 1.25) { const t = clamp01(p) - 1; return 1 + (s + 1) * t * t * t + s * t * t; }
 
 function entranceState(t, entrance, exit) {
-  const e = easeOutBack(clamp01(t / entrance), 1.12);
-  const er = easeOutCubic(clamp01(t / (entrance + 0.14)));
+  const e = easeOutBack(clamp01(t / entrance), 1.35);
+  const er = easeOutCubic(clamp01(t / (entrance + 0.10)));
   const out = clamp01((DUR - t - 1 / FPS) / exit);
   const eo = easeInOutSine(out);
-  const fade = Math.min(clamp01(t / 0.20), eo);
+  // visible from the very first frame, but clearly small: the pop finishes at `entrance`
+  const fade = Math.min(0.55 + 0.45 * clamp01(t / Math.max(0.08, entrance * 0.45)), eo);
   return { e, er, out, eo, fade };
 }
+// uniform entrance pop on the whole scene group: frame 1 is about half size
+const POP_FROM = 0.56;
+const popScale = (s) => POP_FROM + (1 - POP_FROM) * s.e;
 
 // Devanagari / ASCII number formatting for the stat-card count-up.
 const DEV_DIGITS = "०१२३४५६७८९";
@@ -617,7 +631,7 @@ function buildPhrase() {
     planes: ["kicker", "main", "detail underline"],
     accentLines: 4, particles: 18, stagger: 0.16,
     cameraMode: "orbit", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.66 rad orbit`,
-    entrance: 0.52, exit: 0.30, scale: (FULL ? 1.04 : 0.56) * PK, rise: 0.75,
+    entrance: 0.30, exit: 0.30, scale: (FULL ? 1.04 : 0.56) * PK, rise: 0.75,
     tiltX: 0.30, tiltY: -0.34, sweepSpeed: 0.86,
     update(t, s, fade) {
       g.position.set(0.34 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.75 * (1 - s.e) + 0.014 * Math.sin(t * 1.6) - 0.04 * (1 - s.eo), -0.35 * (1 - s.er));
@@ -765,7 +779,7 @@ function buildStat() {
     countUp: count ? { from: 0, to: count.to, decimals: count.dec, duration_s: 0.85 } : null,
     accentLines: 4, particles: 16, stagger: 0.14,
     cameraMode: "push-low", cameraMove: `low dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.38 rad orbit`,
-    entrance: 0.54, exit: 0.28, scale: (FULL ? 0.98 : 0.58) * PK, rise: 0.70,
+    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.98 : 0.58) * PK, rise: 0.70,
     update(t, s, fade) {
       g.position.set(0.0, LAYOUT_CFG[LAYOUT].baseY - 0.70 * (1 - s.e) + 0.012 * Math.sin(t * 1.5) - 0.05 * (1 - s.eo), -0.30 * (1 - s.er));
       g.rotation.set(0.26 * (1 - s.er), -0.26 * (1 - s.er) + 0.028 * Math.sin(t * 0.85), 0.012 * Math.sin(t * 0.6));
@@ -975,7 +989,7 @@ function buildDiagram() {
     planes: ["kicker", `${n} node labels`],
     accentLines: 5, particles: 18, stagger: 0.14,
     cameraMode: "orbit-z", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.46 rad orbit and slight descend`,
-    entrance: 0.56, exit: 0.30, scale: (FULL ? 0.74 : 0.54) * PK, rise: 0.65,
+    entrance: 0.30, exit: 0.30, scale: (FULL ? 0.74 : 0.54) * PK, rise: 0.65,
     update(t, s, fade) {
       g.position.set(0, LAYOUT_CFG[LAYOUT].baseY - 0.105 - 0.55 * (1 - s.e) + 0.012 * Math.sin(t * 1.4) - 0.04 * (1 - s.eo), -0.20 * (1 - s.er));
       g.rotation.set(0.16 * (1 - s.er), -0.22 * (1 - s.er) + 0.020 * Math.sin(t * 0.8), 0.008 * Math.sin(t * 0.6));
@@ -1079,12 +1093,28 @@ function buildSource() {
     sheets.push({ group, ...sp, slab });
   });
 
+  // Layout from the real text heights: kicker at the top, the yellow rule below
+  // it, and the credit plane below the rule. The rule never crosses the credit.
   const kFit = makeTextTex({ text: KICKER || "स्रोत", tw: 1200, px: 64, minPx: 40, maxW: 980, maxLines: 1, padX: 90, padTop: 16, kickerPx: 1, kicker: "", color: ACCENT, align: "left" });
-  const kPlane = addTextPlane(g, { ...kFit, h: kFit.h * 0.72 }, { x: 0.0, y: sheetH / 2 - 0.36, z: sheetD / 2 + 0.30, order: 7 });
-  const cFit = makeTextTex({ text: TEXT, tw: 1320, px: 84, minPx: 42, maxW: 1080, maxLines: 3, padX: 90, padTop: 30, color: "#F3F7FF", align: "left" });
-  const cPlane = addTextPlane(g, cFit, { x: 0.0, y: -0.06, z: sheetD / 2 + 0.30, order: 7 });
+  const cFit = makeTextTex({ text: TEXT, tw: 1200, px: 72, minPx: 42, maxW: 980, maxLines: 2, padX: 90, padTop: 30, color: "#F3F7FF", align: "left" });
+  const kH = kFit.h * 0.72;
+  const KICK_Y = sheetH / 2 - 0.20 - kH / 2;
+  const RULE_Y = KICK_Y - kH / 2 - 0.10;
+  const cH = cFit.h;
+  const CREDIT_TOP = RULE_Y - 0.15;
+  const CREDIT_Y = CREDIT_TOP - cH / 2;
+  const kPlane = addTextPlane(g, { ...kFit, h: kH }, { x: 0.0, y: KICK_Y, z: sheetD / 2 + 0.30, order: 7 });
+  const cPlane = addTextPlane(g, cFit, { x: 0.0, y: CREDIT_Y, z: sheetD / 2 + 0.30, order: 7 });
   const rule = addGlowBox(g, sheetW * 0.74, 0.055, 0.04, ACCENT, 1, 1.4);
-  rule.position.set(0, sheetH / 2 - 0.66, sheetD / 2 + 0.28);
+  rule.position.set(0, RULE_Y, sheetD / 2 + 0.28);
+  const sourceLayout = (() => {
+    const ruleBox = { x0: -sheetW * 0.37, x1: sheetW * 0.37, y0: RULE_Y - 0.0275, y1: RULE_Y + 0.0275 };
+    const creditBox = { x0: -cFit.w / 2, x1: cFit.w / 2, y0: CREDIT_Y - cH / 2, y1: CREDIT_Y + cH / 2 };
+    const gapY = Math.max(ruleBox.y0 - creditBox.y1, creditBox.y0 - ruleBox.y1);
+    return { ok: gapY >= 0.02, rule: ruleBox, credit: creditBox,
+             gap_y: Math.round(gapY * 1000) / 1000,
+             credit_size_ratio: Math.round((cH / cFit.h) * 1000) / 1000 };
+  })();
 
   // official-looking seal coin at the lower right of the front sheet
   const seal = new THREE.Group();
@@ -1094,7 +1124,7 @@ function buildSource() {
   coin.castShadow = true;
   seal.add(coin);
   const sealRing = addRing(seal, 0.255, 0.018, ACCENT, 0, 0, 0.045, 0.9);
-  seal.position.set(sheetW / 2 - 0.42, -sheetH / 2 + 0.38, 0.30);
+  seal.position.set(sheetW / 2 - 0.42, -sheetH / 2 + 0.26, 0.30);
   g.add(seal);
 
   // two decorative lines on the front sheet below the credit
@@ -1116,9 +1146,10 @@ function buildSource() {
       "4 moving accent lines", "3D seal coin + ring", "14 drifting particles",
       "shadow catcher", "edge vignette"],
     planes: ["kicker", "credit", "detail lines"],
+    source_layout: sourceLayout,
     accentLines: 4, particles: 14, stagger: 0.14,
     cameraMode: "orbit-tilt", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.40 rad orbit and gentle roll`,
-    entrance: 0.54, exit: 0.28, scale: (FULL ? 0.95 : 0.60) * PK, rise: 0.65,
+    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.95 : 0.60) * PK, rise: 0.65,
     update(t, s, fade) {
       // scale and fade in place: no horizontal slide across the panel, so no
       // frame ever shows the credit text cut at its edge
@@ -1143,14 +1174,14 @@ function buildSource() {
         sh.group.scale.setScalar(Math.max(0.001, 0.90 + 0.10 * sp));
       });
       const kp = easeOutCubic(clamp01(t / 0.42));
-      kPlane.position.y = sheetH / 2 - 0.36 + 0.012 * Math.sin(t * 1.2);
+      kPlane.position.y = KICK_Y + 0.012 * Math.sin(t * 1.2);
       kPlane.scale.setScalar(0.97 + 0.03 * kp);
       kPlane.material.opacity = kp * fade;
       const rlp = easeOutCubic(clamp01((t - 0.16) / 0.42));
       rule.scale.x = Math.max(0.001, rlp);
       rule.position.x = -sheetW * 0.37 + (sheetW * 0.74 * rlp) / 2;
       const crp = easeOutCubic(clamp01((t - 0.06) / 0.46));
-      cPlane.position.y = -0.06 + 0.012 * Math.sin(t * 1.1 + 0.8);
+      cPlane.position.y = CREDIT_Y + 0.012 * Math.sin(t * 1.1 + 0.8);
       cPlane.scale.setScalar(0.96 + 0.04 * crp);
       cPlane.material.opacity = crp * fade;
       lines.forEach((ln, i) => {
@@ -1334,7 +1365,7 @@ function buildIcon() {
     planes: ["kicker", "label", "accent underline"],
     accentLines: 5, particles: 18, stagger: 0.14,
     cameraMode: "orbit-up", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.52 rad orbit and slight lift`,
-    entrance: 0.54, exit: 0.28, scale: (FULL ? 0.80 : 0.54) * PK, rise: 0.72,
+    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.80 : 0.54) * PK, rise: 0.72,
     update(t, s, fade) {
       g.position.set(0, LAYOUT_CFG[LAYOUT].baseY + 0.29 - 0.62 * (1 - s.e) + 0.012 * Math.sin(t * 1.5) - 0.04 * (1 - s.eo), -0.20 * (1 - s.er));
       g.rotation.set(0.16 * (1 - s.er), -0.28 * (1 - s.er) + 0.025 * Math.sin(t * 0.85), 0.01 * Math.sin(t * 0.6));
@@ -1458,7 +1489,7 @@ function buildEndCard() {
     planes: ["kicker", "main", "detail accent bar"],
     accentLines: 4, particles: 20, stagger: 0.16,
     cameraMode: "orbit-wide", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with wide 0.60 rad orbit`,
-    entrance: 0.56, exit: 0.32, scale: (FULL ? 1.00 : 0.56) * PK, rise: 0.78,
+    entrance: 0.30, exit: 0.32, scale: (FULL ? 1.00 : 0.56) * PK, rise: 0.78,
     update(t, s, fade) {
       g.position.set(0.42 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.78 * (1 - s.e) + 0.012 * Math.sin(t * 1.7) - 0.03 * (1 - s.eo), -0.35 * (1 - s.er));
       g.rotation.set(0.34 * (1 - s.er), -0.44 * (1 - s.er) + 0.025 * Math.sin(t * 0.9), 0.018 * Math.sin(t * 0.65));
@@ -1554,9 +1585,17 @@ function placeCamera(t, mode) {
   camera.rotation.z += 0.006 * Math.sin(t * 0.8);
 }
 
+let currentAdj = null;   // adaptive placement for an inset card (face clear / safe area)
 function setTime(t) {
   const s = entranceState(t, built.entrance, built.exit);
   built.update(t, s, s.fade);
+  if (RESERVE > 0) group.scale.multiplyScalar(0.88);   // fit the shorter content area
+  group.scale.multiplyScalar(popScale(s));
+  if (currentAdj) {
+    group.position.x += currentAdj.dx;
+    group.position.y += currentAdj.dy;
+    group.scale.multiplyScalar(currentAdj.scale);
+  }
   placeCamera(t, built.cameraMode);
   backdropMat.uniforms.uTime.value = t;
   key.position.x = -3.2 + 0.55 * Math.sin(t * 0.55);
@@ -1582,10 +1621,127 @@ function readRaw(rgba) {
   gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
 }
 
+// render the current time; a full card with a reserved caption band clears the
+// whole buffer first and draws only the top W x H_V region
+function drawFrame() {
+  if (RESERVE > 0) {
+    renderer.setViewport(0, RESERVE, W, H_V);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  }
+  renderer.render(scene, camera);
+}
+
+const safeMargins = { top: Math.round(H * 0.08), bottom: Math.round(H * 0.08), side: Math.round(W * 0.06) };
+const captionBandTop = Math.round(H * CAPTION_BAND_FRAC);
+
+function boxOverlapArea(a, b) {
+  if (!a || !b) return 0;
+  const ox = Math.min(a[2], b[2]) - Math.max(a[0], b[0]);
+  const oy = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  return ox > 0 && oy > 0 ? ox * oy : 0;
+}
+
+// measure the foreground only (hide the opaque backdrop/vignette)
+function measureFg(t, adj) {
+  const savedAdj = currentAdj;
+  currentAdj = adj;
+  const bd = backdrop.visible, vg = vignette.visible;
+  backdrop.visible = false;
+  vignette.visible = false;
+  setTime(t);
+  drawFrame();
+  readRaw(raw);
+  backdrop.visible = bd;
+  vignette.visible = vg;
+  currentAdj = savedAdj;
+  let mnX = W, mxX = -1, mnY = H, mxY = -1, alphaPx = 0;
+  for (let y = 0; y < H; y += 1) {
+    const row = (H - 1 - y) * W * 4;
+    for (let x = 0; x < W; x += 1) {
+      if (raw[row + x * 4 + 3] > 8) {
+        alphaPx += 1;
+        if (x < mnX) mnX = x;
+        if (x > mxX) mxX = x;
+        if (y < mnY) mnY = y;
+        if (y > mxY) mxY = y;
+      }
+    }
+  }
+  return { bbox: alphaPx ? [mnX, mnY, mxX, mxY] : null, alphaPx };
+}
+
+// Adaptive inset placement: keep the whole panel clear of the face box and
+// inside the safe area above the caption band (shift first, then shrink).
+const peakIdx = Math.max(0, Math.min(frames - 1, Math.floor(frames / 2)));
+const peakT = peakIdx / FPS;
+let placement = null;
+if (LAYOUT === "inset") {
+  const pad = 28;
+  const face = FACE_BOX ? [FACE_BOX[0] - pad, FACE_BOX[1] - pad,
+    FACE_BOX[0] + FACE_BOX[2] + pad, FACE_BOX[1] + FACE_BOX[3] + pad] : null;
+  const lim = [safeMargins.side, safeMargins.top, W - safeMargins.side,
+    Math.min(H - safeMargins.bottom, captionBandTop - 10)];
+  const fits = (bb, f) => Boolean(bb && bb[0] >= lim[0] && bb[1] >= lim[1] && bb[2] <= lim[2]
+    && bb[3] <= lim[3] && (!f || boxOverlapArea(bb, f) === 0));
+  const base = measureFg(peakT, null);
+  let chosen = null;
+  let probes = 1;
+  if (fits(base.bbox, face)) {
+    chosen = { dx: 0, dy: 0, scale: 1, bbox: base.bbox };
+  } else if (base.bbox) {
+    const px = measureFg(peakT, { dx: 0.5, dy: 0, scale: 1 });
+    const py = measureFg(peakT, { dx: 0, dy: 0.5, scale: 1 });
+    probes += 2;
+    const kx = px.bbox ? Math.max(40, (px.bbox[0] - base.bbox[0]) / 0.5) : 220;
+    const ky = py.bbox ? Math.max(40, (base.bbox[3] - py.bbox[3]) / 0.5) : 220;
+    for (const sc of [1, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52]) {
+      if (chosen) break;
+      const m0 = sc === 1 ? base : measureFg(peakT, { dx: 0, dy: 0, scale: sc });
+      if (sc !== 1) probes += 1;
+      if (!m0.bbox) continue;
+      if (fits(m0.bbox, face)) {
+        chosen = { dx: 0, dy: 0, scale: sc, bbox: m0.bbox };
+        break;
+      }
+      if (!face) continue;
+      const shiftPx = [
+        { x: (face[2] - m0.bbox[0]) + 2, y: 0 },     // right of the face
+        { x: (face[0] - m0.bbox[2]) - 2, y: 0 },     // left of the face
+        { x: 0, y: (face[3] - m0.bbox[1]) + 2 },     // below the face
+        { x: 0, y: (face[1] - m0.bbox[3]) - 2 },     // above the face
+      ];
+      for (const sp of shiftPx) {
+        const dx = sp.x / kx;
+        const dy = -sp.y / ky;
+        const pred = [m0.bbox[0] + sp.x, m0.bbox[1] + sp.y, m0.bbox[2] + sp.x, m0.bbox[3] + sp.y];
+        if (!fits(pred, face)) continue;
+        const adj = { dx, dy, scale: sc };
+        const mv = measureFg(peakT, adj);
+        probes += 1;
+        if (fits(mv.bbox, face)) {
+          chosen = { ...adj, bbox: mv.bbox };
+          break;
+        }
+      }
+    }
+  }
+  if (!chosen) chosen = { dx: 0, dy: 0, scale: 0.52, bbox: base.bbox };
+  currentAdj = { dx: chosen.dx, dy: chosen.dy, scale: chosen.scale };
+  placement = {
+    face_box: FACE_BOX,
+    clear_of_face: Boolean(face && chosen.bbox && boxOverlapArea(chosen.bbox, face) === 0),
+    adjust: { dx: Math.round(chosen.dx * 1000) / 1000, dy: Math.round(chosen.dy * 1000) / 1000,
+              scale: chosen.scale },
+    fg_bbox: chosen.bbox, probes,
+  };
+}
+
 for (let i = 0; i < frames; i += 1) {
   const t = i / FPS;
   setTime(t);
-  renderer.render(scene, camera);
+  drawFrame();
   readRaw(raw);
   for (let y = 0; y < H; y += 1) {
     const src = (H - 1 - y) * W * 4;
@@ -1609,39 +1765,30 @@ for (let i = 0; i < frames; i += 1) {
 }
 const ms = Date.now() - started;
 
-// measure the foreground only (hide the opaque backdrop) at the peak frame:
-// gives the true content bbox for the safe-area and caption-band gates
-const peakIdx = Math.max(0, Math.min(frames - 1, Math.floor(frames / 2)));
-backdrop.visible = false;
-vignette.visible = false;
-setTime(peakIdx / FPS);
-renderer.render(scene, camera);
-readRaw(raw);
-let minX = W, maxX = -1, minY = H, maxY = -1, alphaPx = 0;
-for (let y = 0; y < H; y += 1) {
-  const row = (H - 1 - y) * W * 4;           // readPixels is bottom-up -> top-down y
-  for (let x = 0; x < W; x += 1) {
-    if (raw[row + x * 4 + 3] > 8) {
-      alphaPx += 1;
-      if (x < minX) minX = x; if (x > maxX) maxX = x;
-      if (y < minY) minY = y; if (y > maxY) maxY = y;
-    }
-  }
-}
-backdrop.visible = FULL;
-const safeMargins = { top: Math.round(H * 0.08), bottom: Math.round(H * 0.08), side: Math.round(W * 0.06) };
-const captionBandTop = Math.round(H * CAPTION_BAND_FRAC);
-const bbox = alphaPx ? [minX, minY, maxX, maxY] : null;
+// measure the foreground only at the peak frame (for safe-area/band gates) and
+// at the first frame (proof of the entrance pop: frame 1 is not full size)
+const peak = measureFg(peakT, currentAdj);
+const firstFg = measureFg(0, currentAdj);
+const bbox = peak.bbox;
+const alphaPx = peak.alphaPx;
 const visible = alphaPx >= Math.round(W * H * 0.01);
 const insideSafe = Boolean(bbox && bbox[0] >= safeMargins.side && bbox[2] <= W - safeMargins.side
   && bbox[1] >= safeMargins.top && bbox[3] <= H - safeMargins.bottom);
 const aboveCaptionBand = Boolean(bbox && bbox[3] <= captionBandTop);
+const firstFrame = {
+  t: 0, bbox: firstFg.bbox, alpha_px: firstFg.alphaPx,
+  coverage: Math.round((firstFg.alphaPx / (W * H)) * 10000) / 10000,
+  visible: firstFg.alphaPx >= Math.round(W * H * 0.004),
+  size_ratio: peak.alphaPx ? Math.round(Math.sqrt(firstFg.alphaPx / peak.alphaPx) * 1000) / 1000 : 0,
+  scale_from: POP_FROM,
+};
 
 const marker = {
-  scene: SCENE, layout: LAYOUT, opaque: FULL,
+  scene: SCENE, layout: LAYOUT, opaque: FULL && RESERVE === 0, reserve_bottom: RESERVE,
+  content_height: H_V,
   engine: "three.js", revision: THREE.REVISION,
   webgl: gl.getParameter(gl.VERSION), renderer: "webgl-raub + glfw-raub (invisible window)",
-  frames, fps: FPS, duration: DUR, width: W, height: H, alpha: !FULL,
+  frames, fps: FPS, duration: DUR, width: W, height: H, alpha: !FULL || RESERVE > 0,
   text: TEXT, kicker: KICKER, label: LABEL || undefined, a: A_TEXT, b: B_TEXT, icon: ICON,
   icon_set: ICON_SET || undefined, icon_name: ICON_NAME || undefined,
   icon_source: ICON_IMG ? ICON_SRC : "built-in-shapes",
@@ -1663,6 +1810,9 @@ const marker = {
     vignette: FULL ? "soft edge vignette over the finished frame" : "none outside the inset panel",
     accent_particles: built.particles || 0, accent_lines: built.accentLines || 0,
   },
+  placement: placement || undefined,
+  source_layout: built.source_layout || undefined,
+  first_frame: firstFrame,
   safe: {
     source: "foreground alpha at peak frame", bbox, alpha_px: alphaPx,
     coverage: Math.round((alphaPx / (W * H)) * 10000) / 10000,

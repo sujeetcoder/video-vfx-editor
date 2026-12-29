@@ -166,6 +166,30 @@ def _ts(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}.{c:02d}"
 
 
+# Approximate screen box (fractions of W,H) of each flat ASS card style; used
+# by the caption-overlap gate when a card fell back to the flat renderer.
+FLAT_BOX_FRAC = {
+    "lower-third": (0.06, 0.70, 0.64, 0.94),
+    "stat-callout": (0.26, 0.28, 0.74, 0.64),
+    "key-claim": (0.08, 0.34, 0.92, 0.72),
+    "source-card": (0.08, 0.36, 0.92, 0.72),
+    "end-card": (0.12, 0.20, 0.88, 0.74),
+    "phrase": (0.10, 0.32, 0.90, 0.70),
+}
+
+
+def flat_card_boxes(cards: list, width: int, height: int) -> list:
+    """Card boxes for the flat ASS cards, with their time windows."""
+    out = []
+    for card in cards:
+        fx = FLAT_BOX_FRAC.get(str(card.get("type")), (0.10, 0.30, 0.90, 0.72))
+        out.append({"type": card.get("type"), "start": round(float(card.get("start", 0)), 3),
+                    "end": round(float(card.get("end", 0)), 3), "source": "ass-estimate",
+                    "box": [int(fx[0] * width), int(fx[1] * height),
+                            int(fx[2] * width), int(fx[3] * height)]})
+    return out
+
+
 def cards_ass(cards: list, width: int, height: int, font: str) -> str:
     """One ASS file with every card. Backslashes are built from BS, never typed raw."""
     bs = chr(92)

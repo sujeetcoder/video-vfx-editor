@@ -312,6 +312,48 @@ What the tool now does on bad input or a bad day:
 - Corrupt `plan.json`/state JSON: exits 6 with `... is not valid JSON (line N)`
   and tells you to delete it and re-run the stage.
 
+## Optional features and switches
+
+Every finishing feature can be turned on or off, and set in three places:
+start-of-run intake questions, profile keys (`styles/profiles/*.json`) and
+`scripts/plan.py` flags. A disabled feature skips quietly and its gates record
+`skipped` instead of failing.
+
+| Feature | Intake answer | Profile key | plan.py flag |
+|---|---|---|---|
+| Captions | `lang=hi\|hinglish\|en\|none`, `caption_style=none` | `captions` (bool), `caption_preset` | `--no-captions`, `--lang` |
+| Colour grade | `grade=profile\|choose\|skip`, `grade_look=<look>` | `grade` (object or `false`), `colour_grade` | `--no-grade`, `--look` |
+| Music bed | `music=on\|soft\|off`, `music_db=-12\|-16\|-20` | `music` (bool), `music_db` | `--no-music`, `--music-db` |
+| Sound effects | `sfx=on\|off` | `sfx` (bool) | `--no-sfx` |
+| Motion graphics | `graphics=on\|off` | `graphics` (bool), `graphic_cards` | `--no-graphics` |
+
+Stage scripts also accept their own switches (`caption.py --no-captions`,
+`grade.py --no-grade --look <look>`, `audio.py --no-music --music-db <dB> --no-sfx`,
+sfx.py `--no-sfx`, `graphics.py --no-graphics`).
+
+Colour grade previews: with `grade=choose` run
+`python scripts/grade.py previews <video> --json`. That takes one frame of the main
+video and writes three preview images — `preview-warm-cinematic.jpg`,
+`preview-teal-orange.jpg` and `preview-cool-cinematic.jpg` — into
+`edit/work/grade_previews/` with full absolute paths in `previews.json`. Show the
+three paths to the user and set the chosen look with `grade_look=<look>` (or
+`plan.py --look <look>`); only that look is applied. The forge stage `gradelooks`
+runs this automatically before `grade`; a `--no-grade`/`grade=skip` run records the
+previews and grade gates as `skipped`.
+
+Sound design: each placement names its `sound` and `why`. Transitions pick by type
+(slide → swoosh, whip → whoosh, zoom → zoom, dissolve → swish, light-leak → chime),
+b-roll inserts get a whoosh in and a soft swoosh out, cards get their own pop/tick,
+and the impact hit lands only on the strongest line. The `sfx_variety` gate requires
+at least three sounds, no sound over 40% of placements, and no identical sound twice
+in a row. Captions and graphics normalise counts to Arabic digits (`do tarah ke` →
+`2 tarah ke`, `एक` → `1`, `१०` → `10`).
+
+Background follows the presenter: when chroma replaces the background and the
+camera stage moves the presenter per shot, `chroma.py` applies the same per-shot
+zoom/pan values to the background clip with 1.6x overscan, so no black edge appears.
+The `background_camera_follow` gate compares presenter and background shot values.
+
 ## Full paths in results
 
 Every file path the skill prints or writes is the **full absolute path on the

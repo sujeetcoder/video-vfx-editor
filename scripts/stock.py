@@ -35,6 +35,7 @@ _FAILURES: list = []     # source names that failed this run (network, key, limi
 _CALLS: dict = {}        # per-source request count in this run
 _MISSING_LOGGED: set = set()
 PER_SOURCE_CALLS = 8     # hard cap per source per run: no retry loops
+SEARCH_CACHE_TTL = 7 * 24 * 3600   # cached search answers stay fresh for 7 days
 _PROVIDER_OF = {"search_coverr": "coverr", "search_pexels": "pexels", "search_pixabay": "pixabay",
                 "search_nasa_videos": "nasa", "search_nasa": "nasa", "search_wikimedia_videos": "wikimedia",
                 "search_wikimedia": "wikimedia", "search_wikimedia_category": "wikimedia",
@@ -78,10 +79,20 @@ def _guarded(fn, *args):
             return []
     except Exception:  # noqa: BLE001 - a missing state file must not stop the search
         root = None
+    cached, fresh = _cache_lookup(label, args)
+    if fresh and cached is not None:
+        log(f"stock: {label} served from cache ({len(cached)} results)")
+        return cached
     _CALLS[label] = _CALLS.get(label, 0) + 1
     try:
-        return fn(*args)
+        got = fn(*args)
+        if got:
+            _cache_put(label, args, got)
+        return got
     except urllib.error.HTTPError as exc:
+        if cached:
+            log(f"stock: {label} failed ({exc.code}); using stale cache")
+            return cached
         _FAILURES.append(label)
         if exc.code in (401, 429):
             _PAUSED.add(label)
@@ -105,9 +116,52 @@ def _guarded(fn, *args):
             log(f"WARN stock: {label} failed (HTTP {exc.code}): skipped")
         return []
     except Exception as exc:  # noqa: BLE001 - network down must not stop the edit
+        if cached:
+            log(f"stock: {label} failed ({str(exc)[:80]}); using stale cache")
+            return cached
         _FAILURES.append(label)
         log(f"WARN stock: {label} failed: {str(exc)[:160]}")
         return []
+
+
+def _cache_path(root: Path | None = None) -> Path:
+    root = root or project_root()
+    return root / "edit" / "stock-state" / "search-cache.json"
+
+
+def _cache_key(label: str, args: tuple) -> str:
+    return f"{label}:{json.dumps(list(args), ensure_ascii=False, sort_keys=True, default=str)}"
+
+
+def _cache_lookup(label: str, args: tuple) -> tuple[list | None, bool]:
+    """(results, fresh): cached search results for this call, cache first."""
+    try:
+        path = _cache_path()
+        if not path.is_file():
+            return None, False
+        data = read_json(path, {}) or {}
+        entry = (data.get("entries") or {}).get(_cache_key(label, args))
+        if not entry or not isinstance(entry.get("data"), list):
+            return None, False
+        age = time.time() - float(entry.get("saved_at") or 0)
+        return entry["data"], age <= SEARCH_CACHE_TTL
+    except Exception:  # noqa: BLE001 - a broken cache is a cache miss
+        return None, False
+
+
+def _cache_put(label: str, args: tuple, results: list) -> None:
+    try:
+        path = _cache_path()
+        data = read_json(path, {"entries": {}}) or {"entries": {}}
+        data.setdefault("entries", {})[_cache_key(label, args)] = {
+            "saved_at": time.time(), "data": results}
+        # keep the cache small: drop entries older than 30 days
+        cutoff = time.time() - 30 * 24 * 3600
+        data["entries"] = {k: v for k, v in data["entries"].items()
+                           if float((v or {}).get("saved_at") or 0) >= cutoff}
+        write_json(path, data)
+    except Exception:  # noqa: BLE001 - caching must never break a search
+        pass
 
 
 def _load_repo_env() -> None:
@@ -180,16 +234,25 @@ def _get(url: str, timeout: int = 30, key: str | None = None) -> dict | list:
             # backend is busy): raise so the caller falls back or skips cleanly
             if isinstance(data, dict) and isinstance(data.get("error"), dict):
                 err = data["error"]
-                raise RuntimeError(f"{err.get('code') or 'api-error'}: {err.get('info') or 'error'}")
+                msg = f"{err.get('code') or 'api-error'}: {err.get('info') or 'error'}"
+                # MediaWiki answers 200 with a busy/rate error body: one retry with
+                # backoff, then raise so the caller falls back to cache or skips.
+                if attempt == 0:
+                    log(f"WARN stock: api busy ({msg[:80]}): one retry after backoff")
+                    time.sleep(2.0)
+                    continue
+                raise RuntimeError(msg)
             return data
+        except RuntimeError:
+            raise
         except urllib.error.HTTPError as exc:
-            if attempt == 0 and exc.code == 503:
-                time.sleep(1.5)
+            if attempt == 0 and exc.code in (502, 503, 504):
+                time.sleep(2.0)
                 continue
             raise
         except (urllib.error.URLError, TimeoutError, OSError):
             if attempt == 0:
-                time.sleep(1.0)
+                time.sleep(1.5)
                 continue
             raise
 

@@ -30,11 +30,41 @@ from _contract import InvalidInput, MissingCapability, add_common, log, stage  #
 from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_json,  # noqa: E402
                     record_stage, run_cmd, work_dir, write_json)
 
-KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh")
-LIBRARY_VERSION = 12    # bump when a recipe or the Kenney conversion changes: cached wavs rebuild
+KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh",
+         "tick", "zoom", "swish", "chime", "thud")
+LIBRARY_VERSION = 16    # bump when a recipe or the Kenney conversion changes: cached wavs rebuild
+# every effect needs some body: a very short click adds too little mean energy
+# under a loud voice to pass the 0.3 dB delivery-lift gate
+MIN_BODY_S = 0.22
 # converted Kenney wav peak (dBFS) by kind; the noisy sweeps sit lower so their
-# peak stays under the voice at the gain floor
-SFX_PEAK_DB = {"whoosh": -9.0, "swoosh": -9.0}
+# peak stays under the voice at the gain floor; pops sit higher so a short pop
+# adds at least 0.3 dB of mean energy under the voice
+SFX_PEAK_DB = {"whoosh": -9.0, "swoosh": -9.0, "swish": -9.0, "zoom": -8.0,
+               "pop": -4.0, "click": -4.0, "tick": -4.0, "thud": -4.0,
+               "chime": -5.0, "riser": -9.0, "impact": -4.0}
+# what each visual event earns: the sound matches the job of the moment
+TRANSITION_SFX = {"slide": "swoosh", "slide-right": "swoosh", "slide-up": "swoosh",
+                  "slide-down": "swoosh", "whip-left": "whoosh", "whip-right": "whoosh",
+                  "zoom": "zoom", "dissolve": "swish", "light-leak": "chime"}
+CARD_SFX = {"icon": "pop", "diagram": "tick", "source-card": "click",
+            "stat-card": "pop", "phrase": "swish", "end-card": "chime",
+            "lower-third": "tick", "stat-callout": "pop"}
+# when the same sound would repeat back to back, the next best sound with the
+# same purpose takes its place
+SOUND_FAMILY = {
+    "whoosh": ["whoosh", "swoosh", "swish"],
+    "swoosh": ["swoosh", "swish", "whoosh"],
+    "swish": ["swish", "swoosh", "whoosh"],
+    "zoom": ["zoom", "whoosh", "riser"],
+    "pop": ["pop", "tick", "thud"],
+    "tick": ["tick", "click", "pop"],
+    "click": ["click", "tick", "pop"],
+    "thud": ["thud", "pop", "tick"],
+    "chime": ["chime", "pop", "tick"],
+    "riser": ["riser", "zoom", "whoosh"],
+    "impact": ["impact", "thud"],
+}
+MIN_LIFT_DB = 0.30            # a delivered effect must add at least this much mean energy
 # type -> (seconds, lavfi source). Envelopes use afade, never volume expressions:
 # the expression form evaluates t before the first frame and logs NaN.
 LIBRARY = {
@@ -57,17 +87,41 @@ LIBRARY = {
                      "afade=t=out:st=0.58:d=0.17,aecho=0.7:0.45:16:0.16,"
                      "acompressor=threshold=0.25:ratio=6:attack=2:release=100:makeup=2.0,"
                      "alimiter=limit=0.70:level=false"),
-    # a tiny bright marker under a word
-    "click": (0.05, "aevalsrc=exprs='0.70*sin(2*PI*2800*t)*exp(-85*t)':d=0.05:s=48000"),
+    # a bright marker under a word, with enough decay tail for real mean lift
+    "click": (0.24, "aevalsrc=exprs='0.65*sin(2*PI*2300*t)*exp(-13*t)':d=0.24:s=48000,"
+                    "afade=t=out:st=0.20:d=0.04,alimiter=limit=0.65:level=false"),
     # mouth pop: brighter falling pluck with a fuller body (crest ~7 dB) so its
     # mean level is audible once its peak is trimmed under the voice
-    "pop": (0.19, "aevalsrc=exprs='0.60*sin(2*PI*(760-2600*t)*t)*exp(-5.5*t)':d=0.19:s=48000,"
-                   "afade=t=out:st=0.16:d=0.03,alimiter=limit=0.65:level=false"),
+    "pop": (0.28, "aevalsrc=exprs='0.60*sin(2*PI*(760-2200*t)*t)*exp(-4.5*t)':d=0.28:s=48000,"
+                   "afade=t=out:st=0.24:d=0.04,alimiter=limit=0.65:level=false"),
     # brighter, shorter air for picture transitions / cards
     "swoosh": (0.36, "anoisesrc=color=white:duration=0.36:amplitude=0.98,"
                      "highpass=f=900,lowpass=f=10000,"
                      "afade=t=in:st=0:d=0.05:curve=tri,afade=t=out:st=0:d=0.36:curve=tri,"
                      "aecho=0.7:0.35:10:0.13,volume=2.0"),
+    # short bright tick for diagram / lower-third cards, with a real tail
+    "tick": (0.24, "aevalsrc=exprs='0.62*sin(2*PI*1750*t)*exp(-11*t)':d=0.24:s=48000,"
+                   "afade=t=out:st=0.20:d=0.04,alimiter=limit=0.65:level=false"),
+    # rising sweep for zoom transitions
+    "zoom": (0.42, "aevalsrc=exprs='0.55*sin(2*PI*(160+1500*t)*t)*exp(-3.2*t)"
+                   "+0.25*sin(2*PI*(300+900*t)*t)':d=0.42:s=48000,"
+                   "afade=t=in:st=0:d=0.03,afade=t=out:st=0.30:d=0.12,alimiter=limit=0.55:level=false"),
+    # soft airy swish for dissolves and b-roll exits
+    "swish": (0.34, "anoisesrc=color=pink:duration=0.34:amplitude=1.0,"
+                    "highpass=f=600,lowpass=f=6500,"
+                    "afade=t=in:st=0:d=0.09:curve=tri,afade=t=out:st=0.08:d=0.26:curve=tri,"
+                    "volume=2.4,alimiter=limit=0.20:level=false"),
+    # soft two-tone bell for closing cards / light leaks: short with a full body
+    # so its mean energy is audible under a loud voice
+    "chime": (0.38, "aevalsrc=exprs='0.42*sin(2*PI*1320*t)*exp(-2.3*t)"
+                    "+0.32*sin(2*PI*880*t)*exp(-1.9*t)':d=0.38:s=48000,"
+                    "afade=t=in:st=0:d=0.01,afade=t=out:st=0.28:d=0.10,"
+                    "acompressor=threshold=0.25:ratio=4:attack=2:release=80:makeup=1.4,"
+                    "alimiter=limit=0.60:level=false"),
+    # low soft thud, the quieter twin of an impact
+    "thud": (0.24, "aevalsrc=exprs='0.60*sin(2*PI*95*t)*exp(-9*t)"
+                   "+0.22*sin(2*PI*190*t)*exp(-16*t)':d=0.24:s=48000,"
+                   "afade=t=out:st=0.14:d=0.10,alimiter=limit=0.55:level=false"),
 }
 
 # --- placement policy -------------------------------------------------------
@@ -147,13 +201,20 @@ def ensure_library(work: Path, dry_run: bool = False, root: Path | None = None) 
             if pick:
                 try:
                     from kenney import build_wav  # noqa: E402 - local helper
-                    cap = 0.40 if kind == "impact" else min(0.5, float(LIBRARY[kind][0]))
+                    cap = 0.40 if kind == "impact" else min(0.8, float(LIBRARY[kind][0]))
                     if build_wav(pick, p, max_s=cap, peak_db=SFX_PEAK_DB.get(kind)):
-                        made = True
-                        sources[kind] = {"source": pick["source"], "pack": pick["pack"],
-                                         "file": pick["file"], "license": pick["license"],
-                                         "page": pick.get("page"), "synth": False}
-                        log(f"sfx: {kind} from Kenney {pick['pack']}/{pick['file']} (CC0)")
+                        import wave as _wave
+                        with _wave.open(str(p), "rb") as _wf:
+                            dur_s = _wf.getnframes() / float(_wf.getframerate() or 1)
+                        if dur_s >= MIN_BODY_S:
+                            made = True
+                            sources[kind] = {"source": pick["source"], "pack": pick["pack"],
+                                             "file": pick["file"], "license": pick["license"],
+                                             "page": pick.get("page"), "synth": False}
+                            log(f"sfx: {kind} from Kenney {pick['pack']}/{pick['file']} (CC0)")
+                        else:
+                            log(f"sfx: Kenney {kind} is {dur_s:.2f}s (under {MIN_BODY_S}s body), "
+                                f"synth recipe used")
                 except Exception as exc:  # noqa: BLE001 - fall back to the synth
                     log(f"WARN sfx: Kenney {kind} failed ({str(exc)[:100]}), synth used")
             if not made:
@@ -288,9 +349,43 @@ def on_voice(t: float, words: list) -> dict | None:
     return None
 
 
+def assign_sounds(items: list) -> list:
+    """Give each placement the best sound for its job, never twice in a row."""
+    prev = None
+    for c in sorted(items, key=lambda x: float(x.get("time") or 0.0)):
+        base = str(c.get("type") or "whoosh")
+        pool = SOUND_FAMILY.get(base, [base])
+        pick = next((k for k in pool if k != prev), base)
+        c["type"] = pick
+        c["sound"] = pick
+        prev = pick
+    return items
+
+
+def variety(placements: list) -> dict:
+    """Variety gate numbers: distinct sounds, top share, back-to-back repeats."""
+    rows = sorted(placements or [], key=lambda p: float(p.get("time") or 0.0))
+    counts: dict = {}
+    for p in rows:
+        name = str(p.get("sound") or p.get("type") or "?")
+        counts[name] = counts.get(name, 0) + 1
+    n = len(rows)
+    names = [str(p.get("sound") or p.get("type") or "?") for p in rows]
+    consecutive = [i for i in range(1, n) if names[i] == names[i - 1]]
+    top = max(counts.values()) if counts else 0
+    share = round(top / n, 3) if n else 0.0
+    need = min(3, n)
+    ok = n > 0 and len(counts) >= need and share <= 0.40 and not consecutive
+    return {"count": n, "distinct": len(counts), "counts": counts,
+            "max_share": share, "max_share_limit": 0.40,
+            "consecutive_repeats": len(consecutive),
+            "consecutive_at": [round(float(rows[i].get("time") or 0.0), 2) for i in consecutive],
+            "sequence": names, "ok": ok}
+
+
 def place_plan(duration: float, words: list, cuts: list, motion: list,
                levels: list | None = None, segments: list | None = None,
-               cards: list | None = None) -> list:
+               cards: list | None = None, inserts: list | None = None) -> list:
     """Decide every placement. Pure: same input, same output, so it can be reviewed."""
     cands = []
     for cut in cuts or []:
@@ -300,9 +395,11 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         # transitions.build_graph writes out_time as the midpoint of a used
         # transition and as the join time of a hard cut: both are the beat.
         if cut.get("used"):
+            tr_type = str(cut.get("type") or "")
+            sfx_name = TRANSITION_SFX.get(tr_type, "whoosh")
             cands.append({"time": beat_time(t), "beat_time": t, "beat": "transition_midpoint",
-                          "type": "whoosh", "prio": 100,
-                          "reason": f"transition whoosh for {cut.get('type')} at cut {cut.get('index')}"})
+                          "type": sfx_name, "prio": 100,
+                          "reason": f"{sfx_name} matches the {tr_type or 'cut'} transition at cut {cut.get('index')}"})
         elif float(cut.get("pause") or 0) >= CUT_PAUSE:
             # a whoosh on every breath trim is the classic amateur tell: only
             # cuts that also end a phrase get one
@@ -355,13 +452,28 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
             cands.append({"time": beat_time(at), "beat_time": at, "beat": "word",
                           "type": "pop", "prio": 60,
                           "reason": f"emphasis: '{loud.get('w')}' is the loudest word in its sentence"})
-    # a pop lands as each motion card appears
+    # a pop or tick lands as each motion card appears; the card type picks it
     for card in cards or []:
         at = float(card.get("start") or 0)
         if 0.4 < at < duration - 0.3:
+            ctype = str(card.get("type") or "motion")
+            sfx_name = CARD_SFX.get(ctype, "pop")
             cands.append({"time": beat_time(at), "beat_time": at, "beat": "card_entrance",
-                          "type": "pop", "prio": 85,
-                          "reason": f"pop on the {card.get('type') or 'motion'} card"})
+                          "type": sfx_name, "prio": 85,
+                          "reason": f"{sfx_name} on the {ctype} card entrance"})
+    # b-roll inset: a whoosh as it enters, a soft swish as it leaves
+    for i, ins in enumerate(inserts or [], 1):
+        a = float(ins.get("start", ins.get("in", ins.get("at", 0))) or 0)
+        b = float(ins.get("end", ins.get("out", 0)) or 0)
+        if 0.4 < a < duration - 0.3:
+            cands.append({"time": beat_time(a), "beat_time": a, "beat": "broll_in",
+                          "type": "whoosh", "prio": 78,
+                          "reason": f"whoosh as b-roll inset {i} enters at {a:.2f}s"})
+        if b > 0 and 0.4 < b - 0.05 < duration - 0.3:
+            ex = beat_time(b - 0.05)
+            cands.append({"time": ex, "beat_time": b - 0.05, "beat": "broll_out",
+                          "type": "swoosh", "prio": 58,
+                          "reason": f"soft swoosh as b-roll inset {i} leaves at {b:.2f}s"})
     # A frame-difference peak is a visual cue only when it sits on a cut. An
     # unanchored motion whoosh has no beat to hit and is dropped.
     cut_times = [float(c.get("out_time", c.get("time", 0)) or 0) for c in (cuts or [])]
@@ -415,6 +527,7 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         kept.sort(key=lambda c: (-c["prio"], c["time"]))
         kept = kept[:cap]
     kept.sort(key=lambda c: c["time"])
+    assign_sounds(kept)
 
     out = []
     for c in kept:
@@ -432,9 +545,10 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         out.append({"time": round(c["time"], 3), "beat_time": round(float(bt), 6),
                     "beat": c.get("beat", "cut"),
                     "offset_ms": round((float(c["time"]) - float(bt)) * 1000.0, 1),
-                    "type": c["type"], "gain_db": round(gain, 1),
+                    "type": c["type"], "sound": c.get("sound", c["type"]),
+                    "gain_db": round(gain, 1),
                     "baseline_db": baseline, "raise_db": round(gain - baseline, 1),
-                    "overlaps_voice": bool(w), "reason": reason})
+                    "overlaps_voice": bool(w), "reason": reason, "why": reason})
     return out
 
 
@@ -681,6 +795,7 @@ def main(argv=None) -> int:
     parser.add_argument("--type", default=None, choices=KINDS)
     parser.add_argument("--gain", type=float, default=-18.0)
     parser.add_argument("--synth", action="store_true", help="force the FFmpeg synth (no earshot)")
+    parser.add_argument("--no-sfx", action="store_true", help="skip the sound effects for this run")
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
     root = project_root(args.project)
@@ -755,6 +870,17 @@ def main(argv=None) -> int:
             levels = [] if args.dry_run else word_levels(path, words, work)
             peaks = [] if args.dry_run else motion_peaks(path)
             plan = read_json((state.get("artifacts") or {}).get("plan"), {}) or {}
+            if args.no_sfx or (plan.get("audio") or {}).get("sfx_enabled") is False:
+                skip_path = work / "sfx-plan.json"
+                if not args.dry_run:
+                    write_json(skip_path, {"schema": 1, "skipped": True,
+                                           "reason": "sfx off (user/profile choice)",
+                                           "placements": [], "audibility": [], "silence": []})
+                    record_stage(root, state, "sfx", skip_path, skipped=True, count=0)
+                run.add_check("sfx_variety", "pass", "skipped", "sfx off (user/profile choice)")
+                run.ok(output=str(skip_path), artifacts=[str(skip_path)],
+                       next_cmd=f'python scripts/audio.py "{path}" --no-sfx --json')
+                return 0
             # the cards the graphics stage will show: a pop lands on each one
             cards = []
             try:
@@ -763,10 +889,31 @@ def main(argv=None) -> int:
                 cards = build_cards(transcript, duration, kinds=kinds or None)
             except Exception as exc:  # noqa: BLE001 - cards are an optional accent
                 log(f"WARN sfx: card plan not built: {exc}")
+            inserts = []
+            try:
+                bstage = (state.get("stages") or {}).get("broll") or {}
+                bman = bstage.get("manifest")
+                if not bman and (state.get("artifacts") or {}).get("broll"):
+                    cand = Path((state.get("artifacts") or {})["broll"]).with_name("broll.json")
+                    bman = str(cand) if cand.is_file() else None
+                if bman and Path(bman).is_file():
+                    inserts = read_json(Path(bman), {}).get("inserts") or []
+                if not inserts:
+                    # sfx runs before broll: use the same pure insert-slot planner
+                    import broll as _broll  # noqa: E402 - local helper
+                    bcount = int((plan.get("broll") or {}).get("count") or 0)
+                    if bcount > 0:
+                        slots, _skipped = _broll.plan_inserts(
+                            transcript.get("segments") or [], plan, duration, bcount)
+                        inserts = [{"start": s.get("start"), "end": s.get("end")}
+                                   for s in slots if s.get("start") is not None]
+            except Exception as exc:  # noqa: BLE001 - inserts are an optional accent
+                log(f"WARN sfx: b-roll inserts unreadable: {str(exc)[:120]}")
             placements = place_plan(duration, words, info.get("cuts") or [], peaks, levels,
-                                    segments=segments, cards=cards)
+                                    segments=segments, cards=cards, inserts=inserts)
             # the mix reads these wavs; a plan without them is a silent plan
             lib = {} if args.dry_run else ensure_library(work, root=root)
+            src_map = {} if args.dry_run else library_sources(work)
 
             # profile: a beat of silence before the most important line, then a low hit
             silence = []
@@ -838,14 +985,20 @@ def main(argv=None) -> int:
                             p["gain_db"] = round(max(-24.0, min(12.0, max(gain, floor))), 1)
                 aud = audibility(placements, lib, voice_wav, ref, offset)
             placements.sort(key=lambda p: p["time"])
+            assign_sounds(placements)
             for p in placements:
                 p["raise_db"] = round(float(p["gain_db"]) - float(p.get("baseline_db") or BASELINE_DB), 1)
                 if "beat_time" in p:
                     p["offset_ms"] = round((float(p["time"]) - float(p["beat_time"])) * 1000.0, 1)
+                p.setdefault("sound", p["type"])
+                p.setdefault("why", p.get("reason"))
+                p["library"] = src_map.get(p["type"])
+            var = variety(placements)
             out_path = work / "sfx-plan.json"
             if not args.dry_run:
                 write_json(out_path, {"schema": 1, "duration": round(duration, 3),
                                       "min_gap": MIN_GAP, "density": stat,
+                                      "variety": var,
                                       "baseline": {"base": BASELINE_DB, "loud": BASE_GAIN_DB},
                                       "motion_peaks": peaks, "placements": placements,
                                       "audibility": aud, "voice_ref_db": ref,
@@ -857,6 +1010,11 @@ def main(argv=None) -> int:
                     f"# Sound design — {stat['count']} effects over {duration:.1f}s "
                     f"({stat['per_minute']}/min)\n\n" + plan_table(placements) + "\n",
                     encoding="utf-8", newline="\n")
+            run.add_check("sfx_variety", "pass" if var["ok"] else "fail",
+                          {"distinct": var["distinct"], "max_share": var["max_share"],
+                           "consecutive_repeats": var["consecutive_repeats"],
+                           "counts": var["counts"], "sequence": var["sequence"]},
+                          f">= {min(3, var['count'])} sounds, top share <= 40%, no two in a row identical")
             run.add_check("sfx_density", "pass" if stat["ok"] else "warn",
                           stat["count"], f">= {stat['min_required']} (1 per {MIN_PER_SECONDS:.0f}s)")
             run.add_check("sfx_library", "fail" if missing else "pass",
@@ -893,7 +1051,7 @@ def main(argv=None) -> int:
             if silence:
                 run.add_check("silence_planned", "pass", len(silence), "silence before the key line")
             run.ok(output=str(out_path), artifacts=[str(out_path)],
-                   next_cmd=f'python scripts/audio.py "{path}" --json')
+                   next_cmd=f'python scripts/audio.py "{path}" --no-sfx --json')
             if not args.json:
                 print(plan_table(placements))
                 print(f"\n{stat['count']} effects, {stat['per_minute']}/min, "

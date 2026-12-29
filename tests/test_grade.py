@@ -69,6 +69,45 @@ def test_lut_file_is_optional_and_used_when_present(tmp_path):
     assert "lut3d" not in grade.look_chain(missing)
 
 
+def _solid_clip(tmp_path, name, hex_color):
+    import subprocess
+    out = tmp_path / name
+    subprocess.run([grade.ffmpeg_bin(), "-y", "-v", "error", "-f", "lavfi", "-i",
+                    f"color=c={hex_color}:s=320x180:d=0.6:r=10", "-pix_fmt", "yuv420p", str(out)],
+                   check=True, capture_output=True)
+    return out
+
+
+def test_luma_compensation_matches_bright_and_dark_frames(tmp_path):
+    spec = grade.grade_spec({"grade": {"look": "warm-cinematic", "strength": 0.65,
+                                       "white_balance": 0.22, "vibrance": 0.25,
+                                       "grain": 0.06, "vignette": 0.22}})
+    chain = grade.look_chain(spec)
+    times = [0.1, 0.3, 0.5]
+    for name, col in (("bright.mp4", "0xC8B49A"), ("dark.mp4", "0x3A2E26")):
+        clip = _solid_clip(tmp_path, name, col)
+        src = grade._probe_mean_luma(clip, times, "")
+        look = grade._probe_mean_luma(clip, times, chain)
+        comp = grade.match_luma(clip, times, chain, src, look, 0.65)
+        assert comp["mode"] == "luma-match" and comp["brightness"] != 0.0
+        after = grade._probe_mean_luma(clip, times, grade.look_chain(spec, brightness=comp["brightness"]))
+        assert abs(after - src) <= grade.LUMA_TOLERANCE
+        # strength scales the correction: half strength lands near the look again
+        half = grade.match_luma(clip, times, chain, src, look, 0.5)
+        assert abs(half["brightness"]) < abs(comp["brightness"])
+
+
+def test_grade_gate_rejects_luma_shift_above_tolerance():
+    spec = grade.grade_spec({"grade": {"look": "warm-cinematic", "strength": 0.65}})
+    chain = grade.look_chain(spec)
+    moved = _measured({"saturation_delta": 0.08, "luma_delta": -9.4, "rgb_delta": [3.0, -12.0, -27.0]})
+    ok, reasons = grade.grade_pass(spec, moved, chain)
+    assert not ok and "luma" in reasons[0]
+    matched = _measured({"saturation_delta": 0.08, "luma_delta": -0.4, "rgb_delta": [3.0, -12.0, -27.0]})
+    ok2, _ = grade.grade_pass(spec, matched, chain)
+    assert ok2
+
+
 def test_tutorial_profile_selects_a_grade_and_music():
     tut = _profile.load_profile("tutorial")
     plan = _profile.apply_profile({"audio": {}}, tut)

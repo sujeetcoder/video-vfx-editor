@@ -152,23 +152,11 @@ fallback ranking. This measures clip strength, **not virality** — say so.
 `--mask-res 540 --every 2`. FFmpeg: `h264_nvenc` / `h264_videotoolbox` only when
 probed present, else `libx264`. earshot is CPU-only by design.
 
-ASR model: **`large-v3` is the default** (3 GB; `ensure.py --models` fetches it,
-`--model medium` is the 1.5 GB fast opt-in). On the Hindi talking-head reference
-clip it read 21 of the 30 checked words correctly where `medium` at temperature 0
-read 12, measured with the same audio and scoring — see `references/asr.md`.
-`VFE_WHISPER_MODEL` overrides it. The transcript cache is keyed by audio,
-language, model, decoder profile **and glossary**, so changing any of them
-re-transcribes instead of reusing the old words.
+ASR model: **`large-v3` is the default** (3 GB; `ensure.py --models` fetches it, `--model
+medium` is opt-in); `VFE_WHISPER_MODEL` overrides it. Cache key: audio, language, model,
+decoder profile, glossary.
 
-**Speech reaches the model prepared.** The wav is cut to 16 kHz mono, rumble under
-80 Hz is removed and the level is normalised (`highpass=f=80,loudnorm`); the
-model's voice activity detector keeps only speech. The decoder uses beam search
-with a temperature fallback ladder (`--profile tuned`), never streaming. A Hindi
-prompt with the wanted punctuation, the project glossary and the speaker's own
-topic words from a first pass all go into `initial_prompt`. Words under 0.60
-confidence are flagged in `words.json` (`low`, `low_confidence`). `edit/glossary.txt`
-holds project terms, one per line, as `term` or `wrong => right`; terms bias the
-decoder and a word one letter away from a term is repaired after ASR.
+**Speech reaches the model prepared.** The wav is cut to 16 kHz mono, rumble under 80 Hz is removed and normalised (`highpass=f=80,loudnorm`); voice activity keeps only speech. The decoder uses beam search with a temperature fallback ladder (`--profile tuned`), never streaming. A Hindi prompt with punctuation, glossary and topic words from a first pass goes into `initial_prompt`. Words under 0.60 confidence are flagged in `words.json` (`low`, `low_confidence`). `edit/glossary.txt` holds project terms as `term` or `wrong => right`, biased in the decoder and repaired at one-letter distance after ASR.
 
 ## 7. Gates — nothing is done until these pass
 
@@ -384,6 +372,10 @@ python install/update.py --apply --agent all --global --json   # and re-link age
   while `--apply` always fetches the real head.
 - After updating, restart the agent session — instructions load at startup — and
   quote `doctor`'s FAIL/WARN list rather than claiming the update "worked".
+
+## 13b. Optional features (intake, profile key, or flag)
+
+Captions `lang=hi|hinglish|en|none` `--no-captions`; grade `grade=profile|choose|skip` `grade_look` `--no-grade --look` (`choose` runs `grade.py previews`: 3 looks on one frame); music `music=on|soft|off` `music_db` `--no-music --music-db`; sfx `sfx=on|off` `--no-sfx`; graphics `graphics=on|off` `--no-graphics`. Disabled features skip with gates recorded `skipped`; numbers show as digits (2 tarah, 1 baat); SFX match the event and never repeat twice in a row; replaced backgrounds follow the presenter camera.
 
 ## 14. House rules
 

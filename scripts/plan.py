@@ -131,7 +131,11 @@ def build_plan(probe: dict, answers: dict, playbook: str, caps: dict, device: st
         raise InvalidInput(f"unknown playbook '{playbook}'", fix=f"choose from {sorted(PLAYBOOKS)}")
     aspect = answers.get("aspect") or pb["aspect"]
     width, height = ASPECT_SIZE.get(aspect, ASPECT_SIZE[pb["aspect"]])
-    lang = answers.get("lang", "hi")
+    lang = str(answers.get("lang", "hi") or "hi")
+    captions_off = lang.strip().lower() in ("none", "off", "no") \
+        or str(answers.get("captions", "")).strip().lower() in ("off", "none", "no", "false", "0")
+    if captions_off:
+        lang = "none"
     duration = float(probe.get("duration") or 0)
     target_dur = min(duration, float(pb["max_duration"])) if duration else float(pb["max_duration"])
     effects = answers.get("effects", "auto")
@@ -184,8 +188,12 @@ def build_plan(probe: dict, answers: dict, playbook: str, caps: dict, device: st
             "dehum": True,
             "highpass": 80,
             "music_bed": answers.get("audio") == "music-bed",
+            "music_enabled": answers.get("audio") == "music-bed",
+            "sfx_enabled": True,
             "duck_db": 1.5,
         },
+        "grade": {"enabled": True, "look": "warm-cinematic", "mode": "warm-cinematic", "strength": 1.0},
+        "graphics": {"enabled": True},
         "cut": {
             "enabled": True,
             "remove_silence": answers.get("energy", "tight") == "tight",
@@ -217,6 +225,68 @@ def build_plan(probe: dict, answers: dict, playbook: str, caps: dict, device: st
         } if answers.get("job") == "clip" else None,
     }
     return plan
+
+
+def apply_option_overrides(plan: dict, answers: dict) -> dict:
+    """Explicit answers/flags override the profile: on/off for every feature."""
+    out = json.loads(json.dumps(plan))
+    off_words = ("off", "no", "false", "0", "none", "skip", "disabled")
+
+    def is_off(value) -> bool:
+        return str(value).strip().lower() in off_words
+
+    def is_on(value) -> bool:
+        return str(value).strip().lower() in ("on", "yes", "true", "1", "profile", "choose")
+
+    cap = out.setdefault("captions", {})
+    if "captions" in answers and is_off(answers["captions"]):
+        cap["enabled"], cap["lang"] = False, "none"
+    elif "captions" in answers and is_on(answers["captions"]):
+        cap["enabled"] = True
+        if cap.get("lang") in (None, "none"):
+            cap["lang"] = str(answers.get("caption_lang") or "hi")
+    lang = str(answers.get("lang") or "").strip().lower()
+    if lang in ("hi", "hinglish", "en"):
+        cap["lang"], cap["enabled"] = lang, True
+    elif lang in ("none", "off", "no"):
+        cap["lang"], cap["enabled"] = "none", False
+
+    grade = out.setdefault("grade", {"enabled": True, "look": "warm-cinematic",
+                                       "mode": "warm-cinematic", "strength": 1.0})
+    gv = str(answers.get("grade") or "").strip().lower()
+    if gv in ("skip", "off", "no", "false", "0", "none"):
+        grade["enabled"] = False
+        grade["look"] = grade["mode"] = "none"
+    elif gv in ("on", "yes", "true", "1", "profile", "choose", "pick"):
+        grade["enabled"] = True
+        if grade.get("look") in (None, "none"):
+            grade["look"] = grade["mode"] = "warm-cinematic"
+    look = str(answers.get("grade_look") or answers.get("look") or "").strip().lower()
+    if look in ("off", "skip", "none"):
+        grade["enabled"] = False
+        grade["look"] = grade["mode"] = "none"
+    elif look and look != "auto":
+        grade["enabled"] = True
+        grade["look"] = grade["mode"] = look
+
+    audio = out.setdefault("audio", {})
+    if "music" in answers:
+        audio["music_enabled"] = not is_off(answers["music"])
+    mv = str(answers.get("music") or "").strip().lower()
+    if mv == "soft":
+        audio["music_enabled"] = True
+        answers = {**answers, "music_db": answers.get("music_db", -16)}
+    if answers.get("music_db") not in (None, ""):
+        try:
+            audio["music_db"] = float(answers["music_db"])
+        except (TypeError, ValueError):
+            pass
+    if "sfx" in answers:
+        audio["sfx_enabled"] = not is_off(answers["sfx"])
+    gfx = out.setdefault("graphics", {})
+    if "graphics" in answers:
+        gfx["enabled"] = not is_off(answers["graphics"])
+    return out
 
 
 def load_assets(root) -> dict:
@@ -252,6 +322,14 @@ def main(argv=None) -> int:
                         help="video kind for --profile auto (default: from the playbook)")
     parser.add_argument("--topic", default=None, help="topic words for --profile auto")
     parser.add_argument("--set", action="append", default=[])
+    parser.add_argument("--no-captions", action="store_true", help="render no captions")
+    parser.add_argument("--lang", default=None, choices=["hi", "hinglish", "en", "none"])
+    parser.add_argument("--no-grade", action="store_true", help="skip colour grading")
+    parser.add_argument("--look", default=None, help="grade look to apply (or 'none')")
+    parser.add_argument("--no-music", action="store_true", help="no music bed")
+    parser.add_argument("--music-db", default=None, help="music bed level in dB (e.g. -12)")
+    parser.add_argument("--no-sfx", action="store_true", help="no sound effects")
+    parser.add_argument("--no-graphics", action="store_true", help="no motion graphics cards")
     args = parser.parse_args(argv)
     root = project_root(args.project)
     state = ensure_edit(root)
@@ -284,6 +362,22 @@ def main(argv=None) -> int:
                 answers[k] = v
         if args.job:
             answers["job"] = args.job
+        if args.no_captions:
+            answers["captions"] = "off"
+        if args.lang:
+            answers["lang"] = args.lang
+        if args.no_grade:
+            answers["grade"] = "off"
+        if args.look:
+            answers["grade_look"] = args.look
+        if args.no_music:
+            answers["music"] = "off"
+        if args.music_db is not None:
+            answers["music_db"] = args.music_db
+        if args.no_sfx:
+            answers["sfx"] = "off"
+        if args.no_graphics:
+            answers["graphics"] = "off"
         answers.setdefault("job", state.get("job", "edit"))
         answers.setdefault("lang", state.get("params", {}).get("lang", "hi"))
         answers.setdefault("energy", "tight")
@@ -314,6 +408,7 @@ def main(argv=None) -> int:
                            f"auto: kind '{kind}', topic '{topic}' -> learned profile '{profile_name}'")
         log(f"profile choice: {profile_why}")
         plan = apply_profile(plan, load_profile(profile_name))
+        plan = apply_option_overrides(plan, answers)
         log(f"profile {profile_name}: {plan['cut']['rhythm']} cuts/10s, shot "
             f"{plan['cut']['target_shot_len']}, captions {plan['captions']['style']}, "
             f"grade {plan['grade']['mode']}")

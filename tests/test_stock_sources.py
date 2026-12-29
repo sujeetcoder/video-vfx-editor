@@ -56,12 +56,12 @@ def test_generator_uses_python_only_and_handles_bad_path(tmp_path):
 
 def test_profile_music_switch():
     tut = _profile.load_profile("tutorial")
-    assert tut["music"] is True and float(tut["music_db"]) == -20.0
+    assert tut["music"] is True and float(tut["music_db"]) == -12.0
     aw = _profile.load_profile("awareness")
     assert aw.get("music") is False          # old profile: music defaults off
     plan = _profile.apply_profile({"audio": {}}, tut)
     assert plan["audio"]["music_enabled"] is True
-    assert plan["audio"]["music_db"] == -20.0
+    assert plan["audio"]["music_db"] == -12.0
     plan2 = _profile.apply_profile({"audio": {}}, aw)
     assert plan2["audio"]["music_enabled"] is False
 
@@ -92,9 +92,10 @@ def test_music_gate_passes_and_fails(tmp_path):
             "bed_info": {"seam": {"seam_jump_db": -54.2}, "loop_s": 8.0},
             "voice_rms_db": -18.0, "bed_speech_unducked_db": -38.0,
             "bed_speech_ducked_db": -41.0, "bed_pause_db": -38.5,
-            "bed_vs_voice_db": -23.0, "duck_depth_db": 3.0, "quiet_gain_db": 0.8,
+            "bed_vs_voice_db": -23.0, "duck_depth_db": 3.0, "quiet_gain_db": 0.02,
+            "bed_line_gain_db": 1.4, "bed_line_lines_above": 5,
             "checks": {"exists": True, "long_enough": True, "seamless": True, "under_voice": True,
-                       "audible_bed_level": True, "audible_in_mix": True, "ducked": True},
+                       "audible_in_mix": True, "ducked": True},
             "ok": True, "settings": {"music_db": -20.0, "bed_gain_db": -2.0, "music_enabled": True}}
     gate = music_gates(_state(tmp_path, good))[0]
     assert gate["status"] == "pass" and gate["value"]["duck_depth_db"] == 3.0
@@ -118,3 +119,41 @@ def test_music_gate_passes_and_fails(tmp_path):
                checks={**good["checks"], "ducked": False})
     gate_bad = music_gates(_state(tmp_path, bad))[0]
     assert gate_bad["status"] == "fail"
+
+    # bed not shown in the mix (a muted bed): fail even when duck depth is fine
+    muted = dict(good, ok=False, checks={**good["checks"], "audible_in_mix": False})
+    gate_muted = music_gates(_state(tmp_path, muted))[0]
+    assert gate_muted["status"] == "fail"
+
+
+def test_music_partial_line_gate_passes_real_bed_and_fails_muted_bed():
+    """Dense speech has no pause: the bed is proven by its own lines in the mix."""
+    import numpy as np
+    import audio
+
+    sr = 24000
+    t = np.arange(int(sr * 4.0)) / sr
+    partials = [65.375, 98.125, 130.75, 164.75, 196.25, 261.5, 392.5]
+    # speech-like voice: low tones plus a broadband noise floor (real speech has one;
+    # the bed lines are measured above that floor)
+    rng = np.random.default_rng(7)
+    voice = (0.14 * np.sin(2 * np.pi * 120.0 * t) + 0.05 * np.sin(2 * np.pi * 300.0 * t + 0.3)
+             + 0.02 * np.sin(2 * np.pi * 700.0 * t) + 0.015 * np.sin(2 * np.pi * 1400.0 * t)
+             + rng.normal(0.0, 0.005, len(t)))
+    # a quiet pad of steady partials, about 16 dB under the voice
+    bed = np.zeros_like(t)
+    for i, f in enumerate(partials):
+        bed += 0.007 * np.sin(2 * np.pi * f * t + 0.4 * i)
+    starts = [0.4, 1.9]
+
+    muted = audio.bed_line_gain(voice, voice, partials, sr, starts, span=2.0)
+    assert muted["median_db"] == 0.0 and not audio.bed_line_pass(muted)
+
+    real = audio.bed_line_gain(voice + bed, voice, partials, sr, starts, span=2.0)
+    assert real["median_db"] >= audio.BED_LINE_MIN_DB
+    assert real["lines_above"] >= audio.BED_LINE_MIN_LINES
+    assert audio.bed_line_pass(real)
+
+    # a bed buried 54 dB under the real bed (effectively silent) fails the same rule
+    faint = audio.bed_line_gain(voice + bed * 0.002, voice, partials, sr, starts, span=2.0)
+    assert not audio.bed_line_pass(faint)

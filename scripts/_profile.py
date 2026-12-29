@@ -122,6 +122,11 @@ def apply_profile(plan: dict, profile: dict) -> dict:
     captions = out.setdefault("captions", {})
     captions["style"] = profile["caption_preset"]
     captions["words_per_line"] = [int(x) for x in profile["caption_words_per_line"]]
+    if profile.get("captions") is False:
+        captions["enabled"] = False
+        captions["lang"] = "none"
+    elif profile.get("captions") is True:
+        captions["enabled"] = True
     try:
         from grade import grade_spec
         out["grade"] = grade_spec(profile)
@@ -132,12 +137,22 @@ def apply_profile(plan: dict, profile: dict) -> dict:
                         "strength": float(g.get("strength") if g.get("strength") is not None else 1.0),
                         "beats": float(profile["bw_beats"])}
     out["graphics"] = {"cards": list(profile["graphic_cards"]),
-                       "max_seconds": float(profile.get("graphic_max_s") or 5.0)}
+                       "max_seconds": float(profile.get("graphic_max_s") or 5.0),
+                       "enabled": profile.get("graphics") is not False}
     audio = out.setdefault("audio", {})
     audio["sfx_db"] = float(profile["sfx_db"])
     audio["music_db"] = float(profile["music_db"])
     # music on/off comes from the profile; the bed itself is generated locally
     audio["music_enabled"] = bool(profile.get("music"))
+    audio["sfx_enabled"] = profile.get("sfx") is not False
+    if profile.get("grade") is False or profile.get("colour_grade") == "none":
+        g = out.setdefault("grade", {})
+        if profile.get("grade") is False:
+            g["enabled"] = False
+            g["look"] = "none"
+            g["mode"] = "none"
+        elif profile.get("grade") is None:
+            g["enabled"] = True
     audio["silence_before_line"] = float(profile["silence_before_line"])
     broll = out.setdefault("broll", {})
     broll["hero"] = int(profile["hero_broll"])

@@ -19,8 +19,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -124,7 +126,10 @@ def prove(root, provider: str, query: str, count: int = 3, clip_s: float = 3.0) 
             results, source_used = got, fn.__name__
             break
     proof = {"provider": provider, "query": query, "search": source_used,
-             "results": len(results), "failures": stock.failures()}
+             "results": len(results), "failures": stock.failures(),
+             "ok": False, "checks": {},
+             "generated": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "generated_ts": int(time.time())}
     if not results:
         proof.update({"ok": False, "why": "search returned no result"})
         return proof
@@ -218,18 +223,112 @@ def prove(root, provider: str, query: str, count: int = 3, clip_s: float = 3.0) 
     return proof
 
 
+def proof_days() -> int:
+    try:
+        return max(1, int(os.environ.get("VFE_PROOF_DAYS", "7")))
+    except ValueError:
+        return 7
+
+
+def cached_proof(root, provider: str, days: int) -> dict | None:
+    """A passing proof from the last `days` days, or None when it must run again."""
+    path = Path(root) / "edit" / "work" / "sources" / f"proof-{provider}.json"
+    if not path.is_file():
+        return None
+    data = read_json(path, {}) or {}
+    if not data.get("ok"):
+        return None
+    stamp = float(data.get("generated_ts") or path.stat().st_mtime)
+    if time.time() - stamp > days * 86400:
+        return None
+    return data
+
+
+def ensure(root, days: int | None = None, query_map: dict | None = None) -> dict:
+    """Cache-first keyless proof for both providers; a failed source skips cleanly."""
+    days = int(days or proof_days())
+    root = Path(root)
+    work = root / "edit" / "work" / "sources"
+    work.mkdir(parents=True, exist_ok=True)
+    queries = {"wikimedia": "waterfall", "nasa": "earth", **(query_map or {})}
+    rows = []
+    for provider in ("wikimedia", "nasa"):
+        path = work / f"proof-{provider}.json"
+        cached = cached_proof(root, provider, days)
+        if cached:
+            stamp = float(cached.get("generated_ts") or path.stat().st_mtime)
+            rows.append({"provider": provider, "ok": True, "source": "cache",
+                         "age_days": round((time.time() - stamp) / 86400.0, 2),
+                         "proof": str(path), "checks": cached.get("checks")})
+            continue
+        try:
+            proof = prove(root, provider, queries[provider])
+        except Exception as exc:  # noqa: BLE001 - keep listing both providers
+            proof = {"provider": provider, "query": queries[provider], "ok": False,
+                    "skipped": True, "why": str(exc)[:240], "checks": {}}
+        proof.setdefault("generated", time.strftime("%Y-%m-%dT%H:%M:%S"))
+        proof.setdefault("generated_ts", int(time.time()))
+        proof["root"] = str(root)
+        write_json(path, proof)
+        ok = bool(proof.get("ok"))
+        rows.append({"provider": provider, "ok": ok,
+                     "source": "fresh" if ok else "skipped",
+                     "skipped": bool(proof.get("skipped")), "why": proof.get("why"),
+                     "proof": str(path), "checks": proof.get("checks")})
+    summary = {"generated": time.strftime("%Y-%m-%dT%H:%M:%S"), "days": days,
+               "providers": rows, "ok": all(r["ok"] for r in rows),
+               "skipped": [r["provider"] for r in rows if r.get("skipped")],
+               "fresh": [r["provider"] for r in rows if r.get("source") == "fresh"],
+               "cached": [r["provider"] for r in rows if r.get("source") == "cache"]}
+    out = work / "sources.json"
+    write_json(out, summary)
+    return {**summary, "path": str(out)}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Prove the keyless asset sources end to end")
     add_common(parser)
-    parser.add_argument("command", choices=["prove"])
+    parser.add_argument("command", choices=["prove", "ensure"])
     parser.add_argument("--provider", choices=sorted(SEARCH), default="wikimedia")
     parser.add_argument("--query", default="waterfall")
     parser.add_argument("--count", type=int, default=3)
     parser.add_argument("--clip-s", type=float, default=3.0)
+    parser.add_argument("--days", type=int, default=None)
     args = parser.parse_args(argv)
     root = project_root(args.project)
     state = ensure_edit(root)
     with stage("sources", args) as run:
+        if args.command == "ensure":
+            if args.dry_run:
+                run.add_check("source_proof", "warn", {"dry_run": True},
+                              "cached or fresh Wikimedia + NASA proof")
+                run.ok(output=None, artifacts=[], next_cmd="python scripts/forge.py run --json")
+                return 0
+            summary = ensure(root, days=args.days)
+            rows = summary["providers"]
+            bad = [r for r in rows if not r["ok"] and not r.get("skipped")]
+            if summary["ok"]:
+                status = "pass"
+                target = ("Wikimedia and NASA proofs ok (cache-first, one retry with backoff, "
+                          "clean skip on failure)")
+            elif bad:
+                status = "fail"
+                target = "Wikimedia and NASA proofs pass every keyless check"
+            else:
+                status = "warn"
+                target = "network unavailable: keyless proof skipped cleanly"
+            record_stage(root, state, "sources", summary["path"],
+                         providers=[r["provider"] for r in rows], ok=summary["ok"],
+                         fresh=summary["fresh"], cached=summary["cached"], days=summary["days"])
+            run.add_check("source_proof", status,
+                          {"providers": rows, "days": summary["days"], "fresh": summary["fresh"],
+                           "cached": summary["cached"], "skipped": summary["skipped"]}, target)
+            run.ok(output=summary["path"],
+                   artifacts=[r["proof"] for r in rows] + [summary["path"]],
+                   next_cmd="python scripts/grade.py <video> --json")
+            if not args.json:
+                print(json.dumps(summary, ensure_ascii=False, indent=1))
+            return 1 if bad else 0
         proof = prove(root, args.provider, args.query, count=args.count, clip_s=args.clip_s)
         if not args.dry_run and proof.get("checks"):
             out_file = Path(root) / "edit" / "work" / "sources" / f"proof-{args.provider}.json"

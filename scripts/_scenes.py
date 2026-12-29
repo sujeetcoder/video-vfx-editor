@@ -33,44 +33,99 @@ CAPTION_BAND_PORTRAIT = 0.78
 
 DIGIT_RE = re.compile(r"(?<![A-Za-z0-9])([0-9]+(?:\.[0-9]+)?|[०-९]+)")
 COUNT_WORDS = ("दो", "तीन", "चार", "पाँच", "पांच", "छह", "छः", "सात", "आठ", "नौ", "दस",
-               "सौ", "हजार", "लाख", "करोड़", "प्रतिशत", "फीसदी")
+               "सौ", "हजार", "लाख", "करोड़", "प्रतिशत", "फीसदी",
+               # English and Hinglish (Roman script) counts
+               "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+               "hundred", "thousand", "lakh", "lakhs", "crore", "crores", "percent", "percentage",
+               "do", "teen", "char", "paanch", "panch", "chhe", "chhah", "saat", "aath", "nau",
+               "das", "sau", "hazar", "hazaar", "lac", "karod", "pratishat", "feesadi", "fisadi")
 COUNT_VARIANTS = {"च्यार": "चार", "पाँचो": "पाँच"}
 COUNT_NOUNS = ("साल", "वर्ष", "वर्षों", "वर्सों", "बरस", "प्रतिशत", "फीसदी", "लोग", "लोगों",
                "दिन", "घंटे", "मिनट", "रुपये", "रुपए", "करोड़", "लाख", "हजार", "बार", "कदम",
-               "विभाग", "नागरिक", "अकेला", "अकेले", "अकेली", "तरीके", "समस्या", "चीजें")
-NUMBER_WORDS = ("एक",) + COUNT_WORDS
+               "विभाग", "नागरिक", "अकेला", "अकेले", "अकेली", "तरीके", "समस्या", "चीजें",
+               # English and Hinglish counters
+               "year", "years", "percent", "percentage", "people", "persons", "days", "day",
+               "hours", "hour", "minutes", "minute", "rupees", "rs", "crore", "crores", "lakh",
+               "lakhs", "thousand", "times", "time", "steps", "step", "departments", "citizens",
+               "problems", "problem", "things", "saal", "sal", "saalon", "varsh", "log", "logon",
+               "din", "ghante", "rupaye", "rupya", "paise", "baar", "kadam", "vibhag", "nagrik")
+NUMBER_WORDS = ("एक", "ek", "one") + COUNT_WORDS
 NUM_DIGITS = {"एक": "1", "दो": "2", "तीन": "3", "चार": "4", "पाँच": "5", "पांच": "5", "छह": "6",
               "छः": "6", "सात": "7", "आठ": "8", "नौ": "9", "दस": "10", "सौ": "100",
-              "हजार": "1000", "लाख": "100000", "करोड़": "10000000"}
+              "हजार": "1000", "लाख": "100000", "करोड़": "10000000",
+              "ek": "1", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+              "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+              "hundred": "100", "thousand": "1000", "lakh": "100000", "lakhs": "100000",
+              "crore": "10000000", "crores": "10000000", "do": "2", "teen": "3", "char": "4",
+              "paanch": "5", "panch": "5", "chhe": "6", "chhah": "6", "saat": "7", "aath": "8",
+              "nau": "9", "das": "10", "sau": "11", "hazar": "1000", "hazaar": "1000",
+              "lac": "100000", "karod": "10000000"}
 CONTRAST_WORDS = ("नहीं", "बल्कि", "लेकिन", "मगर", "जब", "तब", "पहले", "बाद", "जितना",
-                  "उतना", "कम", "ज्यादा", "सिर्फ", "अलग", "बदल", "से", "तक")
+                  "उतना", "कम", "ज्यादा", "सिर्फ", "अलग", "बदल", "से", "तक",
+                  "not", "but", "instead", "rather", "when", "then", "before", "after", "less",
+                  "more", "only", "different", "change", "from", "to", "than", "however",
+                  "sirf", "balki", "lekin", "magar", "jab", "tab", "pehle", "baad", "zyada",
+                  "jyada", "kam", "alag", "badal", "tak")
 CLAIM_WORDS = ("है", "हैं", "चाहिए", "जरूरी", "सच", "बात", "मतलब", "असली", "सबसे",
-               "बड़ा", "बड़ी", "कुल", "नतीजा", "इसलिए", "सवाल", "जवाब", "सिस्टम")
+               "बड़ा", "बड़ी", "कुल", "नतीजा", "इसलिए", "सवाल", "जवाब", "सिस्टम",
+               "is", "are", "must", "need", "needed", "truth", "fact", "means", "real",
+               "biggest", "big", "total", "result", "therefore", "question", "answer", "system",
+               "hai", "hain", "chahiye", "zaroori", "sach", "baat", "matlab", "asli", "sabse",
+               "bada", "badi", "kul", "nateeja", "isliye", "sawaal", "jawaab")
 ICON_KICKER = {"alert": "ध्यान दें", "check": "समाधान", "clock": "समय", "shield": "सुरक्षा",
                "rupee": "पैसा", "question": "सवाल"}
 ICON_WORDS = (
     ("alert", ("भ्रष्टाचार", "खतरा", "गलत", "समस्या", "नुकसान", "डर", "संकट", "अपराध",
-               "झूठ", "गिरावट", "रुक", "बंद", "आदत", "खत्म", "चेतावनी", "सावधान")),
+               "झूठ", "गिरावट", "रुक", "बंद", "आदत", "खत्म", "चेतावनी", "सावधान",
+               "corruption", "danger", "wrong", "problem", "loss", "fear", "crisis", "crime",
+               "lie", "decline", "stop", "habit", "warning", "caution", "bhrashtachar",
+               "khatra", "galat", "samasya", "nuksan", "dar", "sankat", "apradh", "jhooth",
+               "girawat", "khatam", "chetavani")),
     ("check", ("सही", "समाधान", "सफल", "बदलाव", "फायदा", "मदद", "सुरक्षित", "साफ",
-               "न्याय", "जीत", "आसान", "बेहतर", "मिशन", "विजन", "लक्ष्य", "सपना", "जागरूकता")),
-    ("clock", ("समय", "वक्त", "साल", "देर", "जल्दी", "रोज", "घंटा", "दिन", "सदी")),
+               "न्याय", "जीत", "आसान", "बेहतर", "मिशन", "विजन", "लक्ष्य", "सपना", "जागरूकता",
+               "right", "solution", "success", "change", "benefit", "help", "safe", "clean",
+               "justice", "win", "easy", "better", "mission", "vision", "goal", "dream",
+               "awareness", "sahi", "samadhan", "safal", "badlav", "fayda", "madad", "surakshit",
+               "saaf", "nyay", "jeet", "aasan", "behtar", "lakshya", "sapna")),
+    ("clock", ("समय", "वक्त", "साल", "देर", "जल्दी", "रोज", "घंटा", "दिन", "सदी",
+               "time", "years", "year", "late", "early", "daily", "hour", "day", "century",
+               "samay", "waqt", "saal", "der", "jaldi", "roz", "ghanta", "sadi")),
     ("shield", ("सिस्टम", "नियम", "कानून", "सुरक्षा", "अधिकार", "शक्ति", "सरकार",
-                "देश", "जिम्मेदारी")),
-    ("rupee", ("पैसा", "पैसे", "रुपये", "रुपया", "खर्च", "महंगा", "कमाई", "बजट", "टैक्स")),
-    ("question", ("सवाल", "जवाब", "क्या", "क्यों")),
+                "देश", "जिम्मेदारी",
+                "system", "rule", "law", "security", "rights", "power", "government",
+                "country", "responsibility", "niyam", "kanoon", "suraksha", "adhikar", "shakti",
+                "sarkar", "desh", "zimmedari")),
+    ("rupee", ("पैसा", "पैसे", "रुपये", "रुपया", "खर्च", "महंगा", "कमाई", "बजट", "टैक्स",
+               "money", "cash", "cost", "expensive", "income", "budget", "tax", "paisa", "paise",
+               "rupaye", "rupya", "kharch", "mehnga", "kamai")),
+    ("question", ("सवाल", "जवाब", "क्या", "क्यों", "question", "answer", "what", "why",
+                  "sawaal", "sawal", "jawab", "kya", "kyon", "kyun")),
 )
 # A cause-and-effect line (क्योंकि / इसलिए / जिससे ...) or a process / steps line
 # (कैसे / चरण / पहले / फिर ...) is shown as a connected diagram, not as a phrase.
-CAUSE_WORDS = ("क्योंकि", "इसलिए", "इसीलिए", "जिससे", "ताकि", "वजह", "कारण", "नतीजा", "परिणाम")
+CAUSE_WORDS = ("क्योंकि", "इसलिए", "इसीलिए", "जिससे", "ताकि", "वजह", "कारण", "नतीजा", "परिणाम",
+               "because", "therefore", "hence", "so", "reason", "cause", "result", "consequence",
+               "kyunki", "isliye", "isilie", "jisse", "taaki", "wajah", "karan", "nateeja", "parinam")
 STEP_WORDS = ("कैसे", "क्यों", "चरण", "स्टेप", "प्रक्रिया", "पहले", "फिर", "बाद", "तरीका",
-              "रास्ता", "अगर", "उसके")
+              "रास्ता", "अगर", "उसके",
+              "how", "why", "step", "steps", "process", "first", "then", "after", "way", "path",
+              "if", "kaise", "kyon", "charan", "prakriya", "pehle", "phir", "baad", "tarika",
+              "rasta", "agar", "uske")
 # A warning, single key idea or one concrete object is shown as a symbol scene.
 WARNING_WORDS = ("खतरा", "सावधान", "चेतावनी", "नुकसान", "समस्या", "भ्रष्टाचार", "गलत", "झूठ",
-                 "संकट", "अपराध", "गिरावट", "खत्म", "बंद")
+                 "संकट", "अपराध", "गिरावट", "खत्म", "बंद",
+                 "danger", "caution", "warning", "loss", "problem", "corruption", "wrong", "lie",
+                 "crisis", "crime", "decline", "khatra", "sawdhani", "chetavani", "nuksan",
+                 "samasya", "bhrashtachar", "galat", "jhooth", "sankat", "apradh", "girawat", "khatam")
 ICON_INTENT_WORDS = WARNING_WORDS + (
     "आदत", "मिशन", "विजन", "सपना", "लक्ष्य", "सवाल", "जवाब", "सच", "मतलब", "सिस्टम",
     "ताकत", "अधिकार", "जिम्मेदारी", "कानून", "नियम", "समय", "वक्त", "पैसा", "पैसे", "रुपये",
-    "रुपया", "सविधान", "जनता", "नागरिक", "देश", "सरकार", "तंत्र", "इंसान")
+    "रुपया", "सविधान", "जनता", "नागरिक", "देश", "सरकार", "तंत्र", "इंसान",
+    "habit", "mission", "vision", "dream", "goal", "question", "answer", "truth", "means",
+    "system", "power", "rights", "responsibility", "law", "rule", "time", "money", "cash",
+    "constitution", "people", "citizens", "country", "government", "aadat", "sawaal", "jawab",
+    "sach", "matlab", "taqat", "adhikar", "zimmedari", "kanoon", "niyam", "samay", "waqt", "paisa",
+    "savindhan", "janata", "nagarik", "desh", "sarkar", "tantra", "insaan")
 PUNCT = " \t\n\r।.!?,;:\"'“”‘’()[]{}—–-"
 
 
@@ -95,17 +150,21 @@ def _num_token(text: str) -> tuple[str | None, int]:
         return hit.group(1), 3
     tokens = [t.strip(PUNCT) for t in re.split(r"\s+", str(text or "")) if t.strip(PUNCT)]
     for i, tok in enumerate(tokens):
-        word = COUNT_VARIANTS.get(tok, tok)
+        base = tok.lower() if tok.isascii() else tok
+        word = COUNT_VARIANTS.get(base, base)
         if word not in COUNT_WORDS:
             continue
-        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
-        prev = tokens[i - 1] if i > 0 else ""
+        nxt = tokens[i + 1].lower() if i + 1 < len(tokens) else ""
+        prev = tokens[i - 1].lower() if i > 0 else ""
         if (word in ("प्रतिशत", "फीसदी", "सौ", "हजार", "लाख", "करोड़")
+                or word in ("percent", "percentage", "hundred", "thousand", "lakh", "lakhs",
+                            "crore", "crores")
                 or nxt in COUNT_NOUNS or prev in COUNT_NOUNS):
             return word, 2
     for tok in tokens:
-        if tok == "एक":
-            return "एक", 1
+        low = tok.lower() if tok.isascii() else tok
+        if low in ("एक", "ek", "one"):
+            return low, 1
     return None, 0
 
 
@@ -186,15 +245,32 @@ def _unit_from_words(words: list, idx: list[int], n: int) -> dict | None:
 
 def split_clauses(text: str) -> list[str]:
     parts = re.split(r"[।.!?;,]+\s*|\s+(?:लेकिन|मगर|बल्कि|नहीं|परंतु|जबकि|और)\s+", clean(text))
-    return [clean(p) for p in parts if len(clean(p).split()) >= 1]
+    out = []
+    for p in parts:
+        p = clean(p)
+        if not p:
+            continue
+        # English and Hinglish conjunctions split inside one sentence too
+        sub = re.split(r"\s+(?:but|and|because|so|however|instead|lekin|balki|magar|kyunki|isliye|aur)\s+",
+                       p, flags=re.I)
+        out.extend(clean(x) for x in sub if clean(x))
+    return [p for p in out if len(p.split()) >= 1]
 
 
 def diagram_parts(text: str) -> dict:
     """A -> B labels for a contrast or flow line, always two short phrases."""
     raw = clean(text)
     a = b = ""
+    # English / Hinglish contrast: "X is not A but B" -> left side and right side
+    m = re.search(r"\bnot\b(.+?)\bbut\b(.+)$", raw, flags=re.I)
+    if m:
+        a, b = clean(m.group(1)), clean(m.group(2))
+    if not a:
+        m = re.search(r"\bnahi[n]?\b(.+?)\bbalki\b(.+)$", raw, flags=re.I)
+        if m:
+            a, b = clean(m.group(1)), clean(m.group(2))
     for sep in ("बल्कि", "लेकिन", "मगर", "परंतु", "जबकि"):
-        if sep in raw:
+        if not a and sep in raw:
             a, b = raw.split(sep, 1)
             break
     if not a and "नहीं" in raw:
@@ -216,10 +292,13 @@ def diagram_parts(text: str) -> dict:
 
     def short(x: str, keep_last: bool = False) -> str:
         x = clean(re.sub(r"^(?:और|तो|भी|ही|सिर्फ|कि|अब|ये|यह)\s+", "", clean(x)))
+        x = clean(re.sub(r"^(?:and|but|so|that|then|also|only|now|this|it|the|a|an|is|are|to|of)\s+", "",
+                         x, flags=re.I))
+        latin = bool(re.search(r"[A-Za-z]", x)) and not re.search(r"[\u0900-\u097f]", x)
         ws = x.split()
-        if len(ws) > 4:
-            ws = ws[-4:] if keep_last else ws[:4]
-        return clean(" ".join(ws))[:26]
+        if len(ws) > (5 if latin else 4):
+            ws = ws[-(5 if latin else 4):] if keep_last else ws[:(5 if latin else 4)]
+        return clean(" ".join(ws))[:32 if latin else 26]
 
     a, b = short(a, keep_last=True), short(b)
     if norm(a) == norm(b):
@@ -244,10 +323,14 @@ def _diagram_ok(parts: dict) -> bool:
     """A -> B is useful only when both sides carry meaning (not 'है' or 'जा सकती')."""
     aux = {"है", "हैं", "था", "थी", "थे", "हो", "होता", "होती", "होते", "रह", "रहा", "रही",
            "गया", "गई", "गए", "चुका", "चुकी", "सकता", "सकती", "सकते", "जा", "जाता", "जाती",
-           "जाते", "कर", "करता", "करती", "करते", "आगे", "बदलाव"}
+           "जाते", "कर", "करता", "करती", "करते", "आगे", "बदलाव",
+           "is", "are", "was", "were", "be", "been", "being", "will", "can", "could", "should",
+           "would", "to", "of", "the", "a", "an", "and", "or", "it", "that", "this", "its", "in",
+           "on", "for", "at", "by", "with", "as", "from", "not", "no", "do", "does", "did", "has",
+           "have", "had", "but", "so", "then", "forward", "change"}
     for key in ("a", "b"):
         toks = [t.strip(PUNCT) for t in re.split(r"\s+", str(parts.get(key) or "")) if t.strip(PUNCT)]
-        content = [t for t in toks if t not in aux]
+        content = [t for t in toks if t.lower() not in aux]
         if not content or len("".join(content)) < 3:
             return False
     return True
@@ -258,10 +341,12 @@ def _claim_score(unit: dict) -> float:
     tokens = [t.strip(PUNCT) for t in re.split(r"\s+", unit.get("text") or "") if t.strip(PUNCT)]
     if not tokens:
         return 0.0
-    claim = sum(1 for t in tokens if t in CLAIM_WORDS)
-    contrast = sum(1 for t in tokens if t in CONTRAST_WORDS)
-    strong = sum(1 for t in tokens if t in ("मेरा", "मैं", "हमें", "भारत", "आपको", "जनता",
-                                             "मिशन", "सच", "सिस्टम", "सविधान", "देश"))
+    claim = sum(1 for t in tokens if t.lower() in CLAIM_WORDS)
+    contrast = sum(1 for t in tokens if t.lower() in CONTRAST_WORDS)
+    strong = sum(1 for t in tokens if t.lower() in (
+        "मेरा", "मैं", "हमें", "भारत", "आपको", "जनता", "मिशन", "सच", "सिस्टम", "सविधान", "देश",
+        "india", "corruption", "system", "people", "nation", "constitution", "mission", "truth",
+        "main", "we", "you", "mera", "bharat", "janata", "desh", "sach"))
     garble = sum(1 for t in tokens if len(t) >= 11 or any(0x0E00 <= ord(c) <= 0x0E7F for c in t)
                  or any(0x0600 <= ord(c) <= 0x06FF for c in t))
     score = min(len(tokens), 14) + 2.0 * claim + 1.5 * contrast + 2.0 * strong - 3.0 * garble
@@ -271,9 +356,9 @@ def _claim_score(unit: dict) -> float:
 
 
 def icon_for(text: str) -> str:
-    t = str(text or "")
+    t = str(text or "").lower()
     for name, keys in ICON_WORDS:
-        if any(k in t for k in keys):
+        if any(k.lower() in t for k in keys):
             return name
     if "?" in t:
         return "question"
@@ -282,10 +367,11 @@ def icon_for(text: str) -> str:
 
 def line_cues(tokens: list[str]) -> dict:
     """Intent counts per line: cause, process steps and single-symbol ideas."""
-    return {"cause": sum(1 for t in tokens if t in CAUSE_WORDS),
-            "steps": sum(1 for t in tokens if t in STEP_WORDS),
-            "icon": sum(1 for t in tokens if t in ICON_INTENT_WORDS),
-            "warning": sum(1 for t in tokens if t in WARNING_WORDS)}
+    low = [str(t).lower() for t in tokens]
+    return {"cause": sum(1 for t in low if t in CAUSE_WORDS),
+            "steps": sum(1 for t in low if t in STEP_WORDS),
+            "icon": sum(1 for t in low if t in ICON_INTENT_WORDS),
+            "warning": sum(1 for t in low if t in WARNING_WORDS)}
 
 
 def phrase_text(text: str, max_chars: int = 72) -> str:
@@ -355,8 +441,8 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
         text = u["text"]
         tokens = [t.strip(PUNCT) for t in re.split(r"\s+", text) if t.strip(PUNCT)]
         num, num_score = _num_token(text)
-        contrast = sum(1 for t in tokens if t in CONTRAST_WORDS)
-        claim_hits = sum(1 for t in tokens if t in CLAIM_WORDS)
+        contrast = sum(1 for t in tokens if t.lower() in CONTRAST_WORDS)
+        claim_hits = sum(1 for t in tokens if t.lower() in CLAIM_WORDS)
         covered = any(_overlaps(u["start"], u["end"], float(ins.get("start") or 0),
                                 float(ins.get("in", ins.get("start", 0)) or 0) + float(ins.get("dur") or 0)) > 0.2
                       for ins in inserts)
@@ -389,12 +475,15 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
                           f"number/count '{num}' in the sentence; a big stat card makes it land",
                           {"value": value, "raw": num, "kicker": "आँकड़ा", "label": phrase_text(text, 56)}))
         elif num and num_score == 1 and (contrast >= 2 or is_claim or
-                                         any(t in tokens for t in ("अकेला", "अकेले", "अकेली", "सिर्फ"))):
+                                         any(t.lower() in ("अकेला", "अकेले", "अकेली", "सिर्फ", "only", "just", "sirf")
+                                             for t in tokens)):
             looks.append(("stat-card", 84 + (8 if empty_here else 0),
                           "the sentence counts one; a big stat card makes the count land",
                           {"value": "1", "raw": num, "kicker": "एक बात", "label": phrase_text(text, 56)}))
         # contrast / process / cause-and-effect -> diagram
-        flow = (contrast >= 2 or any(t in tokens for t in ("नहीं", "बल्कि", "लेकिन", "मगर", "परंतु", "जबकि"))
+        flow = (contrast >= 2 or any(t.lower() in ("नहीं", "बल्कि", "लेकिन", "मगर", "परंतु", "जबकि",
+                                                    "not", "but", "instead", "rather", "lekin", "balki")
+                                       for t in tokens)
                 or cues["cause"] or cues["steps"])
         if flow:
             parts = diagram_parts(text)

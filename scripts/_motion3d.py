@@ -63,7 +63,8 @@ def pick_3d(cards: list) -> tuple[list, list]:
 
 @heavy_step("three.js")
 def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
-                width: int = 1920, height: int = 1080, fps: int = 30) -> dict:
+                width: int = 1920, height: int = 1080, fps: int = 30,
+                face_box: str | None = None) -> dict:
     """Render one card to a PNG sequence. Returns the marker from the renderer."""
     paths = renderer(root)
     if not paths:
@@ -92,6 +93,15 @@ def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
            "--duration", str(duration), "--fps", str(fps),
            "--width", str(width), "--height", str(height),
            "--out", str(out_dir), "--json"]
+    # full-screen cards reserve the bottom caption band (transparent), so the
+    # captions burned into the picture are never hidden by a card
+    if layout == "full":
+        band_frac = 0.72 if width > height else 0.78
+        reserve = height - int(round(height * band_frac))
+        if reserve > 0:
+            cmd += ["--reserve-bottom", str(reserve)]
+    if face_box:
+        cmd += ["--face", str(face_box)]
     # local icon set first, then Kenney; built-in shapes stay when both are missing
     icon_local = None
     if scene == "icon":

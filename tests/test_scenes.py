@@ -158,7 +158,9 @@ def _gate_state(tmp_path: Path):
             "safe": {"visible": True, "inside_safe": True, "above_caption_band": above,
                      "bbox": bbox, "caption_band_top": 778, "alpha_px": 120000,
                      "coverage": 0.06, "source": "foreground alpha at peak frame"},
-            "animation": {"entrance_s": 0.5, "exit_s": 0.28, "readable_hold_s": hold},
+            "animation": {"entrance_s": 0.30, "exit_s": 0.28, "readable_hold_s": hold},
+            "first_frame": {"t": 0, "bbox": [700, 420, 1200, 650], "alpha_px": 30000,
+                            "visible": True, "size_ratio": 0.5},
         }
         p.write_text(json.dumps(data), encoding="utf-8")
         markers[name] = str(p)
@@ -212,7 +214,9 @@ def test_motion_gates_pass_with_full_and_inset_proofs(tmp_path):
     state, _manifest, _marker, _work = _gate_state(tmp_path)
     gates = {g["id"]: g for g in check.motion_gates(state)}
     for gid in ("motion_scene_count", "motion_traced", "motion_length", "motion_safe",
-                "motion_caption_band", "motion_readable_hold", "motion_coverage", "motion_3d"):
+                "motion_caption_band", "motion_caption_overlap", "motion_source_layout",
+                "motion_face_clear", "motion_entrance_pop", "motion_readable_hold",
+                "motion_coverage", "motion_3d"):
         assert gates[gid]["status"] == "pass", (gid, gates[gid])
     assert gates["motion_scene_count"]["value"]["content_scenes"] == 2
     assert gates["motion_length"]["value"]["profile_limit_s"] == 5.0
@@ -241,7 +245,46 @@ def test_motion_gates_fail_untraced_long_band_and_short_hold(tmp_path):
     assert gates["motion_traced"]["status"] == "fail"
     assert gates["motion_length"]["status"] == "fail"
     assert gates["motion_caption_band"]["status"] == "fail"
+    assert gates["motion_caption_overlap"]["status"] == "fail"
     assert gates["motion_readable_hold"]["status"] == "fail"
+
+
+def test_motion_gates_fail_face_hit_source_rule_overlap_and_missing_pop(tmp_path):
+    state, manifest, marker, work = _gate_state(tmp_path)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    # a face box under the inset diagram
+    cap = json.loads((work / "captions.json").read_text(encoding="utf-8"))
+    cap["face_boxes"] = [{"t": 11.0, "x": 520, "y": 200, "w": 500, "h": 400}]
+    (work / "captions.json").write_text(json.dumps(cap, ensure_ascii=False), encoding="utf-8")
+    # old entrance with a first frame at full size
+    m = json.loads(Path(data["cards_3d"][1]["marker"]).read_text(encoding="utf-8"))
+    m["animation"]["entrance_s"] = 0.5
+    m["first_frame"]["size_ratio"] = 0.98
+    Path(data["cards_3d"][1]["marker"]).write_text(json.dumps(m), encoding="utf-8")
+    # source card with the yellow rule crossing the credit plane
+    src_marker = work / "source.json"
+    Path(src_marker).write_text(json.dumps({
+        "scene": "source-card", "layout": "inset", "engine": "three.js", "frames": 30,
+        "width": 1920, "height": 1080,
+        "animation": {"entrance_s": 0.30, "exit_s": 0.28, "readable_hold_s": 2.3},
+        "first_frame": {"bbox": [700, 420, 1200, 650], "alpha_px": 20000, "visible": True, "size_ratio": 0.5},
+        "source_layout": {"ok": False, "rule": {"x0": -1.5, "x1": 1.5, "y0": 0.30, "y1": 0.40},
+                          "credit": {"x0": -2.0, "x1": 2.0, "y0": 0.10, "y1": 0.60}},
+        "safe": {"visible": True, "inside_safe": True, "above_caption_band": True,
+                 "bbox": [500, 180, 1400, 700], "caption_band_top": 778}}, ensure_ascii=False), encoding="utf-8")
+    data["cards_3d"].append({
+        "type": "source-card", "scene": "source-card", "layout": "inset", "placement": "inset",
+        "start": 40.0, "end": 43.0, "duration": 3.0, "sentence": "",
+        "marker": str(src_marker), "frames_dir": str(work),
+        "safe": {"visible": True, "inside_safe": True, "above_caption_band": True,
+                 "bbox": [500, 180, 1400, 700], "caption_band_top": 778},
+        "animation": {"entrance_s": 0.30, "exit_s": 0.28, "readable_hold_s": 2.3},
+        "first_frame": {"bbox": [700, 420, 1200, 650], "alpha_px": 20000, "visible": True, "size_ratio": 0.5}})
+    manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    gates = {g["id"]: g for g in check.motion_gates(state)}
+    assert gates["motion_face_clear"]["status"] == "fail"
+    assert gates["motion_source_layout"]["status"] == "fail"
+    assert gates["motion_entrance_pop"]["status"] == "fail"
 
 
 def test_source_card_sits_on_its_b_roll():
@@ -280,6 +323,48 @@ def test_diagram_has_three_to_five_meaningful_steps():
         assert 3 <= len(parts["steps"]) <= 5
         assert all(isinstance(s, str) and s.strip() for s in parts["steps"])
         assert parts["a"] and parts["b"]
+
+
+def test_english_and_hinglish_cue_words_trigger_cards():
+    from _scenes import _num_token, icon_for, diagram_parts, line_cues, _diagram_ok
+
+    # English count words and counters
+    assert _num_token("India has two years of data") == ("two", 2)
+    assert _num_token("This is 40 percent corruption") == ("40", 3)
+    assert _num_token("there are three problems") == ("three", 2)
+    assert _num_token("Teen saal mein badlav aaya")[0].lower() == "teen"
+    assert _num_token("the system works") == (None, 0)
+    # English and Hinglish icons
+    assert icon_for("Corruption is not a habit but a system") == "alert"
+    assert icon_for("The solution is clean laws") == "check"
+    assert icon_for("Sirf system badalna hai") == "shield"
+    # English intent cues
+    cues = line_cues(["because", "corruption", "system", "warning"])
+    assert cues["cause"] >= 1 and cues["icon"] >= 2
+    parts = diagram_parts("It is not a habit but a system")
+    assert _diagram_ok(parts)
+    assert "system" in parts["b"].lower() or "system" in parts["steps"][-1].lower()
+
+    # full picker: English-only transcript triggers cards, mixed Hinglish too
+    def pick(sentences):
+        words, spans = _word_list([(t0, [(w, 0.3) for w in text.split()])
+                                   for t0, text in sentences])
+        tr = {"words": words["words"], "segments": [
+            {"s": t0, "e": e, "text": text}
+            for (t0, text), (_a, e) in zip(sentences, spans)]}
+        return scene_plan(tr, 60.0, plan={"profile": {"numbers": {"graphic_max_s": 5.0}}})
+
+    picked_en = pick([(0.5, "India has 40 percent corruption as a big problem."),
+                      (9.0, "It is not a habit but a system."),
+                      (17.0, "Two years of change is the real solution.")])
+    types_en = [c["type"] for c in picked_en["scenes"]]
+    assert any(t != "phrase" for t in types_en), types_en
+    assert any(c["detail"].get("value") == "40" for c in picked_en["scenes"]), picked_en["scenes"]
+
+    picked_mix = pick([(0.5, "Ye sirf ek problem nahi hai balki system hai."),
+                       (9.0, "Teen saal mein change chahiye because people matter.")])
+    icons = [c for c in picked_mix["scenes"] if c["type"] in ("icon", "diagram")]
+    assert icons, [(c["type"], c["sentence"]) for c in picked_mix["scenes"]]
 
 
 def test_chooser_picks_diagram_for_process_line_and_icon_for_warning_line():

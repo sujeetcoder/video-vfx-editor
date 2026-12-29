@@ -123,7 +123,9 @@ def test_graph_uses_xfade_only_where_a_transition_is_used():
 
 # --- sound design ---------------------------------------------------------
 def test_library_has_every_documented_type():
-    assert set(LIBRARY) == {"whoosh", "riser", "impact", "click", "pop", "swoosh"}
+    assert {"whoosh", "riser", "impact", "click", "pop", "swoosh"} <= set(LIBRARY)
+    assert set(LIBRARY) == set(__import__("sfx").KINDS)
+    assert len(LIBRARY) >= 9
     for _dur, src in LIBRARY.values():
         assert src and "=" in src
 
@@ -150,9 +152,11 @@ def test_placement_covers_cuts_pauses_and_emphasis():
 def test_a_breath_trim_gets_no_whoosh():
     cuts = [{"index": 1, "out_time": 4.0, "used": False, "type": None, "pause": 0.2}]
     plan = place_plan(30.0, [], cuts, [], None)
-    # a breath trim earns no transition sound; any cue left is a quiet cadence click
-    assert not any(p["type"] in ("whoosh", "swoosh", "riser", "pop") for p in plan)
-    assert all(p["type"] == "click" for p in plan)
+    # a breath trim earns no transition sound; any cue left is a quiet cadence marker
+    assert not any(p["type"] in ("whoosh", "swoosh", "swish", "zoom", "riser", "pop") for p in plan)
+    assert all(p["type"] in ("click", "tick", "thud") for p in plan)
+    seq = [p["type"] for p in plan]
+    assert all(a != b for a, b in zip(seq, seq[1:]))   # variety: never twice in a row
     assert all(p["reason"] for p in plan)
 
 
@@ -182,10 +186,13 @@ def test_cards_and_key_word_get_pop_and_impact():
     plan = place_plan(20.0, words, [], [], levels, cards=cards)
     kinds = {p["type"] for p in plan}
     assert "impact" in kinds
-    assert any(p["type"] == "pop" and "card" in p["reason"] for p in plan)
+    card_hits = [p for p in plan if p["beat"] == "card_entrance"]
+    assert card_hits and all(p["type"] in ("pop", "tick", "thud", "click", "swish", "chime")
+                             for p in card_hits)
+    assert all("card" in p["reason"] and p["why"] for p in card_hits)
     segs = [{"s": 0, "e": 5}, {"s": 5, "e": 10}, {"s": 10, "e": 15}]
     plan2 = place_plan(20.0, words, [], [], levels, segments=segs)
-    assert sum(1 for p in plan2 if p["type"] == "pop") >= 2
+    assert sum(1 for p in plan2 if p["type"] in ("pop", "tick", "thud")) >= 2
 
 
 def test_audio_tail_pad_and_verdict():
@@ -203,10 +210,11 @@ def test_sfx_effects_are_beat_locked_with_no_lead():
     plan = place_plan(14.0, words, cuts, [], [1.0, 9.0], cards=cards)
     assert plan and all(p.get("beat_time") is not None for p in plan)
     assert all(0.0 <= p["offset_ms"] <= 1.0 for p in plan)
-    whoosh = next(p for p in plan if p["type"] == "whoosh" and p["beat"] == "transition_midpoint")
-    assert whoosh["time"] == 5.124 and whoosh["beat_time"] == 5.1234
-    pop = next(p for p in plan if p["beat"] == "card_entrance")
-    assert pop["time"] == 9.71 and pop["beat_time"] == 9.71
+    trans = next(p for p in plan if p["beat"] == "transition_midpoint")
+    assert trans["type"] in ("swoosh", "swish", "whoosh")   # slide transition family
+    assert trans["time"] == 5.124 and trans["beat_time"] == 5.1234
+    card_hit = next(p for p in plan if p["beat"] == "card_entrance")
+    assert card_hit["time"] == 9.71 and card_hit["beat_time"] == 9.71
 
 
 def test_sfx_sync_gate_fails_on_lead_and_late_effects(tmp_path):
@@ -245,7 +253,7 @@ def test_sfx_delivered_gate_fails_when_one_effect_adds_little(tmp_path):
 
     def gate_for(whoosh_lift):
         rows = [
-            {"time": 1.0, "type": "pop", "lift_mean_db": 0.25, "lift_window_s": 0.25,
+            {"time": 1.0, "type": "pop", "lift_mean_db": 0.35, "lift_window_s": 0.25,
              "delta_db": -0.4, "sfx_peak_db": -15.4, "voice_rms_db": -15.0},
             {"time": 5.0, "type": "whoosh", "lift_mean_db": whoosh_lift, "lift_window_s": 0.5,
              "delta_db": -0.4, "sfx_peak_db": -15.4, "voice_rms_db": -15.0},
@@ -255,9 +263,11 @@ def test_sfx_delivered_gate_fails_when_one_effect_adds_little(tmp_path):
                  "stages": {"audio": {"delivery": str(delivery)}}}
         return next(g for g in check.report_gates(state, 30.0) if g["id"] == "sfx_delivered")
 
-    low = gate_for(0.08)
+    low = gate_for(0.10)
     assert low["status"] == "fail"
-    assert low["value"]["min_mean_lift_db"] == 0.08
-    assert [r["time"] for r in low["value"]["below_0_12"]] == [5.0]
-    ok = gate_for(0.20)
-    assert ok["status"] == "pass" and ok["value"]["min_mean_lift_db"] == 0.2
+    assert low["value"]["min_mean_lift_db"] == 0.1
+    assert [r["time"] for r in low["value"]["below_min_lift"]] == [5.0]
+    thin = gate_for(0.22)
+    assert thin["status"] == "fail"                      # the old 0.12 floor would pass this
+    ok = gate_for(0.34)
+    assert ok["status"] == "pass" and ok["value"]["min_mean_lift_db"] == 0.34
