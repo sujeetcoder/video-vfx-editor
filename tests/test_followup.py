@@ -157,8 +157,10 @@ def test_render_contract_no_split_ascii_and_behind_layout():
     assert "parseCount" in src and "asciiOnly" in src
     check_src = (SCRIPTS / "check.py").read_text(encoding="utf-8")
     for gate in ("sfx_visual_event", "motion_no_split", "motion_digits", "motion_relevance",
-                 "motion_behind_presenter"):
+                 "motion_behind_presenter", "motion_behind_text_clear", "motion_broll_overlap",
+                 "motion_end_card_hold", "audio_quality"):
         assert f'"{gate}"' in check_src, gate
+    assert "keepout" in src and "hold: true" in src
     broll_src = (SCRIPTS / "broll.py").read_text(encoding="utf-8")
     for gate in ("broll_no_split", "broll_behind_presenter"):
         assert f'"{gate}"' in broll_src, gate

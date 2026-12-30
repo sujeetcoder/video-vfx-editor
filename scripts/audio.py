@@ -79,9 +79,14 @@ def extras_graph(voice_chain: str, sfx: list, tp_lin: float, music_db: float = -
     labels = ["[voice]"]
     idx = 1
     if music:
-        parts.append(f"[{idx}:a]volume={music_db:.1f}dB,aloop=loop=-1:size=2e9[bed]")
-        parts.append("[bed][sc]sidechaincompress=threshold=0.05:ratio=8:attack=20:"
-                     "release=400:makeup=1[duck]")
+        # the input is already stream-looped by -stream_loop -1; a second aloop
+        # here truncated the ducked bed near the end of long probes
+        parts.append(f"[{idx}:a]volume={music_db:.1f}dB,aformat=channel_layouts=stereo[bed]")
+        # Smooth broadcast-style ducking: the old 20 ms attack / 400 ms release
+        # jumped up to ~10 dB between syllables (audible pumping). A long attack,
+        # slow release and a wide knee keep the bed evenly under the voice.
+        parts.append("[bed][sc]sidechaincompress="
+                     "threshold=0.03:ratio=3:attack=300:release=1200:makeup=1:knee=8[duck]")
         labels.append("[duck]")
         idx += 1
     for i, p in enumerate(sfx):
@@ -150,7 +155,9 @@ def pad_chain(chain: str, video_duration: float) -> str:
     """
     if video_duration <= 0:
         return chain
-    return (f"{chain},apad=whole_dur={video_duration:.3f},"
+    # loudnorm runs internally at 192 kHz; without an explicit resample the
+    # sidechain path ended ~2.8 s early and muted the ducked bed at the tail
+    return (f"{chain},aresample=48000,apad=whole_dur={video_duration:.3f},"
             f"atrim=start=0:end={video_duration:.3f}")
 
 
@@ -291,6 +298,68 @@ def speech_windows(state: dict, duration: float) -> tuple[list, list]:
     return speech_t, gaps[:4]
 
 
+def duck_smoothness(plain_path: Path, ducked_path: Path, sr: int = 48000) -> dict | None:
+    """Measure the ducking gain curve itself, not just its average depth.
+
+    A compressor that pumps between syllables moves the bed gain several dB in
+    20 ms: listeners hear it as robotic ducking. The gain curve is ducked bed
+    minus un-ducked bed (60 ms smoothing hides the bed's own waveform), then the
+    largest 20 ms step and the count of >2 dB steps are reported. Also checks
+    the probe reaches the end (no silent tail), which a broken loop can hide.
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    plain, sr1 = decode_mono(plain_path, sr=sr)
+    duck, _sr2 = decode_mono(ducked_path, sr=sr)
+    if plain is None or duck is None:
+        return None
+    n = min(len(plain), len(duck))
+    if n < sr:
+        return None
+    z = (np.abs(duck[:n]) < 1e-6).astype(np.int8)
+    edges = np.diff(np.concatenate(([0], z, [0])))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    runs = [(float(ends[i] - starts[i]) / sr, int(starts[i]), int(ends[i]))
+            for i in range(len(starts)) if (ends[i] - starts[i]) / sr >= 0.03]
+    tail_s = 0.0
+    if runs and runs[-1][2] == n:
+        tail_s = round(runs[-1][0], 3)
+    internal_s = round(max([r[0] for r in runs if r[2] < n] or [0.0]), 3)
+    k, hop = int(0.060 * sr), int(0.020 * sr)
+    p = np.convolve(duck[:n] ** 2, np.ones(k) / k, mode="same")
+    q = np.convolve(plain[:n] ** 2, np.ones(k) / k, mode="same")
+    idx = np.arange(0, n - hop, hop)
+    # ignore the first/last 100 ms: the smoothing window and the file edge
+    # create a step there that no listener can hear
+    mask = (q[idx] > 1e-7) & (idx >= int(0.10 * sr)) & (idx <= n - int(0.10 * sr))
+    if int(mask.sum()) < 10:
+        return None
+    g = 10.0 * np.log10(np.maximum(p[idx][mask], 1e-12) / np.maximum(q[idx][mask], 1e-12))
+    jumps = np.abs(np.diff(g))
+    return {"max_jump_db": round(float(jumps.max()), 2),
+            "jumps_over_2db": int((jumps > 2.0).sum()),
+            "jumps_over_4db": int((jumps > 4.0).sum()),
+            "p5_db": round(float(np.percentile(g, 5)), 2),
+            "p50_db": round(float(np.percentile(g, 50)), 2),
+            "p95_db": round(float(np.percentile(g, 95)), 2),
+            "probe_silent_tail_s": tail_s, "internal_silence_s": internal_s,
+            "silence_runs": len(runs), "samples": int(mask.sum()),
+            "max_allowed_jump_db": 4.0, "max_allowed_jumps_over_2db": 12,
+            "max_allowed_silence_s": 0.05}
+
+
+def duck_smooth_ok(d: dict | None) -> bool:
+    """Gate rule for the ducking curve: no big 20 ms steps, full-length probe."""
+    if not isinstance(d, dict):
+        return False
+    return bool(float(d.get("max_jump_db") or 0) <= 4.0
+                and int(d.get("jumps_over_2db") or 0) <= 12
+                and float(d.get("probe_silent_tail_s") or 0) <= 0.05
+                and float(d.get("internal_silence_s") or 0) <= 0.05)
+
+
 def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: str,
                   bed: Path, bed_db: float, tp_lin: float, music_info: dict | None,
                   plan: dict, duration: float) -> dict | None:
@@ -327,14 +396,16 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
     r1, _o1 = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                        "-filter_complex", vgraph, "-map", "[a]", "-c:a", "pcm_s24le", "-ar", "48000",
                        str(voice)], timeout=3600)
-    bgraph = (f"[0:a]volume={bed_db:.1f}dB,aloop=loop=-1:size=2e9,"
+    bgraph = (f"[0:a]volume={bed_db:.1f}dB,"
               f"aformat=channel_layouts=stereo,apad=whole_dur={dur:.3f},atrim=start=0:end={dur:.3f}[a]")
     r2, _o2 = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-stream_loop", "-1", "-i", str(bed),
                        "-filter_complex", bgraph, "-map", "[a]", "-c:a", "pcm_s24le", "-ar", "48000",
                        str(plain)], timeout=3600)
-    dgraph = (f"[0:a]{chain2},asplit=2[v][sc];[v]anullsink;[sc]aformat=channel_layouts=stereo[scs];"
-              f"[1:a]volume={bed_db:.1f}dB,aloop=loop=-1:size=2e9,aformat=channel_layouts=stereo[bed0];"
-              f"[bed0][scs]sidechaincompress=threshold=0.05:ratio=8:attack=20:release=400:makeup=1[duck];"
+    # probe only needs the sidechain: an asplit branch into anullsink made
+    # ffmpeg stop pulling the sidechain ~2.8 s before the end
+    dgraph = (f"[0:a]{chain2},aresample=48000,aformat=channel_layouts=stereo[scs];"
+              f"[1:a]volume={bed_db:.1f}dB,aformat=channel_layouts=stereo[bed0];"
+              f"[bed0][scs]sidechaincompress=threshold=0.03:ratio=3:attack=300:release=1200:makeup=1:knee=8[duck];"
               f"[duck]apad=whole_dur={dur:.3f},atrim=start=0:end={dur:.3f},"
               f"alimiter=limit={tp_lin:.4f}:level=false:attack=1:release=10[a]")
     r3, _o3 = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
@@ -381,6 +452,8 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
     line_starts = [float(t) for t, span in speech_t]
     band = bed_line_gain(mix_sig, vox_sig, partials, sr, line_starts, span=2.0)
     audible_in_mix = bed_line_pass(band)
+    duck_gain = duck_smoothness(plain, ducked, sr=48000)
+    smooth_ok = duck_smooth_ok(duck_gain)
     checks = {
         "exists": bool(Path(bed).is_file()),
         "long_enough": bool(bed_dur + 0.05 >= dur),
@@ -388,6 +461,7 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
         "under_voice": bool(bed_vs_voice is not None and -40.0 <= bed_vs_voice <= -3.0),
         "audible_in_mix": audible_in_mix,
         "ducked": bool(duck_depth is not None and duck_depth >= 2.0),
+        "duck_smooth": smooth_ok,
     }
     out = {
         "applied": True, "in_storyboard": True, "generated": bool(music_info),
@@ -409,6 +483,7 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
         "bed_line_thresholds": {"median_db": BED_LINE_MIN_DB, "each_db": BED_LINE_EACH_DB,
                                 "min_lines": BED_LINE_MIN_LINES, "half_hz": BED_LINE_HALF_HZ},
         "duck_depth_db": duck_depth, "bed_vs_voice_db": bed_vs_voice,
+        "duck_gain": duck_gain, "duck_smooth_ok": smooth_ok,
         "checks": checks, "ok": all(checks.values()),
         "probes": {"voice": str(voice), "bed_plain": str(plain), "bed_ducked": str(ducked)},
         "note": "short-window RMS on probe renders through the same chain; duck depth = "
@@ -567,7 +642,7 @@ def main(argv=None) -> int:
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path), *extra,
                    "-filter_complex", graph, "-map", "0:v?", "-map", "[a]",
                    "-c:v", "copy", "-c:a", "pcm_s24le", "-ar", "48000",
-                   "-shortest", str(out_path)]
+                   str(out_path)]
         else:
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                    "-map", "0:v?", "-map", "0:a:0", "-af", chain2,

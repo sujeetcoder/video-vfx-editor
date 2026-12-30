@@ -461,11 +461,10 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
     title_text = clean(title) or title_from_transcript(transcript)
     end_dur = 3.0
     has_end = bool(title_text) and duration > 8.0
+    end_end = round(duration, 2) if has_end else None
     end_start = round(max(0.0, duration - 3.25), 2) if has_end else None
-    end_end = round(min(duration - 0.25, end_start + end_dur), 2) if has_end else None
     if has_end:
-        end_start = round(min(end_start, duration - 0.25 - 3.0), 2)
-        end_end = round(min(duration - 0.25, end_start + 3.0), 2)
+        end_start = round(min(end_start, max(0.0, end_end - end_dur)), 2)
 
     # the cleanest line that carries the claim becomes the main claim
     longest = max(units, key=_claim_score, default=None)
@@ -693,6 +692,59 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
         "source": source_text or None,
         "relevance": scene_relevance(chosen),
     }
+
+
+def fit_broll_to_cards(transcript: dict, duration: float, inserts: list,
+                       profile: dict | None = None, plan: dict | None = None,
+                       title: str | None = None, broll_requested: int = 0) -> list:
+    """Keep each b-roll window clear of full/behind motion cards.
+
+    A full card hides a b-roll inset completely and a behind card layers over
+    it, so an insert that runs under a card wastes screen time and makes its
+    whoosh land on the wrong picture. Pure function: trim the tail before the
+    card or start after it. An insert shorter than the b-roll minimum (1.5 s)
+    is dropped. The credit source-card may sit on its b-roll, so it is ignored.
+    """
+    rows = [dict(i) for i in (inserts or []) if isinstance(i, dict)]
+    if not rows:
+        return []
+    min_len = 1.5
+    for _ in range(3):
+        picked = scene_plan(transcript, duration, title, profile=profile, plan=plan,
+                            broll_inserts=rows, broll_requested=broll_requested or len(rows))
+        cards = [c for c in (picked.get("scenes") or [])
+                 if c.get("placement") != "inset" and c.get("type") != "source-card"]
+        changed = False
+        fitted = []
+        for ins in rows:
+            d = dict(ins)
+            s = float(d.get("start", d.get("in", 0)) or 0)
+            e = s + float(d.get("dur") or (float(d.get("end", 0) or 0) - s))
+            for c in cards:
+                cs, ce = float(c["start"]), float(c["end"])
+                if ce <= s + 0.02 or cs >= e - 0.02:
+                    continue
+                if e > ce + 0.01 and s <= cs + 0.02:
+                    e = min(e, cs - 0.05)          # ends under the card: trim the tail
+                elif s < cs:
+                    e = min(e, cs - 0.05)          # starts before, ends under: trim
+                else:
+                    s = max(s, ce + 0.06)          # starts under the card: move after
+            s = max(0.0, round(s, 3))
+            e = min(float(duration or e), round(e, 3))
+            dur = round(e - s, 3)
+            if dur < min_len - 1e-6:
+                changed = True
+                continue
+            if abs(s - float(ins.get("start", ins.get("in", 0)) or 0)) > 0.001 or \
+                    abs(dur - float(ins.get("dur") or 0)) > 0.001:
+                changed = True
+            d.update({"start": s, "in": s, "end": e, "out": e, "dur": dur})
+            fitted.append(d)
+        rows = fitted
+        if not changed or not rows:
+            break
+    return rows
 
 
 def _garbled(text: str) -> bool:

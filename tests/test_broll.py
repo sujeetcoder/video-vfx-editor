@@ -239,6 +239,24 @@ def test_zero_broll_inserts_warns_but_does_not_fail_full_frame(tmp_path, monkeyp
     by3 = {g["id"]: g for g in gates3}
     assert by3["broll_full_frame"]["status"] == "pass"
     assert by3["broll_frame_change"]["status"] == "warn"
+    # behind-presenter insert: the gate reads the signal outside the presenter mask
+    behind = dict(ins, layout="behind-presenter",
+                  coverage={"changed": 0.86, "changed_signal": 0.96,
+                            "signal_region": "outside_presenter", "presenter_share": 0.34,
+                            "edge_luma": 30.0, "content_fraction": 0.9, "edge_flatness": 0.4})
+    gates4 = check.broll_gates(tmp_path / "chroma.mp4",
+                               {"inserts": [behind], "requested": 1, "share": 0.1,
+                                "width": 1920, "height": 1080, "frame": {"w": 1920, "h": 1080}},
+                               {"items": [behind]}, 60.0)
+    by4 = {g["id"]: g for g in gates4}
+    assert by4["broll_frame_change"]["status"] == "pass"
+    assert by4["broll_frame_change"]["value"]["regions"] == ["outside_presenter"]
+    weak = dict(behind, coverage=dict(behind["coverage"], changed_signal=0.80))
+    gates5 = check.broll_gates(tmp_path / "chroma.mp4",
+                               {"inserts": [weak], "requested": 1, "share": 0.1,
+                                "width": 1920, "height": 1080, "frame": {"w": 1920, "h": 1080}},
+                               {"items": [weak]}, 60.0)
+    assert {g["id"]: g for g in gates5}["broll_frame_change"]["status"] == "warn"
 
 
 def test_stock_source_limit_and_429_hour_pause(tmp_path, monkeypatch):

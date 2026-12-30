@@ -361,6 +361,10 @@ def build_wav(selection: dict, dest: Path, max_s: float = 0.5,
         return False
     fade_in = min(len(x), int(0.002 * sr))
     x[:fade_in] *= np.linspace(0.0, 1.0, fade_in)
+    # always fade the tail, even when the sample is shorter than the cap: a
+    # Kenney sample can end at full level (maximize_002), which clicks in the mix
+    fade_out = min(len(x), int(0.010 * sr))
+    x[-fade_out:] *= np.linspace(1.0, 0.0, fade_out)
     rms = float(np.sqrt(np.mean(x ** 2)))
     if rms <= 1e-6:
         return False
@@ -370,10 +374,12 @@ def build_wav(selection: dict, dest: Path, max_s: float = 0.5,
         drive = rms * (10.0 ** (TARGET_CREST_DB / 20.0))
         x = drive * np.tanh(x / drive)
         x[:fade_in] *= np.linspace(0.0, 1.0, fade_in)
+        x[-fade_out:] *= np.linspace(1.0, 0.0, fade_out)
     # final safety ceiling and peak normalisation to TARGET_PEAK_DB
     rms2 = float(np.sqrt(np.mean(x ** 2)))
     ceil = rms2 * (10.0 ** ((TARGET_CREST_DB + 0.4) / 20.0))
     x = np.clip(x, -ceil, ceil)
+    x[-fade_out:] *= np.linspace(1.0, 0.0, fade_out)
     peak = float(np.max(np.abs(x)))
     if peak <= 1e-9:
         return False

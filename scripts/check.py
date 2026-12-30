@@ -499,6 +499,211 @@ def audio_tail_gate(path: Path, tol: float = 0.15, floor: float = -45.0) -> list
              "audio.py pads a short track; check the export stream mapping and music/SFX tail"}]
 
 
+_AUDIO_DEFECT_NOTE = ("full-file decode: clipping, exact-silence gaps, start/end clicks; "
+                      "duck gain curve from the bed probes; every SFX/beep wav tail and level")
+
+
+def _decode_audio_signal(path: Path, sr: int = 48000, ch: int = 2):
+    """Decode a full audio stream to float32 (numpy) for the defect scan."""
+    import subprocess
+    import numpy as np
+    proc = subprocess.run([ffmpeg_bin(), "-hide_banner", "-nostdin", "-v", "error", "-i", str(path),
+                           "-vn", "-f", "f32le", "-ac", str(ch), "-ar", str(sr), "-"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1800)
+    if proc.returncode != 0 or not proc.stdout:
+        return None, sr
+    return np.frombuffer(proc.stdout, dtype="<f4").astype("float32").reshape(-1, ch), sr
+
+
+def _wav_signal(path: Path):
+    """Read a PCM wav to float mono (16/24/32-bit), plus its sample rate."""
+    import wave
+    import numpy as np
+    with wave.open(str(path), "rb") as wf:
+        n, ch, sw, sr = wf.getnframes(), wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
+        raw = wf.readframes(n)
+    if sw == 2:
+        a = np.frombuffer(raw, dtype="<i2").astype("float32") / 32768.0
+    elif sw == 3:
+        b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        v = (b[:, 0].astype(np.int32) | (b[:, 1].astype(np.int32) << 8) | (b[:, 2].astype(np.int32) << 16))
+        v = np.where(v >= (1 << 23), v - (1 << 24), v)
+        a = v.astype("float32") / float(1 << 23)
+    elif sw == 4:
+        a = np.frombuffer(raw, dtype="<i4").astype("float32") / float(1 << 31)
+    else:
+        raise ValueError(f"unsupported sample width {sw}")
+    return a.reshape(-1, ch).mean(axis=1), sr
+
+
+def _sig_db(x) -> float:
+    import numpy as np
+    if len(x) == 0:
+        return -120.0
+    return float(20.0 * np.log10(max(float(np.sqrt(np.mean(np.square(x)))), 1e-9)))
+
+
+def audio_quality_gate(state: dict, path: Path) -> list:
+    """Audible-defect gate on the delivered file and its sound sources.
+
+    Existing gates check loudness, true peak, SFX audibility and bed presence.
+    This one checks what those numbers miss: clipped samples, digital-silence
+    dropouts, a cut-off start/end click, robotic ducking (large 20 ms gain
+    steps in the bed), and SFX/beep wavs whose tail stops at full level
+    (an audible click). Measured on the real output file and the real wavs.
+    """
+    try:
+        import numpy as np
+    except ImportError:
+        return [{"id": "audio_quality", "status": "warn", "value": "numpy unavailable",
+                 "target": _AUDIO_DEFECT_NOTE, "fix": "install numpy for the audio defect gate"}]
+    from audio import duck_smooth_ok  # noqa: E402 - local helper
+    sr = 48000
+    out = {"output": {}, "ducking": {}, "sfx_tails": [], "sfx_under_voice": {}, "beeps": {}}
+    ok = True
+    arr, sr = _decode_audio_signal(path, sr=sr, ch=2)
+    if arr is None or len(arr) < sr // 2:
+        return [{"id": "audio_quality", "status": "fail", "value": "output audio unreadable",
+                 "target": _AUDIO_DEFECT_NOTE, "fix": "re-run audio.py and export.py; check the audio stream"}]
+    abs_a = np.abs(arr)
+    peak = float(abs_a.max())
+    clipped = int((abs_a >= 0.999).sum())
+    whole_db = _sig_db(arr)
+    # exact digital silence runs >= 50 ms (a dropout a viewer hears as a gap)
+    z = (abs_a.max(axis=1) < 1e-6).astype(np.int8)
+    edges = np.diff(np.concatenate(([0], z, [0])))
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    runs = [(round(float(a) / sr, 3), round(float(b) / sr, 3))
+            for a, b in zip(starts, ends) if (b - a) / sr >= 0.05]
+    tail = arr[-int(0.020 * sr):]
+    head = arr[:int(0.020 * sr)]
+    tail_db, head_db = _sig_db(tail), _sig_db(head)
+    end_step = float(np.abs(np.diff(arr[-int(0.050 * sr):, 0])).max()) if len(arr) > sr // 10 else 0.0
+    start_step = float(np.abs(np.diff(arr[:int(0.050 * sr), 0])).max()) if len(arr) > sr // 10 else 0.0
+    first_abs = float(np.abs(arr[0]).max()) if len(arr) else 0.0
+    last_abs = float(np.abs(arr[-1]).max()) if len(arr) else 0.0
+    # a click at the cut is a boundary sample far from zero, not the normal
+    # waveform slope of loud speech or high-frequency effects
+    tail_ok = last_abs <= 0.05 and tail_db <= whole_db - 6.0
+    start_ok = first_abs <= 0.05
+    out["output"] = {"duration_s": round(len(arr) / sr, 3), "sample_peak": round(peak, 4),
+                     "clipped_samples": clipped, "whole_rms_db": round(whole_db, 2),
+                     "silence_runs_ge_50ms": runs, "head20_rms_db": round(head_db, 2),
+                     "tail20_rms_db": round(tail_db, 2), "start_step": round(start_step, 4),
+                     "end_step": round(end_step, 4), "first_sample": round(first_abs, 4),
+                     "last_sample": round(last_abs, 4), "tail_fade_ok": tail_ok,
+                     "start_clean_ok": start_ok}
+    out["output"]["ok"] = bool(clipped == 0 and not runs and tail_ok and start_ok)
+    ok = ok and out["output"]["ok"]
+
+    astage = (state.get("stages") or {}).get("audio") or {}
+    art = state.get("artifacts") or {}
+    # ducking: the gain curve itself (the old sidechain pumped ~10 dB in 20 ms)
+    music_path = astage.get("music")
+    mdata = read_json(Path(music_path), {}) if music_path and Path(music_path).is_file() else {}
+    if mdata.get("applied"):
+        dg = mdata.get("duck_gain") or {}
+        duck_ok = bool(mdata.get("checks", {}).get("duck_smooth")) and duck_smooth_ok(dg)
+        out["ducking"] = {"applied": True, "smooth_ok": duck_ok, **(dg or {})}
+    else:
+        duck_ok = True
+        out["ducking"] = {"applied": False, "skipped": "no music bed in this run", "smooth_ok": True}
+    ok = ok and duck_ok
+
+    # SFX wavs: a tail that stops at full level clicks in the mix; also check
+    # that every delivered effect sits under the voice (no SFX too loud)
+    delivery_path = astage.get("delivery")
+    delivery = read_json(Path(delivery_path), {}) if delivery_path and Path(delivery_path).is_file() else {}
+    plan_path = art.get("sfx")
+    sfx_plan = read_json(Path(plan_path), {}) if plan_path and Path(plan_path).is_file() else {}
+    lib_dir = Path(delivery_path).parent if delivery_path else (Path(plan_path).parent if plan_path else None)
+    used = sorted({str(p.get("sound") or p.get("type") or "") for p in (sfx_plan.get("placements") or [])})
+    sfx_rows, sfx_ok = [], True
+    for kind in used:
+        wav = lib_dir / f"{kind}.wav" if lib_dir else None
+        row = {"type": kind, "ok": False}
+        if wav and wav.is_file():
+            try:
+                sig, wsr = _wav_signal(wav)
+                pk = float(np.abs(sig).max()) if len(sig) else 0.0
+                pk_db = float(20.0 * np.log10(max(pk, 1e-9)))
+                n2, n10, n5 = max(1, int(0.002 * wsr)), max(1, int(0.010 * wsr)), max(1, int(0.005 * wsr))
+                tail2_rel = round(_sig_db(sig[-n2:]) - pk_db, 2)
+                end_st = float(np.abs(np.diff(sig[-n10:])).max()) if len(sig) > n10 else 0.0
+                start_st = float(np.abs(np.diff(sig[:n5])).max()) if len(sig) > n5 else 0.0
+                # boundary amplitude, not sample slope: bright high-frequency
+                # swooshes swing widely inside the waveform by design
+                start_rel = round(float(abs(sig[0])) / max(pk, 1e-9), 4) if len(sig) else 0.0
+                end_rel = round(float(abs(sig[-1])) / max(pk, 1e-9), 4) if len(sig) else 0.0
+                cok = bool(len(sig) > 0 and pk <= 0.999 and tail2_rel <= -10.0
+                           and start_rel <= 0.05 and end_rel <= 0.05)
+                row = {"type": kind, "peak_db": round(pk_db, 2),
+                       "tail2ms_vs_peak_db": tail2_rel, "end_step": round(end_st, 4),
+                       "start_step": round(start_st, 4), "start_sample_rel": start_rel,
+                       "end_sample_rel": end_rel, "clipped": bool(pk > 0.999), "ok": cok}
+            except Exception as exc:  # noqa: BLE001 - unreadable wav is a failure row
+                row = {"type": kind, "ok": False, "reason": str(exc)[:80]}
+        else:
+            row = {"type": kind, "ok": False, "reason": "wav missing"}
+        sfx_rows.append(row)
+        sfx_ok = sfx_ok and row["ok"]
+    out["sfx_tails"] = sfx_rows
+    ok = ok and sfx_ok
+    drows = delivery.get("rows") or []
+    deltas = [float(r["delta_db"]) for r in drows if r.get("delta_db") is not None]
+    max_delta = round(max(deltas), 2) if deltas else None
+    under_ok = not drows or (max_delta is not None and max_delta <= 0.05)
+    out["sfx_under_voice"] = {"rows": len(drows), "max_delta_db": max_delta, "ok": under_ok}
+    ok = ok and under_ok
+
+    # bleeps: every beep wav must fade out and finish inside the video
+    bleep_path = art.get("bleep")
+    bdata = read_json(Path(bleep_path), {}) if bleep_path and Path(bleep_path).is_file() else {}
+    hits = [h for h in (bdata.get("hits") or []) if isinstance(h.get("beep"), dict)]
+    vdur = round(len(arr) / sr, 3)
+    brows, beep_ok = [], True
+    for h in hits:
+        b = h["beep"]
+        bp = Path(str(b.get("file") or ""))
+        row = {"word": h.get("word"), "at": b.get("at"), "duration": b.get("duration"), "ok": False}
+        if bp.is_file():
+            try:
+                sig, wsr = _wav_signal(bp)
+                pk = float(np.abs(sig).max()) if len(sig) else 0.0
+                pk_db = float(20.0 * np.log10(max(pk, 1e-9)))
+                n2, n10 = max(1, int(0.002 * wsr)), max(1, int(0.010 * wsr))
+                tail_rel = round(_sig_db(sig[-n2:]) - pk_db, 2)
+                end_st = float(np.abs(np.diff(sig[-n10:])).max()) if len(sig) > n10 else 0.0
+                ends_at = float(b.get("at") or 0) + float(b.get("duration") or 0)
+                row.update({"tail2ms_vs_peak_db": tail_rel, "end_step": round(end_st, 4),
+                            "ends_at": round(ends_at, 3), "inside_video": bool(ends_at <= vdur + 0.05),
+                            "ok": bool(tail_rel <= -10.0 and end_st <= 0.05 and ends_at <= vdur + 0.05)})
+            except Exception as exc:  # noqa: BLE001 - unreadable beep is a failure row
+                row["reason"] = str(exc)[:80]
+        else:
+            row["reason"] = "beep file missing"
+        brows.append(row)
+        beep_ok = beep_ok and row["ok"]
+    out["beeps"] = {"hits": len(brows), "rows": brows, "ok": beep_ok}
+    ok = ok and beep_ok
+
+    fails = []
+    if not out["output"].get("ok"):
+        fails.append("output clipping/silence/start-end fade")
+    if not duck_ok:
+        fails.append("ducking pumping (20 ms bed gain step > 4 dB or probe cut short)")
+    if not sfx_ok:
+        fails.append("SFX wav tail ends loud / clicks")
+    if not under_ok:
+        fails.append("an SFX sits above the voice")
+    if not beep_ok:
+        fails.append("bleep beep cut off or missing")
+    fix = ("read audio_quality: smooth the sidechain in audio.py, keep the Kenney tail fade in "
+           "kenney.py, lower sfx gain in sfx.py") if fails else None
+    return [{"id": "audio_quality", "status": "pass" if ok else "fail", "value": out,
+             "target": _AUDIO_DEFECT_NOTE, "fix": fix}]
+
+
 FIXTURE = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "hindi_30_words.json"
 
 
@@ -797,6 +1002,9 @@ def textbehind_gates(state: dict) -> list:
     ok = bool(proof.get("ok"))
     if data.get("effect") == "card_behind":
         card = data.get("behind_card") or {}
+        clear = proof.get("text_clear") or data.get("text_clear") or {}
+        clear_ok = bool(clear.get("ok"))
+        ok = ok and clear_ok
         return [
             {"id": "text_behind", "status": "pass",
              "value": "skipped: no text-behind card in this profile",
@@ -809,6 +1017,17 @@ def textbehind_gates(state: dict) -> list:
                        "outside_px": proof.get("outside_px"), "inside_px": proof.get("inside_px")},
              "target": "card visible behind the presenter; presenter pixels stay in front",
              "fix": None if ok else "check the chroma mask and the behind card compose in textbehind.py"},
+            {"id": "motion_behind_text_clear", "status": "pass" if clear_ok else "fail",
+             "value": {"keepout": data.get("keepout"),
+                       "frames_checked": clear.get("frames_checked"),
+                       "text_px": clear.get("text_px"),
+                       "text_in_presenter_px": clear.get("text_in_presenter_px"),
+                       "text_in_presenter_share": clear.get("text_in_presenter_share"),
+                       "reason": clear.get("reason")},
+             "target": "no label pixel of a behind card falls inside the presenter mask "
+                       "(share <= 0.005 across the card window)",
+             "fix": None if clear_ok else
+             "reserve a clear box around the presenter silhouette and fit the card inside it in textbehind.py"},
         ]
     return [{"id": "text_behind", "status": "pass" if ok else "fail",
              "value": {k: proof.get(k) for k in ("outside_silhouette", "hidden_behind_person",
@@ -1333,6 +1552,50 @@ def motion_gates(state: dict) -> list:
 
     checks.append({"id": "motion_from_transcript", "status": "pass" if data.get("driven_by") else "warn",
                    "value": data.get("driven_by") or "fixed times", "target": "asr transcript"})
+
+    # a full or behind card must never sit on top of a b-roll insert: the viewer
+    # would lose the b-roll and the matching whoosh would land on the wrong picture
+    bman = ((state.get("stages") or {}).get("broll") or {}).get("manifest")
+    br_ins = read_json(Path(bman), {}).get("inserts") or [] if bman and Path(bman).is_file() else []
+    overlaps = []
+    for ins in br_ins:
+        bs = float(ins.get("start", ins.get("in", 0)) or 0)
+        be = float(ins.get("end", ins.get("out", 0)) or 0) or bs + float(ins.get("dur") or 0)
+        for c in cards:
+            if c.get("type") == "source-card" or c.get("placement") == "inset":
+                continue
+            cs, ce = float(c.get("start") or 0), float(c.get("end") or 0)
+            ov = min(be, ce) - max(bs, cs)
+            if ov > 0.02:
+                overlaps.append({"broll": [round(bs, 2), round(be, 2)], "card": c.get("type"),
+                                 "card_span": [round(cs, 2), round(ce, 2)],
+                                 "overlap_s": round(ov, 2)})
+    checks.append({"id": "motion_broll_overlap", "status": "pass" if not overlaps else "fail",
+                   "value": {"inserts": len(br_ins), "cards": len(cards), "overlaps": overlaps},
+                   "target": "no full/behind motion card overlaps a b-roll insert; the credit source-card may sit on it",
+                   "fix": None if not overlaps else
+                   "fit b-roll windows around cards with _scenes.fit_broll_to_cards (b-roll, storyboard, sfx)"})
+
+    # the closing card must hold to the last frame: an early exit flashes the presenter
+    vid_dur = float(data.get("duration") or 0)
+    end_cards = [c for c in cards if c.get("type") == "end-card"]
+    if not end_cards:
+        checks.append({"id": "motion_end_card_hold", "status": "pass",
+                       "value": "no end-card in this run",
+                       "target": "the end card holds to the last frame", "fix": None})
+    else:
+        erows = []
+        for c in end_cards:
+            ce = float(c.get("end") or 0)
+            erows.append({"start": c.get("start"), "end": c.get("end"),
+                          "video_duration": vid_dur,
+                          "reaches_end": bool(vid_dur and ce >= vid_dur - 0.05)})
+        eok = all(r["reaches_end"] for r in erows)
+        checks.append({"id": "motion_end_card_hold", "status": "pass" if eok else "fail",
+                       "value": erows,
+                       "target": "end card ends at the last video frame (no presenter flash at the tail)",
+                       "fix": None if eok else
+                       "clamp end-card end to the real duration in graphics.py; keep the last frame held in render.mjs"})
     checks.append(motion3d_gate(data))
     return checks
 
@@ -1586,6 +1849,9 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
                    and int(i["rect"]["w"]) == width and int(i["rect"]["h"]) == height
                    for i in full)
     coverage = [round(float((i.get("coverage") or {}).get("changed") or 0), 3) for i in full]
+    signals = [round(float((i.get("coverage") or {}).get(
+        "changed_signal", (i.get("coverage") or {}).get("changed")) or 0), 3) for i in full]
+    regions = [str((i.get("coverage") or {}).get("signal_region") or "whole_frame") for i in full]
     edges = [float((i.get("coverage") or {}).get("edge_luma") or 0) for i in full]
     content = [float((i.get("coverage") or {}).get("content_fraction")
                      if (i.get("coverage") or {}).get("content_fraction") is not None else -1) for i in full]
@@ -1597,9 +1863,11 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
              "frame_changed": coverage, "edge_luma": edges},
             ">= 90% of the frame is real content, no bars",
             "the insert has real bars or letterboxing; pick a full-frame clip")
-        add("broll_frame_change", bool(coverage) and min(coverage) >= 0.90,
-            {"frame_changed": coverage, "edge_luma": edges},
-            "signal only: share of pixels changed from the presenter frame",
+        add("broll_frame_change", bool(signals) and min(signals) >= 0.90,
+            {"frame_changed": signals, "whole_frame": coverage, "regions": regions,
+             "edge_luma": edges},
+            "signal only: share of pixels changed from the presenter frame; "
+            "for a behind-presenter insert measured outside the presenter mask",
             "a low value can be a dark full-frame clip; check content_fraction before rejecting",
             warn_only=True)
     hero = [i for i in inserts if i.get("layout") == "hero-circle"]
@@ -1805,6 +2073,7 @@ def main(argv=None) -> int:
             checks = evaluate(result, result["loudness"], result["black"], result["freeze"],
                               result["caption_report"], plan, sidecar)
             checks += audio_tail_gate(p)
+            checks += audio_quality_gate(state, p)
             manifest_path, credits_path = find_broll(state)
             if manifest_path and credits_path:
                 checks += broll_gates(p, read_json(manifest_path, {}), read_json(credits_path, {}),

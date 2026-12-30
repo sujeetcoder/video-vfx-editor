@@ -74,6 +74,12 @@ def main(argv=None) -> int:
         picks = analyze_picks(root, plan, transcript, duration, count,
                               topic=cfg.get("query"), dry_run=args.dry_run)
         inserts = picks.get("inserts") or []
+        prof = (plan.get("profile") or {}).get("numbers") or {}
+        # b-roll never plays under a full or behind card: trim/move the insert
+        # window before the cards and the storyboard rows are written
+        from _scenes import fit_broll_to_cards  # noqa: E402 - local helper
+        inserts = fit_broll_to_cards(transcript, duration, inserts, profile=prof,
+                                     plan=plan, broll_requested=count)
         # a source card needs a real source: the credit of the first b-roll pick
         source = None
         if inserts:
@@ -82,7 +88,6 @@ def main(argv=None) -> int:
                       f"{first.get('provider')} \u2014 {first.get('license')}")
 
         # ---- scene picker: one three.js graphic per line that needs support ---
-        prof = (plan.get("profile") or {}).get("numbers") or {}
         picked = scene_plan(transcript, duration, None, profile=prof, plan=plan,
                             broll_inserts=inserts, broll_requested=count,
                             source=source)

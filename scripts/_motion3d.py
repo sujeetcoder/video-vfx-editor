@@ -64,7 +64,7 @@ def pick_3d(cards: list) -> tuple[list, list]:
 @heavy_step("three.js")
 def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
                 width: int = 1920, height: int = 1080, fps: int = 30,
-                face_box: str | None = None) -> dict:
+                face_box: str | None = None, keepout: str | None = None) -> dict:
     """Render one card to a PNG sequence. Returns the marker from the renderer."""
     paths = renderer(root)
     if not paths:
@@ -98,6 +98,9 @@ def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
     # full-screen cards cover the whole frame (captions are cut in caption.py)
     if face_box:
         cmd += ["--face", str(face_box)]
+    # clear box around a presenter silhouette: fit every label inside it
+    if keepout:
+        cmd += ["--keepout", str(keepout)]
     # local icon set first, then Kenney; built-in shapes stay when both are missing
     icon_local = None
     if scene == "icon":

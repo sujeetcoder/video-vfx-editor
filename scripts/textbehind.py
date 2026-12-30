@@ -104,6 +104,129 @@ def gray_frame(path: Path, ts: float, width: int = 320) -> list:
     return list(raw)
 
 
+def presenter_clear_rect(mask: Path, start: float, end: float, width: int, height: int,
+                         margin_frac: float = 0.014, step: float = 0.08) -> list | None:
+    """Largest clear box around the presenter silhouette over a card window.
+
+    The union of the mask over the whole window tells where the presenter can
+    be; the box is searched inside the safe area above the caption band and is
+    shrunk by a margin so labels keep real clearance. No model: the chroma
+    stage's mask is the source of truth.
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    if not mask.is_file():
+        return None
+    cap = cv2.VideoCapture(str(mask))
+    union = None
+    t = float(start) + 0.05
+    while t <= float(end) - 0.02:
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+        ok, frame = cap.read()
+        if ok and frame is not None:
+            g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            b = (g > 200).astype(np.uint8)
+            union = b if union is None else (union | b)
+        t += step
+    cap.release()
+    if union is None:
+        return None
+    margin = max(10, int(round(width * margin_frac)))
+    if margin > 0:
+        k = 2 * margin + 1
+        union = cv2.dilate(union, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    side, top, bottom = int(width * 0.06), int(height * 0.08), int(height * 0.08)
+    cap_top = int(height * 0.72) - 10          # captions live below this line
+    x0, y0 = side, top
+    x1, y1 = width - side, min(height - bottom, cap_top)
+    if x1 - x0 < 80 or y1 - y0 < 80:
+        return None
+    occ = union[y0:y1, x0:x1] > 0
+    h, w = occ.shape
+    heights = np.zeros(w, dtype=np.int32)
+    best_area, best = 0, None
+    for yy in range(h):
+        heights = np.where(occ[yy], 0, heights + 1)
+        stack = []
+        for xx in range(w + 1):
+            cur = int(heights[xx]) if xx < w else 0
+            while stack and int(heights[stack[-1]]) >= cur:
+                hh = int(heights[stack.pop()])
+                left = stack[-1] + 1 if stack else 0
+                ww = xx - left
+                if hh * ww > best_area:
+                    best_area = hh * ww
+                    best = [x0 + left, y0 + yy - hh + 1, x0 + xx, y0 + yy + 1]
+            stack.append(xx)
+    if not best:
+        return None
+    if (best[2] - best[0]) < width * 0.22 or (best[3] - best[1]) < height * 0.25:
+        return None
+    return [int(v) for v in best]
+
+
+def text_clear_proof(frames_dir: Path, mask: Path, start: float, end: float,
+                     fps: int = 30, samples: int = 5, width: int = 960) -> dict:
+    """Every bright label pixel of the behind card sits outside the presenter mask.
+
+    Sampled on rendered frames across the readable hold, not one still: the
+    presenter moves, and a label may only be covered late in the card window.
+    Text is the near-white neutral type; coloured kickers/accents and the dark
+    panel/backdrop cannot match it, so the test stays independent of the plate.
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return {"ok": False, "reason": "cv2/numpy unavailable"}
+    cap = cv2.VideoCapture(str(mask))
+    dur = max(0.1, float(end) - float(start))
+    times = [float(start) + dur * f for f in np.linspace(0.16, 0.84, samples)]
+    text_total = inside_total = 0
+    checked = 0
+    per_frame = []
+    for t in times:
+        idx = int(round((t - float(start)) * fps)) + 1
+        png = frames_dir / f"{idx:04d}.png"
+        if not png.is_file():
+            continue
+        img = cv2.imread(str(png), cv2.IMREAD_COLOR)
+        if img is None:
+            continue
+        h, w = img.shape[:2]
+        sw = width
+        sh = int(round(h * sw / max(w, 1)))
+        small = cv2.resize(img, (sw, sh), interpolation=cv2.INTER_AREA)
+        b, g, r = small[:, :, 0].astype(np.int16), small[:, :, 1].astype(np.int16), small[:, :, 2].astype(np.int16)
+        luma = (0.114 * b + 0.587 * g + 0.299 * r)
+        hi = np.maximum(np.maximum(r, g), b)
+        lo = np.minimum(np.minimum(r, g), b)
+        is_text = (luma >= 150) & ((hi - lo) <= 46)
+        cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000.0)
+        ok, mframe = cap.read()
+        if not ok or mframe is None:
+            continue
+        mg = cv2.cvtColor(mframe, cv2.COLOR_BGR2GRAY)
+        msmall = cv2.resize(mg, (sw, sh), interpolation=cv2.INTER_AREA)
+        person = msmall >= 200
+        text_total += int(is_text.sum())
+        inside_total += int((is_text & person).sum())
+        checked += 1
+        per_frame.append({"t": round(t, 2), "text_px": int(is_text.sum()),
+                          "inside_px": int((is_text & person).sum())})
+    cap.release()
+    share = round(inside_total / max(text_total, 1), 4)
+    ok = checked > 0 and text_total >= 200 and share <= 0.005
+    return {"ok": ok, "frames_checked": checked, "text_px": text_total,
+            "text_in_presenter_px": inside_total, "text_in_presenter_share": share,
+            "frames": per_frame,
+            "reason": ("all behind-card label pixels are clear of the presenter mask" if ok else
+                       "behind-card text falls inside the presenter mask")}
+
+
 def behind_proof(out_path: Path, card_png: Path, plain: Path, mask: Path, ts: float,
                  width: int = 480) -> dict:
     """Card visible outside the silhouette, presenter in front inside it."""
@@ -222,11 +345,13 @@ def main(argv=None) -> int:
         behind_card = None
         if args.from_plan and not args.text:
             try:
-                from _scenes import broll_summary, normalize_card, scene_plan  # noqa: E402
+                from _scenes import broll_summary, fit_broll_to_cards, normalize_card, scene_plan  # noqa: E402
                 inserts, requested = broll_summary(state, plan)
                 asr_path = (state.get("artifacts") or {}).get("asr")
                 tr = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
                 prof = (plan.get("profile") or {}).get("numbers") or {}
+                inserts = fit_broll_to_cards(tr, duration, inserts, profile=prof, plan=plan,
+                                             broll_requested=requested)
                 picked = scene_plan(tr, duration, profile=prof, plan=plan,
                                     broll_inserts=inserts, broll_requested=requested)
                 cands = [c for c in (picked.get("scenes") or []) if c.get("placement") == "behind"]
@@ -253,8 +378,15 @@ def main(argv=None) -> int:
                 start = float(behind_card["start"])
                 end = float(behind_card["end"])
                 frames_dir = work / "motion3d-behind"
+                # keep every label clear of the presenter: fit the content into
+                # the largest clear box around the silhouette over the window
+                keepout_rect = presenter_clear_rect(mask, start, end, width, height)
+                keepout = (f"{keepout_rect[0]},{keepout_rect[1]},{keepout_rect[2]},{keepout_rect[3]}"
+                           if keepout_rect else None)
+                if not keepout:
+                    log("WARN textbehind: no clear box around the presenter; card renders full-frame")
                 marker = render_card(root, card, frames_dir, fonts=fonts_dir(root),
-                                     width=width, height=height, fps=30)
+                                     width=width, height=height, fps=30, keepout=keepout)
                 pos = frame_path(frames_dir, marker, "peak")
                 card_png = Path(pos) if pos else frames_dir / "0001.png"
                 out_path = Path(args.out) if args.out else work / "textbehind.mp4"
@@ -282,17 +414,24 @@ def main(argv=None) -> int:
                 run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", f"{mid:.3f}",
                          "-i", str(path), "-frames:v", "1", str(plain)], timeout=600)
                 proof = behind_proof(out_path, card_png, plain, mask, mid)
+                clear = text_clear_proof(frames_dir, mask, start, end)
+                proof["text_clear"] = clear
+                proof["ok"] = bool(proof.get("ok") and clear.get("ok"))
                 sidecar = work / "textbehind.json"
                 write_json(sidecar, {"effect": "card_behind", "text": card.get("text") or "",
                                      "behind_card": behind_card, "marker": marker,
                                      "frames_dir": str(frames_dir), "frame": str(grab),
                                      "plate": str(card_png), "mask": str(mask),
+                                     "keepout": keepout, "text_clear": clear,
                                      "start": start, "end": end, "mid": mid,
                                      "proof": proof})
                 record_stage(root, state, "textbehind", out_path, start=start, end=end,
                              frame=str(grab), manifest=str(sidecar))
                 run.add_check("motion_behind_presenter", "pass" if proof.get("ok") else "fail", proof,
                               "the card plays behind the presenter and the presenter stays in front")
+                run.add_check("motion_behind_text_clear",
+                              "pass" if clear.get("ok") and keepout else "fail", clear,
+                              "no behind-card label pixel falls inside the presenter mask")
                 if not args.json:
                     print(f"card behind the presenter {start:.1f}-{end:.1f}s -> {out_path}")
                 run.ok(output=str(out_path), artifacts=[str(out_path), str(grab), str(sidecar)],

@@ -52,6 +52,13 @@ const FACE_BOX = (() => {
   const p = String(args.face || "").split(",").map(Number);
   return p.length === 4 && p.every(Number.isFinite) ? p : null;
 })();
+// keep-out box (x0,y0,x1,y1 in full-frame pixels): the clear area around a
+// presenter silhouette. Content shrinks and shifts to fit inside it while the
+// opaque backdrop stays full-bleed behind the presenter.
+const KEEPOUT = (() => {
+  const p = String(args.keepout || "").split(",").map(Number);
+  return p.length === 4 && p.every(Number.isFinite) && p[2] > p[0] && p[3] > p[1] ? p : null;
+})();
 const TEXT = String(args.text || "यह एक टेस्ट है");
 const KICKER = String(args.kicker || "");
 const A_TEXT = String(args.a || "पहले");
@@ -532,10 +539,12 @@ const easeOutCubic = (p) => 1 - Math.pow(1 - clamp01(p), 3);
 const easeInOutCubic = (p) => { const x = clamp01(p); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
 function easeOutBack(p, s = 1.25) { const t = clamp01(p) - 1; return 1 + (s + 1) * t * t * t + s * t * t; }
 
-function entranceState(t, entrance, exit) {
+function entranceState(t, entrance, exit, hold = false) {
   const e = easeOutBack(clamp01(t / entrance), 1.05);
   const er = easeOutCubic(clamp01(t / (entrance + 0.10)));
-  const out = clamp01((DUR - t - 1 / FPS) / exit);
+  // an end card holds to the last frame: no exit fade that would flash the
+  // presenter for the last fraction of a second
+  const out = hold ? 1 : clamp01((DUR - t - 1 / FPS) / exit);
   const eo = easeInOutSine(out);
   // visible from the very first frame, but clearly small: the pop finishes at `entrance`
   const fade = Math.min(0.55 + 0.45 * clamp01(t / Math.max(0.08, entrance * 0.45)), eo);
@@ -1487,7 +1496,7 @@ function buildEndCard() {
     planes: ["kicker", "main", "detail accent bar"],
     accentLines: 4, particles: 20, stagger: 0.16,
     cameraMode: "orbit-wide", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with wide 0.60 rad orbit`,
-    entrance: 0.30, exit: 0.32, scale: (FULL ? 1.00 : 0.42) * PK, rise: 0.78,
+    entrance: 0.30, exit: 0.32, scale: (FULL ? 1.00 : 0.42) * PK, rise: 0.78, hold: true,
     update(t, s, fade) {
       g.position.set(0.42 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.78 * (1 - s.e) + 0.012 * Math.sin(t * 1.7) - 0.03 * (1 - s.eo), -0.35 * (1 - s.er));
       g.rotation.set(0.34 * (1 - s.er), -0.44 * (1 - s.er) + 0.025 * Math.sin(t * 0.9), 0.018 * Math.sin(t * 0.65));
@@ -1585,7 +1594,7 @@ function placeCamera(t, mode) {
 
 let currentAdj = null;   // adaptive placement for an inset card (face clear / safe area)
 function setTime(t) {
-  const s = entranceState(t, built.entrance, built.exit);
+  const s = entranceState(t, built.entrance, built.exit, Boolean(built.hold));
   built.update(t, s, s.fade);
   group.scale.multiplyScalar(popScale(s));
   if (currentAdj) {
@@ -1641,7 +1650,7 @@ function boxOverlapArea(a, b) {
 }
 
 // measure the foreground only (hide the opaque backdrop/vignette)
-function measureFg(t, adj) {
+function measureFg(t, adj, alphaMin = 8) {
   const savedAdj = currentAdj;
   currentAdj = adj;
   const bd = backdrop.visible, vg = vignette.visible;
@@ -1657,7 +1666,7 @@ function measureFg(t, adj) {
   for (let y = 0; y < H; y += 1) {
     const row = (H - 1 - y) * W * 4;
     for (let x = 0; x < W; x += 1) {
-      if (raw[row + x * 4 + 3] > 8) {
+      if (raw[row + x * 4 + 3] > alphaMin) {
         alphaPx += 1;
         if (x < mnX) mnX = x;
         if (x > mxX) mxX = x;
@@ -1736,6 +1745,75 @@ if (LAYOUT === "inset") {
               scale: chosen.scale },
     fg_bbox: chosen.bbox, probes,
   };
+} else if (KEEPOUT) {
+  // Fit the whole foreground (all labels and nodes) inside the clear box
+  // around the presenter silhouette. The backdrop stays full-bleed, so the
+  // card still plays behind the presenter while no label is hidden by it.
+  const pad = 14;
+  const box = [KEEPOUT[0] + pad, KEEPOUT[1] + pad, KEEPOUT[2] - pad, KEEPOUT[3] - pad];
+  const probeTimes = [DUR * 0.18, DUR * 0.5, DUR * 0.82];
+  // only solid content (panel, labels, chips) has to fit: the soft shadow and
+  // glow may slip under the presenter without hiding any text
+  const SOLID = 140;
+  const unionBox = (adj, alphaMin = SOLID) => {
+    let u = null;
+    for (const tt of probeTimes) {
+      const m = measureFg(tt, adj, alphaMin);
+      if (!m.bbox) continue;
+      u = u ? [Math.min(u[0], m.bbox[0]), Math.min(u[1], m.bbox[1]),
+               Math.max(u[2], m.bbox[2]), Math.max(u[3], m.bbox[3])] : m.bbox;
+    }
+    return u;
+  };
+  let probes = 0;
+  const baseUnion = unionBox(null);
+  const basePeak = measureFg(peakT, null, SOLID);
+  probes += probeTimes.length + 1;
+  if (baseUnion && basePeak.bbox) {
+    const bw = box[2] - box[0], bh = box[3] - box[1];
+    const sc = Math.min(1, (bw / Math.max(1, baseUnion[2] - baseUnion[0])),
+      (bh / Math.max(1, baseUnion[3] - baseUnion[1]))) * 0.94;
+    // calibrate world dx/dy against the peak frame (same time as the probe)
+    const px = measureFg(peakT, { dx: 0.5, dy: 0, scale: 1 }, SOLID);
+    const py = measureFg(peakT, { dx: 0, dy: 0.5, scale: 1 }, SOLID);
+    probes += 2;
+    const kx = px.bbox ? Math.max(40, (px.bbox[0] - basePeak.bbox[0]) / 0.5) : 220;
+    const ky = py.bbox ? Math.max(40, (basePeak.bbox[3] - py.bbox[3]) / 0.5) : 220;
+    let adj = { dx: 0, dy: 0, scale: sc };
+    let bb = unionBox(adj);
+    probes += probeTimes.length;
+    for (let pass = 0; pass < 6 && bb; pass += 1) {
+      const inside = bb[0] >= box[0] - 2 && bb[1] >= box[1] - 2
+        && bb[2] <= box[2] + 2 && bb[3] <= box[3] + 2;
+      if (inside) break;
+      // shrink if the moving camera makes the content larger at another time
+      const fw = bw / Math.max(1, bb[2] - bb[0]);
+      const fh = bh / Math.max(1, bb[3] - bb[1]);
+      const fac = Math.min(1, fw, fh);
+      if (fac < 0.995) {
+        adj = { dx: adj.dx, dy: adj.dy, scale: adj.scale * fac * 0.97 };
+        bb = unionBox(adj);
+        probes += probeTimes.length;
+        if (!bb) break;
+      }
+      const sx = (box[0] + box[2]) / 2 - (bb[0] + bb[2]) / 2;
+      const sy = (box[1] + box[3]) / 2 - (bb[1] + bb[3]) / 2;
+      adj = { dx: adj.dx + sx / kx, dy: adj.dy - sy / ky, scale: adj.scale };
+      bb = unionBox(adj);
+      probes += probeTimes.length;
+    }
+    if (bb) {
+      const inside = bb[0] >= box[0] - 2 && bb[1] >= box[1] - 2
+        && bb[2] <= box[2] + 2 && bb[3] <= box[3] + 2;
+      currentAdj = { dx: adj.dx, dy: adj.dy, scale: adj.scale };
+      placement = {
+        keepout: KEEPOUT, keepout_safe: box, clear_of_presenter: inside,
+        adjust: { dx: Math.round(adj.dx * 1000) / 1000, dy: Math.round(adj.dy * 1000) / 1000,
+                  scale: Math.round(adj.scale * 1000) / 1000 },
+        fg_bbox: bb, probes,
+      };
+    }
+  }
 }
 
 for (let i = 0; i < frames; i += 1) {

@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import check  # noqa: E402
 from _scenes import (hide_spans_from_cards, scene_plan, sentence_units,  # noqa: E402
-                     CAPTION_BAND_LANDSCAPE)
+                     fit_broll_to_cards, CAPTION_BAND_LANDSCAPE)
 
 
 def _word_list(sentences):
@@ -186,7 +186,7 @@ def _gate_state(tmp_path: Path):
          "start": 10.0, "end": 13.2, "duration": 3.2, "sentence": "समय पर बदलाव जरूरी है।",
          "sentence_s": 10.0, "sentence_e": 12.0, "word_range": [6, 10], "trace": {"words": [6, 10]}},
         {"type": "end-card", "scene": "end-card", "placement": "full", "layout": "full",
-         "start": 25.5, "end": 28.5, "duration": 3.0, "sentence": "अंत में सीख है।",
+         "start": 47.0, "end": 50.0, "duration": 3.0, "sentence": "अंत में सीख है।",
          "sentence_s": 26.0, "sentence_e": 27.4, "word_range": [11, 14], "trace": {"words": [11, 14]}},
     ]
     for c in cards:
@@ -226,10 +226,60 @@ def test_motion_gates_pass_with_full_and_inset_proofs(tmp_path):
     for gid in ("motion_scene_count", "motion_traced", "motion_length", "motion_safe",
                 "motion_caption_band", "motion_caption_overlap", "motion_source_layout",
                 "motion_face_clear", "motion_entrance_pop", "motion_readable_hold",
+                "motion_broll_overlap", "motion_end_card_hold",
                 "motion_coverage", "motion_3d"):
         assert gates[gid]["status"] == "pass", (gid, gates[gid])
     assert gates["motion_scene_count"]["value"]["content_scenes"] == 2
     assert gates["motion_length"]["value"]["profile_limit_s"] == 5.0
+
+
+def test_motion_gates_fail_end_card_short_and_broll_overlap(tmp_path):
+    state, manifest, _marker, work = _gate_state(tmp_path)
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    # the end card stops before the last frame: the presenter would flash
+    for c in data["cards"] + data["cards_3d"]:
+        if c["type"] == "end-card":
+            c["end"] = 49.2
+            c["duration"] = 2.2
+    manifest.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    # a full-screen card sits on top of a b-roll insert
+    bman = work / "broll.json"
+    bman.write_text(json.dumps({"inserts": [
+        {"start": 3.5, "end": 6.5, "layout": "full-frame"}]}), encoding="utf-8")
+    state["stages"]["broll"] = {"manifest": str(bman)}
+    gates = {g["id"]: g for g in check.motion_gates(state)}
+    assert gates["motion_end_card_hold"]["status"] == "fail"
+    assert gates["motion_broll_overlap"]["status"] == "fail"
+    assert gates["motion_broll_overlap"]["value"]["overlaps"]
+
+
+def test_fit_broll_to_cards_keeps_broll_clear_of_cards():
+    tr = _all_types_transcript()
+    plan = {"profile": {"numbers": {"graphic_max_s": 5.0}}}
+    base = scene_plan(tr, 93.84, title="भारत की बात", plan=plan)
+    full = [c for c in base["scenes"]
+            if c["type"] != "source-card" and c.get("placement") != "inset"
+            and c["type"] != "end-card"]
+    assert full
+    target = full[0]
+    # a 4 s insert centred on the card: it must be trimmed or moved off it
+    ins = {"start": round((target["start"] + target["end"]) / 2 - 2.0, 2),
+           "end": round((target["start"] + target["end"]) / 2 + 2.0, 2),
+           "dur": 4.0, "layout": "full-frame"}
+    fitted = fit_broll_to_cards(tr, 93.84, [ins], profile=plan["profile"], plan=plan,
+                                broll_requested=1)
+    for i in fitted:
+        i["start"] = float(i.get("start", i.get("in", 0)))
+        i["end"] = float(i.get("end", i.get("out", 0)))
+        assert i["end"] - i["start"] >= 1.5 - 1e-6
+    picked = scene_plan(tr, 93.84, title="भारत की बात", plan=plan,
+                        broll_inserts=fitted, broll_requested=1)
+    cards = [c for c in picked["scenes"]
+             if c["type"] != "source-card" and c.get("placement") != "inset"]
+    for i in fitted:
+        for c in cards:
+            ov = min(float(i["end"]), float(c["end"])) - max(float(i["start"]), float(c["start"]))
+            assert ov <= 0.02, (i, c["type"], c["start"], c["end"], ov)
 
 
 def test_motion_gates_fail_untraced_long_band_and_short_hold(tmp_path):

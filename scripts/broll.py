@@ -605,20 +605,38 @@ def frame_layout(path: Path, samples: int = 5) -> dict:
             "bars_px": worst["bars_px"], "frame_change": round(change, 4)}
 
 
-def frame_coverage(path: Path, start: float, dur: float, width: int, height: int) -> dict:
-    """Measure the shot: real content fraction, edge flatness and frame change."""
+def frame_coverage(path: Path, start: float, dur: float, width: int, height: int,
+                   mask_path: Path | None = None) -> dict:
+    """Measure the shot: real content fraction, edge flatness and frame change.
+
+    For a behind-presenter insert the presenter silhouette is intentionally the
+    same as the presenter frame (the clip plays behind it), so whole-frame change
+    understates motion. When `mask_path` is given the signal is measured on the
+    pixels outside the presenter mask (white in the chroma mask).
+    """
     try:
         import cv2
         import numpy as np
     except ImportError:
-        return {"changed": None, "edge_luma": None, "content_fraction": None,
+        return {"changed": None, "changed_signal": None, "signal_region": "whole_frame",
+                "presenter_share": None, "edge_luma": None, "content_fraction": None,
                 "edge_flatness": None, "bars_px": {}}
     cap = cv2.VideoCapture(str(path))
-    diffs = []
+    mcap = cv2.VideoCapture(str(mask_path)) if mask_path and Path(mask_path).is_file() else None
+    small_h = int(240 * height / max(width, 1))
+    diffs, masks = [], []
     for t in (max(0.0, start - 0.25), start + dur * 0.5):
         cap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000)
         ok, frame = cap.read()
-        diffs.append(cv2.resize(frame, (240, int(240 * height / max(width, 1)))) if ok else None)
+        diffs.append(cv2.resize(frame, (240, small_h)) if ok else None)
+        if mcap is not None:
+            mcap.set(cv2.CAP_PROP_POS_MSEC, float(t) * 1000)
+            mok, mframe = mcap.read()
+            if mok and mframe is not None:
+                mg = cv2.cvtColor(mframe, cv2.COLOR_BGR2GRAY)
+                masks.append(cv2.resize(mg, (240, small_h), interpolation=cv2.INTER_AREA))
+            else:
+                masks.append(None)
     layouts = []
     for frac in (0.2, 0.5, 0.8):
         cap.set(cv2.CAP_PROP_POS_MSEC, float(start + dur * frac) * 1000)
@@ -628,22 +646,31 @@ def frame_coverage(path: Path, start: float, dur: float, width: int, height: int
             if m.get("content_fraction") is not None:
                 layouts.append(m)
     cap.release()
-    changed = None
-    edge = None
+    if mcap is not None:
+        mcap.release()
+    changed = changed_signal = edge = None
+    signal_region, presenter_share = "whole_frame", 0.0
     if diffs and all(f is not None for f in diffs):
         a, b = diffs[0].astype("float32"), diffs[1].astype("float32")
         diff = np.abs(a - b).mean(axis=2)
         changed = round(float((diff > 10).mean()), 4)
+        changed_signal = changed
+        if len(masks) == 2 and all(m is not None for m in masks):
+            clear = (masks[0] < 40) & (masks[1] < 40)
+            presenter_share = round(float((~clear).mean()), 4)
+            changed_signal = round(float((diff[clear] > 10).mean()), 4) if clear.any() else 0.0
+            signal_region = "outside_presenter"
         gray = b.mean(axis=2)
         ring = max(1, gray.shape[0] // 40)
         edge = float(np.mean([gray[:ring].mean(), gray[-ring:].mean(),
                               gray[:, :ring].mean(), gray[:, -ring:].mean()]))
+    extra = {"changed": changed, "changed_signal": changed_signal,
+             "signal_region": signal_region, "presenter_share": presenter_share,
+             "edge_luma": None if edge is None else round(edge, 2)}
     if not layouts:
-        return {"changed": changed, "edge_luma": None if edge is None else round(edge, 2),
-                "content_fraction": None, "edge_flatness": None, "bars_px": {}}
+        return {**extra, "content_fraction": None, "edge_flatness": None, "bars_px": {}}
     worst = min(layouts, key=lambda x: x["content_fraction"])
-    return {"changed": changed, "edge_luma": None if edge is None else round(edge, 2),
-            "content_fraction": worst["content_fraction"],
+    return {**extra, "content_fraction": worst["content_fraction"],
             "edge_flatness": round(max(float(x["edge_flatness"]) for x in layouts), 4),
             "bars_px": worst["bars_px"], "layout_frames": len(layouts)}
 
@@ -1385,6 +1412,16 @@ def main(argv=None) -> int:
             elif slots and not inserts:
                 log("WARN no b-roll asset could be resolved; the shot is unchanged")
 
+        # b-roll never sits under a full/behind motion card: use the same pure
+        # fit the storyboard and sfx stages apply so the times always agree
+        if inserts:
+            try:
+                from _scenes import fit_broll_to_cards  # noqa: E402 - local helper
+                inserts = fit_broll_to_cards(transcript, duration, inserts,
+                                             profile=(plan.get("profile") or {}).get("numbers") or {},
+                                             plan=plan, broll_requested=count)
+            except Exception as exc:  # noqa: BLE001 - keep the render path alive
+                log(f"WARN b-roll fit skipped: {str(exc)[:120]}")
         share = sum(float(i["dur"]) for i in inserts) / duration if duration else 0.0
         used_ids = {str(i.get("source") or i.get("path") or i.get("title") or "") for i in inserts}
         # One line per pick: the sentence it sits on, the clip title, why it passed.
@@ -1459,9 +1496,12 @@ def main(argv=None) -> int:
 
         for ins in inserts:
             ins["url_status"] = 200 if args.dry_run else url_ok(ins.get("source"))
+            bmask = None
+            if ins.get("layout") == "behind-presenter" and (ins.get("behind") or {}).get("mask"):
+                bmask = Path(ins["behind"]["mask"])
             ins["coverage"] = ({} if args.dry_run else
                                frame_coverage(out_path, float(ins["start"]), float(ins["dur"]),
-                                              width, height))
+                                              width, height, mask_path=bmask))
         frame_reports = []
         for ins in inserts:
             fc, cov = ins.get("frame_check") or {}, ins.get("coverage") or {}
@@ -1470,6 +1510,9 @@ def main(argv=None) -> int:
                                   "content_fraction": cov.get("content_fraction", fc.get("content_fraction")),
                                   "edge_flatness": cov.get("edge_flatness", fc.get("edge_flatness")),
                                   "frame_change": cov.get("changed"),
+                                  "frame_change_signal": cov.get("changed_signal"),
+                                  "signal_region": cov.get("signal_region"),
+                                  "presenter_share": cov.get("presenter_share"),
                                   "frame_change_clip": fc.get("frame_change")})
         for r in rejected:
             if r.get("content_fraction") is not None or r.get("frame_check"):
@@ -1535,12 +1578,17 @@ def main(argv=None) -> int:
                             "edge_flatness": i["coverage"].get("edge_flatness"),
                             "frame_changed": i["coverage"].get("changed")} for i in fills],
                           "every insert covers >= 90% of the frame with real content, no bars")
-            changed_vals = [float(i["coverage"]["changed"]) for i in fills
-                            if i["coverage"].get("changed") is not None]
+            changed_vals = [float(i["coverage"].get("changed_signal", i["coverage"].get("changed")))
+                            for i in fills
+                            if i["coverage"].get("changed_signal", i["coverage"].get("changed")) is not None]
             run.add_check("broll_frame_change",
                           "pass" if changed_vals and min(changed_vals) >= 0.90 else "warn",
-                          [i["coverage"].get("changed") for i in fills],
-                          "signal only: share of pixels changed from the presenter frame")
+                          [{"signal": i["coverage"].get("changed_signal", i["coverage"].get("changed")),
+                            "whole_frame": i["coverage"].get("changed"),
+                            "region": i["coverage"].get("signal_region", "whole_frame")}
+                           for i in fills],
+                          "signal only: share of pixels changed from the presenter frame; "
+                          "for a behind-presenter insert measured outside the presenter mask")
         run.add_check("broll_hero_layout", "pass" if hero_used <= 1 else "fail", hero_used,
                       "0 or 1 hero insert per video")
         layouts = sorted({str(i.get("layout") or "full-frame") for i in inserts})

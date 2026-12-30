@@ -32,7 +32,7 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_j
 
 KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh",
          "tick", "zoom", "swish", "chime", "thud")
-LIBRARY_VERSION = 17    # bump when a recipe or the Kenney conversion changes: cached wavs rebuild
+LIBRARY_VERSION = 18    # bump when a recipe or the Kenney conversion changes: cached wavs rebuild
 # every effect needs some body: a very short click adds too little mean energy
 # under a loud voice to pass the 0.3 dB delivery-lift gate
 MIN_BODY_S = 0.22
@@ -146,7 +146,7 @@ MIN_RAISE_DB = 3.0           # the gate: at least 3 dB louder than the old mix
 # in a pause the 2 s floor keeps it at speaker level. The top of the band is 0 dB:
 # the effect never rises above the voice RMS. The trim aims for -0.5 dB.
 AUDIBLE_DB = (-5.0, 0.0)
-AUDIBLE_TARGET_DB = -0.2
+AUDIBLE_TARGET_DB = -0.4
 PAUSE_MIN = 1.2          # a pause this long earns a riser
 OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
 
@@ -849,9 +849,13 @@ def main(argv=None) -> int:
             # the cards the graphics stage will show: a pop lands on each one
             cards = []
             try:
-                from _scenes import scene_plan as _scene_plan  # noqa: E402 - local helper
+                from _scenes import fit_broll_to_cards, scene_plan as _scene_plan  # noqa: E402 - local helper
                 bcount = int((plan.get("broll") or {}).get("count") or 0)
                 prof = (plan.get("profile") or {}).get("numbers") or {}
+                # the same b-roll/card fit the storyboard and b-roll stages apply
+                if inserts:
+                    inserts = fit_broll_to_cards(transcript, duration, inserts, profile=prof,
+                                                 plan=plan, broll_requested=bcount)
                 picked = _scene_plan(transcript, duration, profile=prof, plan=plan,
                                      broll_inserts=inserts, broll_requested=bcount)
                 cards = [{"type": c.get("type"), "start": c.get("start"), "end": c.get("end")}

@@ -169,6 +169,12 @@ def main(argv=None) -> int:
                 for card in cards:
                     log(f"scene {card['type']} [{card['placement']}] {card['start']:.2f}-{card['end']:.2f}s: "
                         f"{card['reason']}")
+            # an end card holds to the last video frame (the storyboard runs on
+            # a slightly shorter pre-transition duration, so clamp to the real one)
+            for card in cards:
+                if card.get("type") == "end-card":
+                    card["end"] = round(max(float(card.get("end") or 0), duration), 3)
+                    card["duration"] = round(float(card["end"]) - float(card.get("start") or 0), 3)
             font = ("Noto Sans Devanagari"
                     if any("\u0900" <= ch <= "\u097f" for ch in "".join(c["text"] for c in cards))
                     else "Inter")

@@ -125,6 +125,11 @@ def test_select_icon_and_build_wav_from_local_pack(tmp_path):
     crest = 20 * np.log10(peak / max(rms, 1e-9))
     assert crest <= 9.0, f"crest {crest:.1f} dB should be near the 6.5 dB target"
     assert 0.45 <= peak <= 0.56, f"peak {peak:.3f} should sit near -6 dBFS"
+    # the tail always fades to silence, even when the sample is shorter than max_s
+    tail2 = data[-int(0.002 * sr):]
+    tail_rel = 20 * np.log10(max(float(np.sqrt(np.mean(tail2 ** 2))), 1e-9) / max(peak, 1e-9))
+    assert tail_rel <= -20.0, f"tail {tail_rel:.1f} dB below peak should be faded"
+    assert abs(float(data[-1])) <= 0.02
     # a noisy sweep asks for a lower peak
     dest2 = tmp_path / "out" / "whoosh-low.wav"
     assert kenney.build_wav(picked, dest2, max_s=0.5, peak_db=-9.0) is True
