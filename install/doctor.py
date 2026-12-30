@@ -23,7 +23,7 @@ FIX = {
     "ffmpeg": "run: python install/ensure.py --install --yes (Windows: portable FFmpeg into ~/.vfe/bin, SHA-256 verified) | macOS: brew install ffmpeg | Linux: sudo apt install ffmpeg",
     "libass": "macOS: brew install ffmpeg-full && export PATH=\"$(brew --prefix ffmpeg-full)/bin:$PATH\" | Windows: python install/ensure.py --install --yes",
     "ffprobe": "ships with FFmpeg; install a full build",
-    "python": "run: python install/ensure.py --install --yes (provisions CPython 3.12.16 user-locally, no admin)",
+    "python": "run: python install/ensure.py --install --yes (provisions CPython 3.11.18 user-locally via uv; Windows registers py -3.11, no admin)",
     "node": "run: python install/ensure.py --install --yes (Windows: portable Node 22) | macOS: brew install node@22 | no-admin: nvm install 22",
     "npm": "npm ships with Node; reinstall Node",
     "chrome": "install Chrome/Edge, or npm i -g puppeteer (motion graphics only)",
@@ -53,7 +53,7 @@ def build_report(caps: dict) -> list:
     add("ffmpeg:zscale", ff["has_zscale"], "zscale filter", "present", FIX["zscale"], required=False)
     add("ffprobe", caps["ffprobe"]["present"], caps["ffprobe"]["path"] or "missing", "on PATH", FIX["ffprobe"])
     py = caps["python"]
-    add("python", py["ok"] and python_supported(), py["version"], "3.11-3.13 (3.12.16 pinned)", FIX["python"])
+    add("python", py["ok"] and python_supported(), py["version"], "3.11-3.13 (3.11.18 pinned)", FIX["python"])
     node = caps["node"]
     add("node", node["ok"], node["version"] or "missing", ">= 20 (22 preferred)", FIX["node"], required=False)
     add("npm", caps["npm"]["present"], caps["npm"]["path"] or "missing", "on PATH", FIX["npm"], required=False)

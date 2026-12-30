@@ -28,7 +28,7 @@ AGENT_DIRS = {
     "copilot": (".agents/skills", ".copilot/skills"),
 }
 
-SKIP = {"__pycache__", "edit", "node_modules", ".git", "models", ".pytest_cache"}
+SKIP = {"__pycache__", "edit", "node_modules", ".git", "models", ".pytest_cache", "venv", ".venv"}
 
 
 def link_skill(agent: str, global_scope: bool, target_root: Path, copy: bool) -> dict:

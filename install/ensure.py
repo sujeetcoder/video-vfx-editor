@@ -7,8 +7,9 @@
     python install/ensure.py --models         # pre-download the whisper model
 
 Everything this installs is user-local (~/.vfe): no admin, no sudo, no PATH edits.
-If the running Python is outside 3.11-3.13 it provisions CPython 3.12.16 with uv
-and re-runs itself inside that environment.
+If the running Python is outside 3.11-3.13 it provisions CPython 3.11.18 with uv
+(Windows: into C:\\Python\\uv, registered for the py launcher as py -3.11, venv
+made with py -3.11 -m venv) and re-runs itself inside that environment.
 """
 from __future__ import annotations
 
@@ -32,7 +33,9 @@ from _caps import (VFE, capabilities, fonts_dir, os_name,  # noqa: E402
                    python_supported, venv_python)
 from _contract import SkillError, add_common, log, stage  # noqa: E402
 
-PIN_PYTHON = "3.12.16"
+PIN_PYTHON = "3.11.18"
+WIN_UV_DIR = r"C:\Python\uv"
+WIN_ENVS_DIR = r"C:\Python\envs"
 FFMPEG_WIN_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 NODE_INDEX = "https://nodejs.org/dist/index.json"
 UV_RELEASE = "https://github.com/astral-sh/uv/releases/latest/download/"
@@ -117,11 +120,62 @@ def ensure_uv() -> Path:
     return dest
 
 
+def _win_uv_install_dir() -> Path:
+    return Path(os.environ.get("UV_PYTHON_INSTALL_DIR") or WIN_UV_DIR)
+
+
+def _win_managed_python(install_dir: Path) -> Path | None:
+    for exe in sorted(install_dir.glob(f"cpython-{PIN_PYTHON}*/python.exe")):
+        if exe.is_file():
+            return exe
+    return None
+
+
+def _register_pep514(python_exe: Path) -> None:
+    """Register the managed CPython under HKCU PEP 514 so `py -3.11` finds it."""
+    import winreg
+
+    key_path = r"Software\Python\PythonCore\3.11\InstallPath"
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+        winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(python_exe.parent))
+        winreg.SetValueEx(key, "ExecutablePath", 0, winreg.REG_SZ, str(python_exe))
+        winreg.SetValueEx(key, "WindowedExecutablePath", 0, winreg.REG_SZ,
+                          str(python_exe.with_name("pythonw.exe")))
+
+
 def bootstrap_python() -> Path:
-    """Install CPython 3.12.16 + a seeded venv under ~/.vfe (user-local)."""
+    """Install CPython 3.11.18 with uv + a seeded venv under ~/.vfe (user-local).
+
+    Windows: UV_PYTHON_INSTALL_DIR is C:\\Python\\uv (persisted with setx), the
+    managed CPython is installed with --managed-python, registered under HKCU
+    PEP 514 so `py -3.11` resolves it, and the venv is made with `py -3.11 -m venv`.
+    """
     uv = ensure_uv()
-    env = dict(os.environ, UV_PYTHON_INSTALL_DIR=str(VFE / "python"))
-    rc = _exec([uv, "python", "install", PIN_PYTHON, "--no-bin"], env=env)
+    env = dict(os.environ)
+    if os_name() == "windows":
+        install_dir = _win_uv_install_dir()
+        for folder in (install_dir, Path(WIN_ENVS_DIR)):
+            folder.mkdir(parents=True, exist_ok=True)
+        env["UV_PYTHON_INSTALL_DIR"] = str(install_dir)
+        if os.environ.get("UV_PYTHON_INSTALL_DIR") != str(install_dir):
+            _exec(["setx", "UV_PYTHON_INSTALL_DIR", str(install_dir)], timeout=60)
+        os.environ["UV_PYTHON_INSTALL_DIR"] = str(install_dir)
+        rc = _exec([uv, "python", "install", PIN_PYTHON, "--managed-python"], env=env)
+        if rc == 0:
+            managed = _win_managed_python(install_dir)
+            if managed is None:
+                raise RuntimeError(f"uv installed CPython {PIN_PYTHON} but python.exe was not found in {install_dir}")
+            try:
+                _register_pep514(managed)
+            except OSError as exc:
+                raise RuntimeError(f"could not register CPython {PIN_PYTHON} with the py launcher: {exc}") from exc
+        if rc == 0 and not venv_python().is_file():
+            rc = _exec(["py", "-3.11", "-m", "venv", str(VFE / "venv")], env=env)
+        if rc != 0:
+            raise RuntimeError(f"could not provision CPython {PIN_PYTHON} (exit {rc})")
+        return venv_python()
+    env["UV_PYTHON_INSTALL_DIR"] = str(VFE / "python")
+    rc = _exec([uv, "python", "install", PIN_PYTHON, "--managed-python", "--no-bin"], env=env)
     if rc == 0 and not venv_python().is_file():
         rc = _exec([uv, "venv", "--python", PIN_PYTHON, "--seed", str(VFE / "venv")], env=env)
     if rc != 0:
@@ -251,8 +305,8 @@ def plan_actions(caps: dict) -> list:
     osname = os_name()
     actions = []
     if not python_supported():
-        actions.append(_local("python", f"Python {sys.version.split()[0]} has no wheels; provisions "
-                                        f"CPython {PIN_PYTHON} + venv in ~/.vfe (user-local)", bootstrap_python))
+        actions.append(_local("python", f"Python {sys.version.split()[0]} is outside 3.11-3.13; provisions "
+                                        f"CPython {PIN_PYTHON} via uv + venv (user-local)", bootstrap_python))
 
     ff = caps["ffmpeg"]
     if not ff["present"] or not ff["has_libass"]:

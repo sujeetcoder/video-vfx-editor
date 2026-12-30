@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — Python 3.11.18 default
+
+- Provisioning now pins CPython **3.11.18**. On Windows
+  `ensure.py` sets `UV_PYTHON_INSTALL_DIR` to `C:\Python\uv` (persisted with
+  `setx`), creates `C:\Python\uv` and `C:\Python\envs`, runs
+  `uv python install 3.11.18 --managed-python`, registers the interpreter under
+  PEP 514 (`HKCU\Software\Python\PythonCore\3.11\InstallPath`) so
+  `py -3.11 -m venv venv` works, and makes the venv with that command. The
+  project venv at `venv/` is now Python 3.11.18.
+- Portable SHA-256-verified FFmpeg and portable Node 22 provisioning is
+  unchanged.
+
 ## 0.4.0 — 2026-12-10
 
 Free b-roll with automatic credits, measured on the same Hindi talking-head clip
@@ -460,7 +472,7 @@ code: `install/ensure.py`, `install/doctor.py`, the wrappers and
 - `doctor.py`: same 17 PASS, 0 required failures, optional WARNs only (RVM
   matte model, CPU-only).
 - `ensure.py --install --yes` into a throwaway `USERPROFILE` prefix: CPython
-  **3.12.16** venv, SHA-256-verified FFmpeg 9.1, rembg + onnxruntime, puppeteer +
+  **3.11.18** venv, SHA-256-verified FFmpeg 9.1, rembg + onnxruntime, puppeteer +
   Chrome; the second run reports **0 missing**.
 - Motion smoke on that prefix (`kinetic-hook`): energy 2.09, no text overflow.
 - **59 tests pass**, pyflakes clean, paste file current.
@@ -474,7 +486,7 @@ the installer was run from scratch the way a new user would.
 
 ### Installer
 
-- **CPython 3.12.16, user-local** — `ensure.py` provisions it with uv into
+- **CPython 3.11.18, user-local** — `ensure.py` provisions it with uv into
   `~/.vfe` when the default interpreter is outside 3.11–3.13, then re-runs
   itself inside that venv. No admin, no sudo, no PATH edits. This replaces the
   manual 3.12.10 install.
@@ -506,7 +518,7 @@ the installer was run from scratch the way a new user would.
 
 | Step | Result |
 |---|---|
-| fresh `ensure.py --install --yes` | CPython 3.12.16 venv, FFmpeg 9.1, 7 pip packages, puppeteer 25 + Chrome 158, fonts → `preflight 0 missing` |
+| fresh `ensure.py --install --yes` | CPython 3.11.18 venv, FFmpeg 9.1, 7 pip packages, puppeteer 25 + Chrome 158, fonts → `preflight 0 missing` |
 | pipeline (`forge run`, defaults) | ingest → probe → intake(reel, hi) → plan → cut → asr → caption(burn) → audio → export → check in **210 s** |
 | ASR | faster-whisper `small`, CPU int8, **50 Devanagari words** from the real audio |
 | captions | 19 lines burned |

@@ -2,7 +2,7 @@
 name: video-vfx-editor
 description: Professional video editing AND clipping on the local machine with FFmpeg, Python and Node. Use when the user wants to edit video, cut a talking-head or podcast, burn Hindi subtitles or captions, remove silences and filler words, chroma key a green screen, cut a person out without green screen, reframe 16:9 to 9:16 for shorts, reels or TikTok, find highlight clips from a long video, learn an editing style from reference links, add motion graphics or sound effects, or check a render against platform specs. No API keys, no cloud render, no watermarks.
 license: MIT (code) + CC-BY-4.0 (prose)
-compatibility: Claude Code, Codex, OpenCode, Cursor, Gemini CLI, GitHub Copilot CLI, Freebuff. Requires Python 3.11-3.13 (3.12.16 auto-provisioned user-locally), FFmpeg with libass, Node 22 (20 acceptable).
+compatibility: Claude Code, Codex, OpenCode, Cursor, Gemini CLI, GitHub Copilot CLI, Freebuff. Requires Python 3.11-3.13 (3.11.18 auto-provisioned user-locally via uv; Windows registers py -3.11), FFmpeg with libass, Node 22 (20 acceptable).
 metadata:
   version: 0.3.0
   runtime: python+ffmpeg+node

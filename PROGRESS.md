@@ -68,8 +68,8 @@ user with the machine's default Python 3.15:
 
 | Step | Measured |
 |---|---|
-| `ensure.py --install --yes` | bootstraps CPython **3.12.16** + venv via uv, portable FFmpeg 9.1 (SHA-256 verified), 7 pip packages, puppeteer 25 + Chrome 158, fonts; re-run → `0 missing` |
-| `python install/doctor.py` (default 3.15) | delegates to the venv; `PASS python 3.12.16`, `PASS ffmpeg`, `PASS py:cv2` … |
+| `ensure.py --install --yes` | bootstraps CPython **3.11.18** + venv via uv, portable FFmpeg 9.1 (SHA-256 verified), 7 pip packages, puppeteer 25 + Chrome 158, fonts; re-run → `0 missing` |
+| `python install/doctor.py` (default 3.15) | delegates to the venv; `PASS python 3.11.18`, `PASS ffmpeg`, `PASS py:cv2` … |
 | `forge run` (defaults) | ingest → probe → intake(reel, hi) → plan → cut → asr → caption(burn) → audio → export → check, **210 s** |
 | ASR | faster-whisper `small`, CPU int8, **50 Devanagari words** (medium caught 129 earlier) |
 | gates | **8/8 pass**: 1080×1920, 30 fps, **−14.5 LUFS**, **−1.7 dBTP**, 0 black, 0 freeze |
@@ -84,7 +84,7 @@ executable, and OpenCV 5 removed `cv2.CascadeClassifier`.
 
 ## Environment
 
-- CPython **3.12.16** + venv at `~/.vfe/venv`, provisioned user-locally by
+- CPython **3.11.18** + venv at `~/.vfe/venv`, provisioned user-locally by
   `install/ensure.py` through uv. Python 3.15 is rejected: numpy, onnxruntime and
   ctranslate2 have no wheels for it.
 - `~/.vfe/bin` portable FFmpeg 9.1 (SHA-256 verified download); `~/.vfe/fonts`

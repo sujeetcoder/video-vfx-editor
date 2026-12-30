@@ -16,9 +16,11 @@ python install/doctor.py
 ```
 
 On a machine whose default Python is outside 3.11–3.13 (or without FFmpeg/Node),
-that command provisions everything user-locally: CPython **3.12.16** via uv, a
-portable SHA-256-verified FFmpeg, portable Node 22, faster-whisper, rembg and
-puppeteer. No admin rights, no PATH edits.
+that command provisions everything user-locally: CPython **3.11.18** via uv
+(on Windows into `C:\Python\uv`, registered with the `py` launcher as
+`py -3.11`, and the venv is made with `py -3.11 -m venv venv`), a portable
+SHA-256-verified FFmpeg, portable Node 22, faster-whisper, rembg and puppeteer.
+No admin rights, no PATH edits.
 
 Then tell your agent:
 
@@ -70,7 +72,7 @@ Copy `.env.example` to `.env`, then fill only the keys you have. Do not commit `
 
 ## Requirements
 
-Python 3.11–3.13 (CPython 3.12.16 is provisioned user-locally when yours is
+Python 3.11–3.13 (CPython 3.11.18 is provisioned user-locally when yours is
 older/newer), FFmpeg with libass, Node 20+ (22 preferred). GPU optional:
 CUDA and Apple MPS are used when present, CPU otherwise.
 

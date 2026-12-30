@@ -13,7 +13,7 @@ python install/doctor.py --json
 Both print one JSON object. `doctor.py` gives a `checks` list; every failed or
 warned check has a `fix`. Report the table to the user, then continue.
 
-Required: Python **3.11–3.13** (CPython **3.12.16** is provisioned for you when
+Required: Python **3.11–3.13** (CPython **3.11.18** is provisioned for you when
 the default interpreter is outside that range), FFmpeg with `libass` + `ffprobe`,
 Node **20+** (22 preferred). Optional: Chrome/Edge (motion graphics), `yt-dlp`
 (URL ingest). The installer also adds faster-whisper (captions), rembg +
@@ -38,7 +38,7 @@ What `--install` provisions, and where (all under your home directory):
 
 | Component | Location | How |
 |---|---|---|
-| CPython 3.12.16 + venv | `~/.vfe/python`, `~/.vfe/venv` | `uv python install 3.12.16` |
+| CPython 3.11.18 + venv | `C:\Python\uv` (Windows), `~/.vfe/venv` | `uv python install 3.11.18 --managed-python`; Windows: `setx UV_PYTHON_INSTALL_DIR "C:\Python\uv"`, PEP 514 `HKCU\Software\Python\PythonCore\3.11\InstallPath`, then `py -3.11 -m venv venv` |
 | FFmpeg 9 (libass, zscale) | `~/.vfe/bin` | gyan.dev build, **SHA-256 verified** |
 | Node 22 LTS | `~/.vfe/node` | nodejs.org zip (no MSI, no admin) |
 | pip packages | inside `~/.vfe/venv` | numpy, OpenCV, Pillow, yt-dlp, faster-whisper, rembg, onnxruntime |
@@ -179,14 +179,14 @@ python scripts/forge.py init "test.mp4" --job edit --json
 ```
 
 Acceptance: `doctor` exits 0 (or lists exact FAIL fixes) with Python
-`3.11–3.13` (3.12.16 when provisioned), `scripts/*.py --help` all work, and
+`3.11–3.13` (3.11.18 when provisioned), `scripts/*.py --help` all work, and
 `edit/state.json` is created. Then start with `SKILL.md`.
 
 ## 8. Locked decisions (do not change without asking)
 
 1. Repo/skill name `video-vfx-editor`; folder name identical.
 2. 100k+ context models only — no small-model or "safe" mode.
-3. Python 3.11–3.13 (3.12.16 when the installer provisions it), FFmpeg and Node 22
+3. Python 3.11–3.13 (3.11.18 when the installer provisions it), FFmpeg and Node 22
    are all required.
 4. `--device auto`: CUDA → MPS → CPU, one CPU retry on OOM.
 5. Check first, install only what is missing, never reinstall, ask for system installs.
@@ -202,7 +202,7 @@ the user-local runtime can go too — nothing here was installed system-wide and
 the installer never runs sudo:
 
 ```text
-~/.vfe            CPython 3.12.16 + venv, portable FFmpeg, Node, fonts
+~/.vfe            venv + portable FFmpeg, Node, fonts (Windows CPython 3.11.18 lives in C:\Python\uv)
 ~/.rembg          u2net matte model
 ~/.cache/huggingface   whisper models
 ~/.cache/puppeteer     Chrome for motion graphics
