@@ -87,3 +87,10 @@ Each chunk is trimmed from the SOURCE, `setpts`, `fps`, scaled to the plan,
 `edit/work/p-<cut>/transitions.md` is a table of every cut: index, time in the
 source, used yes/no, type, length and the reason, plus the single-source minimum
 correlation. Read it before delivery.
+
+## A cut with one segment
+
+When silence removal keeps one continuous segment, there is no cut to join.
+transitions.py copies the cut to `transitioned.mp4`, writes `transitions.json`
+with `count_cuts: 0`, and the transition gates pass as "no cuts". The pipeline
+keeps going to ASR and the rest of the edit.

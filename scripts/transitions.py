@@ -31,6 +31,7 @@ so it can be long on Windows.
 from __future__ import annotations
 
 import argparse
+import shutil
 import random
 import sys
 import zlib
@@ -545,8 +546,53 @@ def main(argv=None) -> int:
         cut_info = read_json(cut_json, {})
         segments = [(float(a), float(b)) for a, b in (cut_info.get("segments") or [])]
         if len(segments) < 2:
-            raise InvalidInput("the cut has a single segment: nothing to join",
-                               fix="run cut.py with silence removal, or skip this stage")
+            # a continuous take with one kept segment has no cut to join: pass the
+            # cut through unchanged and report zero transitions instead of failing
+            plan_path = art.get("plan")
+            plan0 = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
+            out_cfg0 = plan0.get("output") or {}
+            work0 = work_dir(root, f"p-{path.stem}")
+            out_path = Path(args.out) if args.out else work0 / "transitioned.mp4"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if Path(path).resolve() != out_path.resolve():
+                shutil.copyfile(path, out_path)
+            dur0 = float(cut_info.get("duration") or
+                         (ffprobe_json(path).get("format") or {}).get("duration") or 0.0)
+            report = {"schema": 2, "style": "single-source moves (no two-shot blend)",
+                      "source": str(path), "output": str(out_path),
+                      "fps": int(out_cfg0.get("fps") or 30),
+                      "size": [int(out_cfg0.get("width") or 1920), int(out_cfg0.get("height") or 1080)],
+                      "duration_out": round(dur0, 3),
+                      "min_len": MIN_LEN, "max_len": float(args.max_len),
+                      "count_used": 0, "count_cuts": 0, "seed": 0,
+                      "pool": list(TRANSITION_POOL), "types": [], "unique_types": 0,
+                      "lengths": [], "shortest": 0.0, "longest": 0.0,
+                      "window": {"black": 0, "frozen": 0, "sampled": 0,
+                                 "single_source": {"ok": True, "checked": 0,
+                                                   "min_score": 1.0, "threshold": 0.88,
+                                                   "frames": []}},
+                      "cuts": [], "note": "single segment: no cuts to join; cut passed through"}
+            sidecar = work0 / "transitions.json"
+            if not args.dry_run:
+                write_json(sidecar, report)
+                state = ensure_edit(root)
+                record_stage(root, state, "transitions", out_path, used=0, cuts=0,
+                             sidecar=str(sidecar))
+                (work0 / "transitions.md").write_text(
+                    "# Transitions — 0 of 0 cuts\n\nSingle segment; the cut is kept continuous.\n",
+                    encoding="utf-8", newline="\n")
+            run.add_check("transition_count", "pass", 0, "0 cuts planned (single segment)")
+            run.add_check("transition_length", "pass", 0.0, "no cuts to transition")
+            run.add_check("transition_black", "pass", 0, "0 black frames in transitions")
+            run.add_check("transition_freeze", "pass", 0, "0 frozen frames in transitions")
+            run.add_check("transition_single_source", "pass",
+                          {"min_score": 1.0, "checked": 0, "threshold": 0.88, "bad": []},
+                          "no transition frames (single segment)")
+            run.ok(output=str(out_path), artifacts=[str(out_path), str(sidecar)],
+                   next_cmd=f'python scripts/asr.py "{out_path}" --lang hi --json')
+            if not args.json:
+                print(f"0 cuts to join; single segment kept -> {out_path}")
+            return 0
         plan_path = art.get("plan")
         plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
         out_cfg = plan.get("output") or {}

@@ -207,10 +207,21 @@ def try_lossless(path: Path, segments, out_path: Path, dry_run=False) -> bool:
         return False
     if len(segments) == 1:
         a, b = segments[0]
+        # no avoid_negative_ts/make_zero here: with a pre-input seek it shifts the
+        # first keyframe back by the seek offset and the output keeps the old length
         cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-ss", f"{a:.3f}", "-i", str(path),
-               "-t", f"{b - a:.3f}", "-c", "copy", "-avoid_negative_ts", "make_zero", str(out_path)]
+               "-t", f"{b - a:.3f}", "-c", "copy", str(out_path)]
         rc, _ = run_cmd(cmd, dry_run=dry_run, timeout=1800)
-        return rc == 0
+        if rc != 0 or not out_path.is_file():
+            return False
+        if dry_run:
+            return True
+        expected = b - a
+        actual = float((ffprobe_json(out_path).get("format") or {}).get("duration") or 0)
+        if abs(actual - expected) > 0.35:
+            log(f"lossless single-segment cut drifts ({actual:.2f}s vs {expected:.2f}s); re-encoding")
+            return False
+        return True
     return False
 
 

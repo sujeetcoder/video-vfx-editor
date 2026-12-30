@@ -146,8 +146,8 @@ def key_graph(color_hex: str, sim: float, blend: float, despill_mix: float = 0.5
     if choke:
         # erode the ALPHA plane (planes=4), not the luma: a thin edge trim, then a
         # slightly wider feather so hair and shoulders stay soft
-        parts.append("format=yuva420p,split[a][b];[a]alphaextract,erosion[m];"
-                     "[b][m]alphamerge,gblur=sigma=0.35")
+        parts.append("format=yuva420p,split[a][b];[a]alphaextract,erosion,erosion,erosion[m];"
+                     "[b][m]alphamerge,gblur=sigma=0.50")
     elif feather:
         parts.append("format=yuva420p,gblur=sigma=0.20")
     else:
@@ -393,6 +393,50 @@ def green_leak(source: Path, keyed: Path, stamps: list) -> dict:
             "leak": round(leak / max(wall, 1), 4)}
 
 
+def edge_halo(out_path: Path, mask_path: Path, stamps: list, limit_ratio: float = 0.03) -> dict:
+    """Bright fringe on the inner edge of the person matte (frame-level check).
+
+    A pale halo shows as near-white, low-saturation pixels inside the outer
+    two pixels of the person mask. The ratio is bright edge pixels / all edge
+    pixels; it is measured on rendered frames at several timestamps.
+    """
+    import cv2
+    import numpy as np
+    cap = cv2.VideoCapture(str(out_path))
+    mcap = cv2.VideoCapture(str(mask_path))
+    if not cap.isOpened() or not mcap.isOpened():
+        return {"frames": [], "max_ratio": None, "limit_ratio": limit_ratio, "ok": False,
+                "why": "could not open chroma output or matte"}
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    rows = []
+    kernel = np.ones((5, 5), np.uint8)
+    for ts in stamps:
+        idx = max(0, int(round(float(ts) * fps)))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        mcap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        okf, frame = cap.read()
+        okm, mask = mcap.read()
+        if not okf or not okm or frame is None or mask is None:
+            continue
+        gray = cv2.cvtColor(mask, cv2.COLOR_BGR2GRAY) if mask.ndim == 3 else mask
+        if gray.shape[:2] != frame.shape[:2]:
+            gray = cv2.resize(gray, (frame.shape[1], frame.shape[0]))
+        mb = (gray > 127).astype(np.uint8)
+        inner = mb.astype(bool) & ~cv2.erode(mb, kernel).astype(bool)
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        bright = (hsv[:, :, 2] >= 160) & (hsv[:, :, 1] <= 75)
+        n = int(inner.sum())
+        hit = int((inner & bright).sum())
+        rows.append({"t": round(float(ts), 2), "edge_px": n, "halo_px": hit,
+                     "ratio": round(hit / max(n, 1), 4)})
+    cap.release()
+    mcap.release()
+    mx = max((r["ratio"] for r in rows), default=None)
+    ok = bool(rows) and mx is not None and mx <= limit_ratio
+    return {"frames": rows, "max_ratio": mx, "limit_ratio": limit_ratio, "ok": ok,
+            "note": "near-white low-saturation pixels in the outer 2 px of the person matte"}
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Auto chroma key with sweep and QC")
     add_common(parser)
@@ -478,7 +522,7 @@ def main(argv=None) -> int:
 
         out_path = Path(args.out) if args.out else work / "chroma.mp4"
         # thin alpha erode + feather after the key: a cleaner person edge, hair stays soft
-        graph = key_graph(key["hex"], sim, blend, args.despill,
+        graph = key_graph(key["hex"], sim, blend, max(float(args.despill or 0.0), 0.70),
                           choke=True, garbage=args.garbage)
         src_probe = ffprobe_json(path)
         src_stream = (src_probe.get("streams") or [{}])[0]
@@ -595,10 +639,20 @@ def main(argv=None) -> int:
         leak = green_leak(path, out_path, [1.0, max(duration / 2, 2.0)])
         analysis["clean"] = leak
         analysis["border"] = border
+        try:
+            halo = edge_halo(out_path, mask_path,
+                             [1.0, round(duration * 0.35, 2), round(duration * 0.65, 2),
+                              max(1.0, round(duration - 2.0, 2))])
+        except Exception as exc:  # noqa: BLE001 - a measure failure is reported, not hidden
+            halo = {"frames": [], "max_ratio": None, "limit_ratio": 0.03, "ok": False,
+                    "why": str(exc)[:160]}
+        analysis["halo"] = halo
         analysis["background_motion"] = bg_motion
         write_json(work / "chroma.json", analysis)
         run.add_check("chroma_clean", "pass" if leak["leak"] <= 0.02 else "fail", leak,
                       "<= 2% of the wall pixels stay green after the key")
+        run.add_check("matte_halo", "pass" if halo.get("ok") else "fail", halo,
+                      "<= 3% bright low-saturation pixels on the inner matte edge")
         previews = []
         for bg, name in (("white", "chroma-white.png"), ("black", "chroma-black.png")):
             prev = work / name

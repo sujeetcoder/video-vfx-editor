@@ -130,6 +130,29 @@ ICON_INTENT_WORDS = WARNING_WORDS + (
     "savindhan", "janata", "nagarik", "desh", "sarkar", "tantra", "insaan")
 PUNCT = " \t\n\r।.!?,;:\"'“”‘’()[]{}—–-"
 
+# A card label is a complete unit: it never starts or ends on these words.
+BAD_EDGE = {"को", "वो", "वह", "ये", "यह", "का", "की", "के", "से", "में", "पर", "और", "कि", "जो",
+            "जिससे", "ताकि", "क्योंकि", "इसलिए", "इसीलिए", "लेकिन", "मगर", "बल्कि", "परंतु",
+            "जबकि", "भी", "ही", "तो", "अब", "ना", "न", "बिना", "सिर्फ", "हर", "एक", "उस", "इस",
+            "उन", "इन", "जब", "तब", "फिर", "कर", "हो", "है", "हैं", "था", "थी", "थे", "गया", "गई",
+            "गए", "चुका", "चुकी", "सकता", "सकती", "सकते", "जाता", "जाती", "जाते", "रहा", "रही", "नहीं", "नही",
+            "रह", "जा", "दे", "ले", "बन",
+            "रहे", "to", "of", "the", "a", "an", "and", "or", "but", "so", "that", "this", "it",
+            "is", "are", "was", "were", "be", "for", "in", "on", "at", "by", "with", "from", "as",
+            "not", "no", "do", "does", "did", "has", "have", "had", "will", "can", "could",
+            "should", "would", "then", "also", "only", "now", "if", "when", "has", "as",
+            "hai", "hain", "nahi", "nahin", "balki", "lekin", "magar", "kyunki", "isliye", "toh",
+            "bhi", "hi", "sirf", "aur", "ya", "ki", "ka", "ke", "ko", "se", "mein", "par", "ek"}
+BREAK_AFTER = {"को", "से", "में", "पर", "का", "की", "के", "ने", "तक", "लिए", "साथ", "बाद",
+               "पहले", "और", "कि", "जो", "जिससे", "ताकि", "क्योंकि", "इसलिए", "लेकिन", "मगर",
+               "बल्कि", "भी", "ही", "तो", "अब", "बिना"}
+LEAD_STRIP = {"और", "तो", "भी", "ही", "सिर्फ", "कि", "अब", "ये", "यह", "वो", "जो", "जिससे",
+              "ताकि", "क्योंकि", "इसलिए", "इसीलिए", "लेकिन", "मगर", "बल्कि", "परंतु", "जबकि",
+              "फिर", "पहले", "बाद", "and", "but", "so", "that", "then", "also", "only", "now", "this", "it", "the",
+              "ye", "yeh", "ek", "sirf", "hi", "bhi", "toh", "hai", "hain", "nahi", "nahin",
+              "a", "an", "is", "are", "to", "of", "or"}
+MIN_CARD_GAP_S = 3.0
+
 
 def clean(text: str) -> str:
     text = re.sub(r"\s+", " ", str(text or "")).strip()
@@ -210,9 +233,32 @@ def sentence_units(transcript: dict) -> list[dict]:
         hard = bool(re.search(r"[।?!]+$", tok)) or (tok.endswith(".") and not re.match(r"^\d+\.$", tok))
         soft = tok.endswith(",") and len(cur) >= 4
         first_s = float(words[cur_idx[0]].get("s", words[cur_idx[0]].get("start", s)) or s)
-        long_unit = len(cur) >= 14 or (e - first_s) >= 6.0
-        if cur and ((hard and len(cur) >= 2) or soft or long_unit):
+        long_unit = len(cur) >= 22 or (e - first_s) >= 9.0
+        if cur and (hard and len(cur) >= 2):
             flush()
+        elif cur and soft:
+            flush()
+        elif cur and long_unit:
+            # never cut mid-clause: prefer a clause connector, drop it from the
+            # next unit so the next unit starts on a content word
+            conn = ("और", "जिससे", "जिसमें", "जिसका", "जिसकी", "जिसके", "कि", "लेकिन",
+                    "मगर", "बल्कि", "परंतु", "जबकि", "क्योंकि", "इसलिए", "इसीलिए", "ताकि",
+                    "but", "and", "because", "so", "however", "instead", "lekin", "balki",
+                    "magar", "kyunki", "isliye", "aur", "that")
+            cut = None
+            for j in range(len(cur) - 3, 2, -1):
+                if str(cur[j].get("w", "")).strip().lower() in conn:
+                    cut = j
+                    break
+            if cut is not None:
+                keep, keep_idx = cur[:cut], cur_idx[:cut]
+                cur, cur_idx = cur[cut + 1:], cur_idx[cut + 1:]
+                if keep:
+                    u = _unit_from_words(words, keep_idx, len(units))
+                    if u:
+                        units.append(u)
+            else:
+                flush()
     flush()
     cleaned = [u for u in units if u and u["text"]]
     merged = []
@@ -260,11 +306,101 @@ def split_clauses(text: str) -> list[str]:
     return [p for p in out if len(p.split()) >= 1]
 
 
+def _toks(text: str) -> list[str]:
+    return [t.strip(PUNCT) for t in re.split(r"\s+", clean(str(text or ""))) if t.strip(PUNCT)]
+
+
+def _strip_leads(toks: list[str]) -> list[str]:
+    while toks and toks[0].lower() in LEAD_STRIP:
+        toks = toks[1:]
+    return toks
+
+
+def _strip_tails(toks: list[str]) -> list[str]:
+    while toks and toks[-1].lower() in BAD_EDGE:
+        toks = toks[:-1]
+    return toks
+
+
+def clause_units(text: str) -> list[str]:
+    """Clauses of a sentence, split on punctuation and clause connectors."""
+    raw = clean(text)
+    raw = re.sub(r"[।.!?;]+", " | ", raw)
+    pat = (r"\s*\|\s*|,\s*|\s+(?:लेकिन|मगर|बल्कि|परंतु|जबकि|क्योंकि|इसलिए|इसीलिए|जिससे|ताकि|और|कि)\s+"
+           r"|\s+(?:but|and|because|so|however|instead|lekin|balki|magar|kyunki|isliye|aur|that)\s+")
+    out = []
+    for chunk in re.split(pat, raw, flags=re.I):
+        toks = _strip_tails(_strip_leads(_toks(chunk)))
+        if len(toks) >= 2:
+            out.append(" ".join(toks))
+    return out
+
+
+def clean_label(text: str, max_words: int = 5) -> str:
+    """A complete label <= max_words words, never cut mid-phrase."""
+    toks = _strip_tails(_strip_leads(_toks(text)))
+    latin = bool(re.search(r"[A-Za-z]", str(text or ""))) and not re.search(r"[ऀ-ॿ]", str(text or ""))
+    if len(toks) > max_words and latin:
+        toks = _strip_tails(_strip_leads(toks[:max_words]))
+    elif len(toks) > max_words:
+        start = max(0, len(toks) - max_words)
+        picked = None
+        for i in range(start, len(toks)):
+            if toks[i].lower() not in BAD_EDGE and (i == 0 or toks[i - 1].lower() in BREAK_AFTER):
+                picked = i
+                break
+        if picked is None:
+            for i in range(start, len(toks)):
+                if toks[i].lower() not in BAD_EDGE:
+                    picked = i
+                    break
+        if picked is not None:
+            toks = toks[picked:]
+        toks = _strip_leads(_strip_tails(toks))
+    return clean(" ".join(toks))
+
+
+def label_edges(text: str) -> list[str]:
+    """Bad boundary words of a label: leading or trailing connector/postposition."""
+    toks = _toks(text)
+    bad = []
+    if toks and toks[0].lower() in BAD_EDGE:
+        bad.append(f"starts with '{toks[0]}'")
+    if toks and toks[-1].lower() in BAD_EDGE:
+        bad.append(f"ends with '{toks[-1]}'")
+    return bad
+
+
+def card_label_check(cards: list) -> dict:
+    """Gate: no card label starts or ends on a connector or postposition."""
+    bad, checked = [], 0
+    for c in cards or []:
+        typ = str(c.get("type") or "")
+        if typ == "end-card":
+            continue  # the end card is a full sentence, not a label
+        det = c.get("detail") if isinstance(c.get("detail"), dict) else {}
+        pieces = [c.get("text"), c.get("kicker"), det.get("text"), det.get("label"),
+                  det.get("kicker"), det.get("value"), det.get("a"), det.get("b")]
+        pieces += list(det.get("steps") or [])
+        seen = set()
+        for piece in pieces:
+            txt = str(piece or "").strip()
+            if not txt or txt in seen:
+                continue
+            seen.add(txt)
+            toks = _toks(txt)
+            if not toks:
+                continue
+            checked += 1
+            for e in label_edges(txt):
+                bad.append({"type": typ, "label": txt[:60], "problem": e})
+    return {"ok": not bad, "labels_checked": checked, "bad_n": len(bad), "bad": bad[:12]}
+
+
 def diagram_parts(text: str) -> dict:
-    """A -> B labels for a contrast or flow line, always two short phrases."""
+    """A -> B labels for a contrast or flow line, always complete units."""
     raw = clean(text)
     a = b = ""
-    # English / Hinglish contrast: "X is not A but B" -> left side and right side
     m = re.search(r"\bnot\b(.+?)\bbut\b(.+)$", raw, flags=re.I)
     if m:
         a, b = clean(m.group(1)), clean(m.group(2))
@@ -273,9 +409,9 @@ def diagram_parts(text: str) -> dict:
         if m:
             a, b = clean(m.group(1)), clean(m.group(2))
     if not a:
-        # cause -> effect split: "X इसलिए/क्योंकि Y" (a leading "नहीं" is not a side)
         core = re.sub(r"^(?:नहीं|नही|not)\s+", "", raw, flags=re.I)
-        m = re.search(r"(.+?)\s+(?:इसलिए|इसीलिए|क्योंकि|जिससे|ताकि|isliye|kyunki|because|therefore)\s+(.+)$", core, flags=re.I)
+        m = re.search(r"(.+?)\s+(?:इसलिए|इसीलिए|क्योंकि|जिससे|ताकि|isliye|kyunki|because|therefore)\s+(.+)$",
+                      core, flags=re.I)
         if m:
             a, b = clean(m.group(1)), clean(m.group(2))
     for sep in ("बल्कि", "लेकिन", "मगर", "परंतु", "जबकि"):
@@ -285,57 +421,49 @@ def diagram_parts(text: str) -> dict:
     if not a and "नहीं" in raw:
         left, right = raw.split("नहीं", 1)
         a = left
-        b = clean(re.sub(r"^(?:तो|भी|ही|है|था|थी|हैं|हो|रहा|रही|रह|गया|गई|गए|चुका|चुकी|सकता|सकती|जा|जाता|जाती)\s+", "",
-                   right.strip(" ,")))
+        b = clean(re.sub(r"^(?:तो|भी|ही|है|था|थी|हैं|हो|रहा|रही|रह|गया|गई|गए|चुका|चुकी|सकता|सकती|जा|जाता|जाती)\s+",
+                         "", right.strip(" ,")))
         b = clean(re.sub(r"^(?:तो|भी|ही|है|था|थी|हैं|हो|रहा|रही|रह|गया|गई|गए|चुका|चुकी)\s+", "", b))
-    if not a:
-        clauses = split_clauses(raw)
+    clauses = clause_units(raw)
+    if not a and len(clauses) >= 2:
+        a, b = clauses[0], clauses[-1]
+    if not a or not b:
         if len(clauses) >= 2:
             a, b = clauses[0], clauses[-1]
-    if not a or not b:
-        ws = raw.split()
-        if len(ws) >= 4:
-            a, b = " ".join(ws[:len(ws) // 2]), " ".join(ws[len(ws) // 2:])
         else:
-            a, b = raw, "आगे"
-
-    def short(x: str, keep_last: bool = False) -> str:
-        x = clean(re.sub(r"^(?:और|तो|भी|ही|सिर्फ|कि|अब|ये|यह)\s+", "", clean(x)))
-        x = clean(re.sub(r"^(?:and|but|so|that|then|also|only|now|this|it|the|a|an|is|are|to|of)\s+", "",
-                         x, flags=re.I))
-        latin = bool(re.search(r"[A-Za-z]", x)) and not re.search(r"[\u0900-\u097f]", x)
-        ws = x.split()
-        if len(ws) > (5 if latin else 4):
-            ws = ws[-(5 if latin else 4):] if keep_last else ws[:(5 if latin else 4)]
-        return clean(" ".join(ws))[:32 if latin else 26]
-
-    a, b = short(a, keep_last=True), short(b)
-    if norm(a) == norm(b):
-        b = "आगे" if norm(a) != norm("आगे") else "बदलाव"
-    # 3-5 connected steps for the diagram layout: use the sentence's own clauses
-    # when it has 3-5, else build an A -> change -> B chain.
-    mid_word = "change" if re.search(r"[A-Za-z]", raw) and not re.search(r"[\u0900-\u097f]", raw) else "बदलाव"
+            a, b = raw, ""
+    latin = bool(re.search(r"[A-Za-z]", raw)) and not re.search(r"[\u0900-\u097f]", raw)
+    max_w = 6 if latin else 5
+    a, b = clean_label(a, max_w), clean_label(b, max_w)
+    if not a:
+        a = clean_label(clauses[0], max_w) if clauses else raw
+    if not b or norm(a) == norm(b):
+        b = "next" if latin else "आगे" if norm(a) != norm("आगे") else "बदलाव"
+    mid_word = "change" if latin else "बदलाव"
 
     def _core(text: str) -> str:
         toks = [t.strip(PUNCT) for t in re.split(r"\s+", str(text or "")) if t.strip(PUNCT)]
         return norm(" ".join(t for t in toks if t.lower() not in AUX_WORDS))
 
-    clause_shorts = [short(c, keep_last=True) for c in split_clauses(raw)]
-    # a step needs at least two real words; a stray "नहीं" or "है" is not a step,
-    # and "is not a habit" only repeats side a, so it is not a separate step
-    clause_shorts = [c for c in clause_shorts if c and len(c.split()) >= 2
-                     and _core(c) not in ("", _core(a), _core(b))]
-    clause_shorts = [c for c in clause_shorts if not _aux_only(c)]
-    if 3 <= len(clause_shorts) <= 5:
-        steps = clause_shorts
+    step_units = [clean_label(c, 7 if latin else 6) for c in clauses]
+    step_units = [c for c in step_units if c and len(c.split()) >= 1
+                  and not _aux_only(c) and not label_edges(c)]
+    if 3 <= len(step_units) <= 5:
+        steps = step_units
+    elif len(step_units) == 2:
+        steps = [step_units[0], mid_word, step_units[1]]
     else:
-        mids = [c for c in clause_shorts if _core(c) not in (_core(a), _core(b))]
-        if mids:
-            steps = [a] + mids[:3] + [b]
-            steps = steps[:5] if len(steps) >= 3 else [a, mid_word, b]
-        else:
-            steps = [a, mid_word, b]
-    return {"a": a, "b": b, "steps": steps}
+        steps = [a, mid_word, b]
+    seen = set()
+    uniq = []
+    for st in steps:
+        k = _core(st)
+        if k and k not in seen:
+            uniq.append(st)
+            seen.add(k)
+    if len(uniq) < 3:
+        uniq = [a, mid_word, b]
+    return {"a": a, "b": b, "steps": uniq[:5]}
 
 
 AUX_WORDS = {"है", "हैं", "था", "थी", "थे", "हो", "होता", "होती", "होते", "रह", "रहा", "रही",
@@ -358,13 +486,26 @@ def _diagram_ok(parts: dict) -> bool:
            "would", "to", "of", "the", "a", "an", "and", "or", "it", "that", "this", "its", "in",
            "on", "for", "at", "by", "with", "as", "from", "not", "no", "do", "does", "did", "has",
            "have", "had", "but", "so", "then", "forward", "change"}
+    counts = {}
     for key in ("a", "b"):
         toks = [t.strip(PUNCT) for t in re.split(r"\s+", str(parts.get(key) or "")) if t.strip(PUNCT)]
         content = [t for t in toks if t.lower() not in aux]
         if not content or len("".join(content)) < 3:
             return False
         # one strong word ("habit", "system", "आदत") is enough; a bare "नहीं" is not
-        if len(content) == 1 and len(content[0]) < 4:
+        if len(content) == 1 and len(content[0]) < 3:
+            return False
+        # a lone verb stem ("खत्म", "बंद") is not a side of a contrast
+        if len(content) == 1 and content[0].lower() in ("खत्म", "समाप्त", "शुरू", "बंद", "ख़त्म"):
+            return False
+        counts[key] = len(content)
+    # a contrast needs weight on both sides: a full phrase next to one word is a cut
+    if min(counts["a"], counts["b"]) == 1 and max(counts["a"], counts["b"]) >= 2:
+        a_tok = str(parts.get("a") or "").split()
+        b_tok = str(parts.get("b") or "").split()
+        one = a_tok if counts["a"] == 1 else b_tok
+        # allow a single-word side only when it is one noun (आदत, सिस्टम)
+        if len(one) > 1:
             return False
     return True
 
@@ -408,11 +549,18 @@ def line_cues(tokens: list[str]) -> dict:
 
 
 def phrase_text(text: str, max_chars: int = 72) -> str:
+    """Display text of a sentence, cut on a word boundary, never mid-phrase.
+
+    A cut never leaves a connector, postposition or auxiliary at the end.
+    """
     raw = clean(text)
-    if len(raw) <= max_chars:
-        return raw
+    toks = _strip_tails(_strip_leads(_toks(raw)))
+    full = clean(" ".join(toks))
+    if len(full) <= max_chars:
+        return full or raw
     cut = raw[:max_chars].rsplit(" ", 1)[0]
-    return (cut or raw[:max_chars]).rstrip(" ,")
+    out = _strip_tails(_strip_leads(_toks(cut)))
+    return clean(" ".join(out)) or raw[:max_chars]
 
 
 def source_line(ins: dict) -> str:
@@ -472,6 +620,10 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
     for u in units:
         text = u["text"]
         tokens = [t.strip(PUNCT) for t in re.split(r"\s+", text) if t.strip(PUNCT)]
+        # an ASR segment that starts on a postposition is the tail of the
+        # previous sentence ("के खिलाफ लड़ाई ..."): no card from a broken line
+        if tokens and tokens[0].lower() in ("का", "की", "के", "को", "से", "में", "पर", "तक"):
+            continue
         num, num_score = _num_token(text)
         contrast = sum(1 for t in tokens if t.lower() in CONTRAST_WORDS)
         claim_hits = sum(1 for t in tokens if t.lower() in CLAIM_WORDS)
@@ -545,7 +697,7 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
         if strong_claim or (claim_hits >= 2 and len(tokens) >= 6):
             why = ("main claim line: the sentence carries the point"
                    if strong_claim else "the line states the point with claim words")
-            looks.append(("phrase", 118 if strong_claim else 90, why,
+            looks.append(("phrase", 142 if strong_claim else 100, why,
                           {"kicker": "मुख्य बात" if strong_claim else "", "emphasis": True}))
         # a symbol scene only when the sentence names one concrete idea
         if cues["icon"] >= 1:
@@ -580,7 +732,7 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
             "word_range": target.get("word_range"), "unit": target["index"],
             "type": "source-card", "priority": 128,
             "reason": "b-roll on screen: show its credit so the source is clear",
-            "detail": {"kicker": "स्रोत", "text": source_text, "credit": True},
+            "detail": {"kicker": "स्रोत", "text": re.sub(r"^स्रोत:\s*", "", source_text), "credit": True},
             "covered": True, "presenter_only": False,
         })
 
@@ -592,6 +744,8 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
         if len(chosen) >= MAX_CONTENT_SCENES:
             break
         if cand["unit"] in used_units or cand["type"] in used_types:
+            continue
+        if cand["type"] != "source-card" and float(cand["start"]) < 4.0:
             continue
         dur = cand["sentence_e"] - cand["sentence_s"]
         want = min(limit, max(MIN_SCENE_S, min(3.35, dur + 0.22)))
@@ -616,12 +770,31 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
         end = round(start + dur_out, 2)
         if any(start < c["end"] - 0.05 and c["start"] < end - 0.05 for c in chosen):
             continue
+        # two full/behind cards need breathing room: the viewer must read one
+        # card, see the presenter again, then get the next. A card that would
+        # sit too close is moved later inside its own sentence when it still fits.
+        if cand["type"] != "source-card":
+            clash = [c for c in chosen if c.get("type") != "source-card" and
+                     min(end, c["end"]) + MIN_CARD_GAP_S > max(start, c["start"])]
+            if clash:
+                start = round(max(c["end"] for c in clash) + MIN_CARD_GAP_S, 2)
+                end = round(start + dur_out, 2)
+                if end > last_ok or start > cand["sentence_e"] + 0.5:
+                    continue
+                if any(start < c["end"] - 0.05 and c["start"] < end - 0.05 for c in chosen):
+                    continue
+            else:
+                start = round(start, 2)
+                end = round(start + dur_out, 2)
+        disp = (cand["detail"].get("text") or cand["detail"].get("value") or
+                phrase_text(cand["sentence"], 72 if cand["type"] == "phrase" else 64))
+        if cand["type"] == "diagram":
+            disp = f"{cand['detail'].get('a') or ''} → {cand['detail'].get('b') or ''}".strip(" →")
         item = {
             "type": cand["type"], "scene": cand["type"],
             "start": start, "end": end, "duration": dur_out,
             "priority": cand["priority"],
-            "text": normalize_numbers(cand["detail"].get("text") or cand["detail"].get("value") or
-                                      phrase_text(cand["sentence"], 72 if cand["type"] == "phrase" else 54)),
+            "text": normalize_numbers(str(disp or "")),
             "kicker": normalize_numbers(cand["detail"].get("kicker") or ""),
             "placement": "inset" if cand["type"] == "source-card" else "full",
             "placement_reason": "", "sentence": cand["sentence"],
@@ -645,7 +818,11 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
     behind_cands = [c for c in chosen if c["type"] in SCENE_TYPES
                     and c["type"] != "source-card" and (c.get("priority") or 0) >= 90]
     if behind_cands:
-        c = max(behind_cands, key=lambda s: ((s.get("priority") or 0), -float(s["start"])))
+        # a short diagram/symbol fits the clear side box next to the presenter;
+        # a full-sentence phrase does not, so it stays a full-screen claim beat
+        fits = ("diagram", "icon", "stat-card")
+        c = max(behind_cands, key=lambda s: (s["type"] in fits, (s.get("priority") or 0),
+                                              -float(s["start"])))
         c["placement"] = "behind"
         c["placement_reason"] = ("rendered behind the presenter with the chroma mask; "
                                  "the presenter stays in front of the graphic")
@@ -812,8 +989,15 @@ def scene_relevance(cards: list) -> dict:
             why = "phrase text is taken from the sentence"
         else:
             ok, why = True, "card type has no strict cue"
+        edge_bad = []
+        if typ != "end-card":
+            for piece in pieces:
+                if str(piece or "").strip():
+                    for e in label_edges(piece):
+                        edge_bad.append(f"{piece[:40]}: {e}")
         rows.append({"type": typ, "sentence": raw[:70], "text": str(c.get("text") or "")[:48],
-                     "text_match": share, "ok": bool(ok), "why": why})
+                     "text_match": share, "ok": bool(ok) and not edge_bad, "why": why,
+                     "label_edges_ok": not edge_bad, "label_edges_bad": edge_bad})
     return {"ok": bool(rows) and all(r["ok"] for r in rows), "cards": rows}
 
 

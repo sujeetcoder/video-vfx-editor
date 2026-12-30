@@ -251,20 +251,24 @@ def report_gates(state: dict, duration: float) -> list:
         lengths = [float(x) for x in (tr.get("lengths") or [])]
         low = float(tr.get("min_len") or 0.29)
         high = float(tr.get("max_len") or 0.30)
-        inside = bool(lengths) and all(low - 1e-6 <= x <= high + 1e-6 for x in lengths)
+        no_cuts = int(tr.get("count_cuts") or 0) == 0
+        inside = no_cuts or (bool(lengths) and all(low - 1e-6 <= x <= high + 1e-6 for x in lengths))
         out.append({"id": "transition_count", "status": "pass", "value": used,
-                    "target": f"{tr.get('count_cuts')} cuts reviewed", "fix": None})
+                    "target": (f"{tr.get('count_cuts')} cuts reviewed" if not no_cuts
+                               else "0 cuts reviewed (single continuous segment)"), "fix": None})
         out.append({"id": "transition_length", "status": "pass" if inside else "fail",
-                    "value": f"{min(lengths)}-{max(lengths)}" if lengths else 0.0,
-                    "target": f"between {low} and {high} s",
+                    "value": (f"{min(lengths)}-{max(lengths)}" if lengths else 0.0),
+                    "target": (f"between {low} and {high} s" if not no_cuts else
+                               "no cuts: single segment kept continuous"),
                     "fix": None if inside else "set MIN_LEN/MAX_LEN in transitions.py to 0.29/0.30"})
         cuts_used = [c for c in (tr.get("cuts") or []) if c.get("used")]
         types = [str(c.get("type")) for c in cuts_used]
         unique = sorted(set(types))
-        variety_ok = len(types) >= 3 and len(unique) >= 3
+        variety_ok = no_cuts or (len(types) >= 3 and len(unique) >= 3)
         out.append({"id": "transition_variety", "status": "pass" if variety_ok else "fail",
                     "value": {"used": len(types), "unique": len(unique), "types": types},
-                    "target": "at least 3 different transition types used, no two same in a row",
+                    "target": ("at least 3 different transition types used, no two same in a row"
+                               if not no_cuts else "no cuts to vary (single segment)"),
                     "fix": None if variety_ok else
                     "the seeded picker needs at least 3 used cuts with different types"})
         repeat_free = all(a != b for a, b in zip(types, types[1:]))
@@ -856,11 +860,26 @@ def matte_gates(state: dict) -> list:
     before = int(border.get("strip_px_before") or 0)
     after = int(border.get("strip_px_after") or 0)
     ok = after == 0
-    return [{"id": "matte_border_clean", "status": "pass" if ok else "fail",
-             "value": {"strip_px_before": before, "strip_px_after": after,
-                       "band_pct": border.get("band_pct")},
-             "target": "0 near-white wall pixels on the person border",
-             "fix": None if ok else "widen the edge cleanup in chroma.py"}]
+    out = [{"id": "matte_border_clean", "status": "pass" if ok else "fail",
+            "value": {"strip_px_before": before, "strip_px_after": after,
+                      "band_pct": border.get("band_pct")},
+            "target": "0 near-white wall pixels on the person border",
+            "fix": None if ok else "widen the edge cleanup in chroma.py"}]
+    halo = data.get("halo")
+    if isinstance(halo, dict):
+        hok = bool(halo.get("ok"))
+        out.append({"id": "matte_halo", "status": "pass" if hok else "fail",
+                    "value": {"max_ratio": halo.get("max_ratio"),
+                              "limit_ratio": halo.get("limit_ratio"),
+                              "frames": halo.get("frames")},
+                    "target": "<= 3% near-white low-saturation pixels on the outer 2 px of the person matte",
+                    "fix": None if hok else
+                    "tighten the choke/despill in chroma.py key_graph; re-run chroma.py"})
+    else:
+        out.append({"id": "matte_halo", "status": "warn", "value": "not measured",
+                    "target": "<= 3% bright pixels on the inner matte edge",
+                    "fix": "re-run chroma.py so the halo is measured"})
+    return out
 
 
 def accuracy_gate(state: dict) -> list:
@@ -1745,6 +1764,19 @@ def motion_gates(state: dict) -> list:
                    "target": "a card is placed only when the line has its cue (number, contrast/cause, "
                              "symbol word, main claim, credit, closing title) and its text comes from that sentence",
                    "fix": None if rel_ok else "tighten scene_plan cues in _scenes.py; drop cards that do not match"})
+
+    try:
+        from _scenes import card_label_check  # noqa: E402 - local helper
+        lab = card_label_check(cards)
+    except Exception as exc:  # noqa: BLE001 - keep the gate explicit on failure
+        lab = {"ok": False, "labels_checked": 0, "bad_n": 0, "bad": [{"problem": str(exc)[:120]}]}
+    checks.append({"id": "card_labels", "status": "pass" if lab.get("ok") else "fail",
+                   "value": {"labels_checked": lab.get("labels_checked"),
+                             "bad_n": lab.get("bad_n"), "bad": lab.get("bad")},
+                   "target": "no card label starts or ends on a connector or postposition "
+                             "(को, वो, का, की, के, से, में, पर, और, कि, नहीं, हो, ...)",
+                   "fix": None if lab.get("ok") else
+                   "choose labels from complete clauses in _scenes.py (clause_units/clean_label)"})
 
     checks.append({"id": "motion_from_transcript", "status": "pass" if data.get("driven_by") else "warn",
                    "value": data.get("driven_by") or "fixed times", "target": "asr transcript"})

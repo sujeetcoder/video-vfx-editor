@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased — client-ready pass (card labels, matte halo, viewer review)
+
+- Card labels come from complete clauses (`clause_units`, `clean_label`,
+  `label_edges` in `_scenes.py`): no raw word/character cut, no label starting
+  or ending on a connector/postposition/auxiliary. New gate `card_labels`
+  checks every displayed label. ASR segments that start on a postposition get
+  no card. Long ASR stretches split only at punctuation/pause/clause connector
+  (22 words/9 s cap), so a clause is never cut mid-way (the old 14-word cut
+  produced 'जनता बिना विरोध'). Card density: 3 s minimum gap between
+  full/behind cards (a card that would sit too close moves later inside its
+  sentence), no content card before 4 s. Only a short diagram/icon/stat card
+  goes behind the presenter; the long phrase stays a full-screen claim beat.
+- Chroma matte: three alpha erosions + 0.50 blur + despill mix 0.70 remove the
+  pale hoodie/hair halo. New frame-level `matte_halo` check: near-white
+  low-saturation pixels in the outer 2 px of the person matte <= 3 % (one
+  erosion measured up to 3.7 %, three measure 2.7 % max on the full video).
+- Source-card body drops the leading "स्रोत:" when the kicker already says
+  "स्रोत", so the credit reads once.
+- transitions.py handles a single-segment cut (continuous take): it copies the
+  cut through with 0 cuts, and the transition gates pass as "no cuts" instead
+  of failing with "nothing to join". Found by the 12 s awareness smoke run.
+- Tests updated for the new card rules and matte string (`test_scenes.py`,
+  `test_media_logic.py`).
+
 ## Unreleased — official-use pass (text trust, single-source transitions, mix checks)
 
 - Hindi/English text cleanup (`scripts/_textclean.py`, `styles/wordlist/*.txt`):

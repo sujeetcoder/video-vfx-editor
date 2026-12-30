@@ -92,8 +92,8 @@ def test_key_graph_golden():
 
 def test_choke_erodes_the_alpha_plane_and_feathers():
     g = key_graph("0x00B140", 0.14, 0.05, 0.5, choke=True)
-    assert "alphaextract,erosion" in g and "alphamerge" in g
-    assert "gblur=sigma=0.35" in g and "planes=1" not in g
+    assert "alphaextract,erosion,erosion,erosion" in g and "alphamerge" in g
+    assert "gblur=sigma=0.50" in g and "planes=1" not in g
 
 
 def test_edge_strip_mask_takes_only_the_wall_strip_at_the_frame_edge():

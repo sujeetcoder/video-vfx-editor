@@ -14,13 +14,18 @@ key looks crunchy.
    below 65 % the subject becomes transparent, above 85 % green survives.
 4. **Despill AFTER the key**: `despill=type=green:mix=0.5`. Doing it before
    contaminates the key colour.
-5. **Choke / feather** the edge: `morpho=mode=erode:planes=1:structure=3x3`
-   then a 0.2 sigma blur on the alpha.
+5. **Choke / feather** the edge: three 3x3 alpha erosions on the matte plane
+   (`alphaextract,erosion,erosion,erosion`) then a 0.50 sigma blur on the alpha.
+   The final composite uses despill mix >= 0.70. One erosion left a pale 1-px
+   halo around hair and the hoodie on dark backgrounds; three removals close it.
 6. **Garbage matte** with a crop when lights/stands intrude.
 7. **Composite background first**, person second: `[bgv][fg]overlay`.
    Never the other way round.
 8. **QC** on white **and** black. Green fringe hides on black, halos hide on
-   white. `chroma.py` writes both previews automatically.
+   white. `chroma.py` writes both previews automatically and measures the
+   inner 2 px matte ring on rendered frames (`halo` in `chroma.json`, gate
+   `matte_halo`): near-white low-saturation edge pixels must be <= 3 %.
+   One erosion measured up to 3.7 %; three measure 2.7 % max on the full video.
 
 ## Uneven light
 

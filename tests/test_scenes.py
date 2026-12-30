@@ -50,12 +50,12 @@ def test_sentence_units_split_words_without_segments():
 
 def _all_types_transcript():
     seq = [
-        (0.5, [("भारत", .3), ("में", .2), ("40", .35), ("प्रतिशत", .4), ("भ्रष्टाचार", .4), ("है।", .25)]),
-        (4.0, [("यह", .2), ("सिर्फ", .3), ("आदत", .3), ("नहीं", .3), ("बल्कि", .3), ("सिस्टम", .35), ("है।", .25)]),
-        (8.0, [("मेरा", .3), ("मिशन", .35), ("है", .2), ("भारत", .3), ("के", .15), ("हर", .2), ("नागरिक", .35), ("तक", .2), ("जागरूकता", .45), ("पहुंचाना।", .4)]),
-        (12.5, [("समय", .35), ("पर", .2), ("बदलाव", .4), ("लाना", .35), ("हमारी", .35), ("जिम्मेदारी", .45), ("है।", .25)]),
-        (17.0, [("यह", .2), ("वीडियो", .35), ("सिर्फ", .3), ("शुरुआत", .4), ("है।", .25)]),
-        (70.0, [("अंत", .3), ("में", .2), ("यही", .3), ("सीख", .35), ("है।", .25)]),
+        (4.5, [("भारत", .3), ("में", .2), ("40", .35), ("प्रतिशत", .4), ("भ्रष्टाचार", .4), ("है।", .25)]),
+        (12.0, [("यह", .2), ("सिर्फ", .3), ("आदत", .3), ("नहीं", .3), ("बल्कि", .3), ("सिस्टम", .35), ("है।", .25)]),
+        (21.0, [("मेरा", .3), ("मिशन", .35), ("है", .2), ("भारत", .3), ("के", .15), ("हर", .2), ("नागरिक", .35), ("तक", .2), ("जागरूकता", .45), ("पहुंचाना।", .4)]),
+        (30.0, [("समय", .35), ("पर", .2), ("बदलाव", .4), ("लाना", .35), ("हमारी", .35), ("जिम्मेदारी", .45), ("है।", .25)]),
+        (40.0, [("यह", .2), ("वीडियो", .35), ("सिर्फ", .3), ("शुरुआत", .4), ("है।", .25)]),
+        (80.0, [("अंत", .3), ("में", .2), ("यही", .3), ("सीख", .35), ("है।", .25)]),
     ]
     words, spans = _word_list(seq)
     segments = []
@@ -72,7 +72,7 @@ def _all_types_transcript():
 
 def test_scene_plan_uses_every_scene_type_once_and_traces_every_item():
     tr = _all_types_transcript()
-    inserts = [{"start": 17.0, "dur": 3.0, "in": 17.0, "creator": "Pixabay", "provider": "pixabay",
+    inserts = [{"start": 40.0, "dur": 3.0, "in": 40.0, "creator": "Pixabay", "provider": "pixabay",
                 "license": "Pixabay Content License"}]
     picked = scene_plan(tr, 93.84, title="भारत की बात", broll_inserts=inserts, broll_requested=1,
                         plan={"profile": {"numbers": {"graphic_max_s": 5.0}}})
@@ -85,7 +85,8 @@ def test_scene_plan_uses_every_scene_type_once_and_traces_every_item():
     assert len({c["sentence"] for c in scenes if c["type"] != "end-card"}) >= 4
     # content cards are full (or one behind the presenter); only source-card is inset
     assert {c["placement"] for c in scenes} == {"full", "inset", "behind"}
-    assert [c["type"] for c in scenes if c["placement"] == "behind"] == ["stat-card"]
+    behind = [c["type"] for c in scenes if c["placement"] == "behind"]
+    assert len(behind) == 1 and behind[0] in ("diagram", "icon", "stat-card")
     assert [c["type"] for c in scenes if c["placement"] == "inset"] == ["source-card"]
     assert picked["content_count"] == 5
     assert picked["coverage_pct"] <= 20.0
@@ -414,15 +415,15 @@ def test_english_and_hinglish_cue_words_trigger_cards():
             for (t0, text), (_a, e) in zip(sentences, spans)]}
         return scene_plan(tr, 60.0, plan={"profile": {"numbers": {"graphic_max_s": 5.0}}})
 
-    picked_en = pick([(0.5, "India has 40 percent corruption as a big problem."),
-                      (9.0, "It is not a habit but a system."),
-                      (17.0, "Two years of change is the real solution.")])
+    picked_en = pick([(4.5, "India has 40 percent corruption as a big problem."),
+                      (13.0, "It is not a habit but a system."),
+                      (22.0, "Two years of change is the real solution.")])
     types_en = [c["type"] for c in picked_en["scenes"]]
     assert any(t != "phrase" for t in types_en), types_en
     assert any(c["detail"].get("value") == "40" for c in picked_en["scenes"]), picked_en["scenes"]
 
-    picked_mix = pick([(0.5, "Ye sirf ek problem nahi hai balki system hai."),
-                       (9.0, "Teen saal mein change chahiye because people matter.")])
+    picked_mix = pick([(4.5, "Ye sirf ek problem nahi hai balki system hai."),
+                       (14.0, "Teen saal mein change chahiye because people matter.")])
     icons = [c for c in picked_mix["scenes"] if c["type"] in ("icon", "diagram")]
     assert icons, [(c["type"], c["sentence"]) for c in picked_mix["scenes"]]
 
@@ -439,7 +440,7 @@ def test_chooser_picks_diagram_for_process_line_and_icon_for_warning_line():
 
     # cause-and-effect line -> diagram
     cause = "पहले समस्या थी क्योंकि सिस्टम धीमा था।"
-    picked = pick([(0.5, cause), (9.0, "ये बात है।"), (14.0, "वो बात है।")])
+    picked = pick([(4.5, cause), (13.0, "ये बात है।"), (22.0, "वो बात है।")])
     diagrams = [c for c in picked["scenes"] if c["type"] == "diagram"]
     assert diagrams, [(c["type"], c["sentence"]) for c in picked["scenes"]]
     assert diagrams[0]["sentence"] == cause.rstrip("।")
@@ -449,7 +450,7 @@ def test_chooser_picks_diagram_for_process_line_and_icon_for_warning_line():
     # single warning line -> icon (alert)
     warning = "भारत में भ्रष्टाचार एक बड़ा खतरा है।"
     claim = "मेरा मिशन है भारत के हर नागरिक तक जागरूकता पहुंचाना यही मेरा असली सवाल और जवाब है।"
-    picked = pick([(0.5, warning), (8.0, claim), (24.0, "ये बात है।")])
+    picked = pick([(4.5, warning), (14.0, claim), (30.0, "ये बात है।")])
     icons = [c for c in picked["scenes"] if c["type"] == "icon"]
     assert icons, [(c["type"], c["sentence"]) for c in picked["scenes"]]
     assert icons[0]["sentence"] == warning.rstrip("।")
