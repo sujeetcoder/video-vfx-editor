@@ -43,7 +43,8 @@ SFX_PEAK_DB = {"whoosh": -9.0, "swoosh": -9.0, "swish": -9.0, "zoom": -8.0,
                "pop": -4.0, "click": -4.0, "tick": -4.0, "thud": -4.0,
                "chime": -5.0, "riser": -9.0, "impact": -4.0}
 # what each visual event earns: the sound matches the job of the moment
-TRANSITION_SFX = {"slide": "swoosh", "slide-right": "swoosh", "slide-up": "swoosh",
+TRANSITION_SFX = {"punch": "zoom", "pop": "pop", "flash": "chime", "dip": "swish",
+                  "slide": "swoosh", "slide-right": "swoosh", "slide-up": "swoosh",
                   "slide-down": "swoosh", "whip-left": "whoosh", "whip-right": "whoosh",
                   "zoom": "zoom", "dissolve": "swish", "light-leak": "chime"}
 CARD_SFX = {"icon": "pop", "diagram": "tick", "source-card": "click",
@@ -149,6 +150,7 @@ AUDIBLE_DB = (-5.0, 0.0)
 AUDIBLE_TARGET_DB = -0.4
 PAUSE_MIN = 1.2          # a pause this long earns a riser
 OVERLAP_PAD = 0.15       # voice overlap tolerance for the gain rule
+SHORT_WORD_S = 0.35      # no transition swell on a word shorter than this
 
 
 def earshot_available() -> bool:
@@ -344,6 +346,16 @@ def beat_ms(t: float) -> int:
     return int(round(beat_time(t) * 1000.0))
 
 
+def short_word_at(t: float, words: list) -> bool:
+    """True when t falls inside a word shorter than SHORT_WORD_S seconds."""
+    for w in words or []:
+        s = float(w.get("s", w.get("start", 0.0)) or 0.0)
+        e = float(w.get("e", w.get("end", 0.0)) or 0.0)
+        if e - s < SHORT_WORD_S and s - 0.02 <= t <= e + 0.02:
+            return True
+    return False
+
+
 def on_voice(t: float, words: list) -> dict | None:
     for w in words:
         if float(w.get("s", w.get("start", 0))) - OVERLAP_PAD <= t <= float(w.get("e", w.get("end", 0))) + OVERLAP_PAD:
@@ -427,13 +439,17 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         if cut.get("used"):
             tr_type = str(cut.get("type") or "")
             sfx_name = TRANSITION_SFX.get(tr_type, "whoosh")
+            # A transition swell on a short word ("तो", "का") cannot be heard
+            # without half-masking it: the word has too little energy. Skip it.
+            if short_word_at(t, words):
+                continue
             cands.append({"time": beat_time(t), "beat_time": t, "beat": "transition_midpoint",
                           "type": sfx_name, "prio": 100,
                           "reason": f"{sfx_name} matches the {tr_type or 'cut'} transition at cut {cut.get('index')}"})
     # a pop or tick lands as each motion card appears; the card type picks it
     for card in cards or []:
         at = float(card.get("start") or 0)
-        if 0.4 < at < duration - 0.3:
+        if 0.4 < at < duration - 0.3 and not short_word_at(at, words):
             ctype = str(card.get("type") or "motion")
             sfx_name = CARD_SFX.get(ctype, "pop")
             cands.append({"time": beat_time(at), "beat_time": at, "beat": "card_entrance",
@@ -443,11 +459,11 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
     for i, ins in enumerate(inserts or [], 1):
         a = float(ins.get("start", ins.get("in", ins.get("at", 0))) or 0)
         b = float(ins.get("end", ins.get("out", 0)) or 0)
-        if 0.4 < a < duration - 0.3:
+        if 0.4 < a < duration - 0.3 and not short_word_at(a, words):
             cands.append({"time": beat_time(a), "beat_time": a, "beat": "broll_in",
                           "type": "whoosh", "prio": 78,
                           "reason": f"whoosh as b-roll inset {i} enters at {a:.2f}s"})
-        if b > 0 and 0.4 < b - 0.05 < duration - 0.3:
+        if b > 0 and 0.4 < b - 0.05 < duration - 0.3 and not short_word_at(b - 0.05, words):
             ex = beat_time(b - 0.05)
             cands.append({"time": ex, "beat_time": b - 0.05, "beat": "broll_out",
                           "type": "swoosh", "prio": 58,

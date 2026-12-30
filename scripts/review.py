@@ -65,11 +65,19 @@ def build(root: Path, args) -> dict:
             if cand.is_file():
                 gloss_path = cand
                 break
-        if gloss_path is not None:
-            fixes = (_asr.load_glossary(gloss_path).get("fixes") or {})
-            if fixes:
-                words = [{**w, "w": _asr.fix_word(w.get("w", ""), fixes)} for w in words]
-                log(f"captions: applied glossary fixes to {len(words)} word(s)")
+        gloss = _asr.load_glossary(gloss_path) if gloss_path is not None else {"terms": [], "fixes": {}}
+        import _textclean as _tc  # noqa: E402 - local module
+        if not gloss.get("terms") and not gloss.get("fixes"):
+            gloss_path = edit_dir(root) / "glossary.txt"
+            if gloss_path.is_file():
+                gloss = _asr.load_glossary(gloss_path)
+        review_words = [dict(w) for w in words]
+        rep = _tc.cleanup_result({"words": review_words}, terms=gloss.get("terms") or [],
+                                 fixes=gloss.get("fixes") or {})
+        if rep.get("fixed_n") or rep.get("dropped_n"):
+            words = review_words
+            log(f"captions: text cleanup fixed {rep.get('fixed_n', 0)} and dropped "
+                f"{rep.get('dropped_n', 0)} word(s) before the review file")
     except Exception as exc:  # noqa: BLE001 - a glossary must never stop the review
         log(f"WARN captions: glossary not applied: {exc}")
     plan_path = art.get("plan")

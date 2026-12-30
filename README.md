@@ -348,8 +348,9 @@ Colour grade default: every profile, plan, intake answer and stage fallback uses
 or turns grading off (`grade=skip`, `--no-grade`, or `look: none`).
 
 Sound design: each placement names its `sound` and `why`. A sound only lands on a
-real visual event: a used transition (slide → swoosh, whip → whoosh, zoom → zoom,
-dissolve → swish, light-leak → chime), a b-roll inset in (whoosh) or out (swoosh),
+real visual event: a used transition (punch → zoom, pop → pop, flash → chime,
+dip → swish; old names map too: slide → swoosh, whip → whoosh, dissolve → swish,
+light-leak → chime), a b-roll inset in (whoosh) or out (swoosh),
 or a motion card entrance (pop/tick/click/chime). Plain talking-head stretches get
 no sound. The `sfx_visual_event` gate checks every placement against those events
 and the sound type, and the `sfx_variety` gate requires at least three sounds, no

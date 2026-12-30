@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan, encoder_args, fonts_dir  # noqa: E402
 from _contract import InvalidInput, add_common, log, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, filter_path,  # noqa: E402
+from _paths import (edit_dir, ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, filter_path,  # noqa: E402
                     project_root, read_json, record_stage, run_cmd, work_dir, write_json)
 
 # Caption looks are data: one JSON file per preset in styles/captions/. Editing a
@@ -466,6 +466,27 @@ def main(argv=None) -> int:
         transcript = read_json(words_path, {})
         budget = line_budget(plan, style, args.max_chars, cap_cfg.get("words_per_line"))
         font_px, max_words, max_chars = budget["font_px"], budget["max_words"], budget["max_chars"]
+        # Text trust first: known confusions, glossary terms, word list and
+        # near-miss repair, then drop anything still garbled. The sensitive-word
+        # mask runs after it so a bad word that was misspelt still gets masked.
+        text_cleanup = None
+        try:
+            import _textclean as _tc  # noqa: E402 - local module
+            terms, fixes = _tc.glossary_terms_from_dir(edit_dir(root))
+            work_words = [dict(w) for w in transcript.get("words", [])]
+            rep = _tc.cleanup_result({"words": work_words}, terms=terms, fixes=fixes, lang=lang)
+            text_cleanup = {"checked": rep.get("checked", 0), "fixed": rep.get("fixed_n", 0),
+                            "dropped": rep.get("dropped_n", 0),
+                            "low_confidence": rep.get("low_confidence_n", 0),
+                            "fixed_list": rep.get("fixed") or [],
+                            "dropped_list": rep.get("dropped") or [],
+                            "low_confidence_list": rep.get("low_confidence") or []}
+            transcript["words"] = work_words
+            if rep.get("fixed_n") or rep.get("dropped_n"):
+                log(f"captions: text cleanup fixed {rep.get('fixed_n', 0)} and dropped "
+                    f"{rep.get('dropped_n', 0)} word(s)")
+        except Exception as exc:  # noqa: BLE001 - cleanup must not stop the burn
+            log(f"WARN captions: text cleanup skipped: {exc}")
         # social-media safe mode: the same word list that bleeps the audio masks
         # the burned caption (first letter + asterisks); timing is untouched
         masked_words = 0
@@ -590,6 +611,7 @@ def main(argv=None) -> int:
                 "safe": safe, "face_boxes": faces,
                 "face_overlap_px": overlap_px, "outside_safe": len(outside),
                 "masked_words": masked_words,
+                "text_cleanup": text_cleanup or {},
                 "animated_lines": animated, "pop_ms": int(style.get("pop_ms") or 150),
                 "cards_cut": cards_cut, "motion_spans": motion_spans,
                 "no_box": True, "ass": str(ass),

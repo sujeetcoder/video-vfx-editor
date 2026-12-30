@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan, encoder_args, fonts_dir  # noqa: E402
 from _contract import InvalidInput, add_common, log, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, filter_path,  # noqa: E402
+from _paths import (edit_dir, ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, filter_path,  # noqa: E402
                     project_root, read_json, record_stage, run_cmd, work_dir, write_json)
 
 
@@ -169,6 +169,24 @@ def main(argv=None) -> int:
                 for card in cards:
                     log(f"scene {card['type']} [{card['placement']}] {card['start']:.2f}-{card['end']:.2f}s: "
                         f"{card['reason']}")
+            # display text: repair any known ASR misspelling and drop garbled
+            # tokens before a card is rendered and before the trust gate reads it
+            try:
+                import _textclean as _tc  # noqa: E402 - local module
+                terms, fixes = _tc.glossary_terms_from_dir(edit_dir(root))
+                for card in cards:
+                    for key in ("text", "kicker"):
+                        if isinstance(card.get(key), str):
+                            card[key] = _tc.sanitize_text(card[key], terms, fixes)
+                    det = card.get("detail")
+                    if isinstance(det, dict):
+                        for key in ("text", "kicker", "label", "value", "raw", "a", "b"):
+                            if isinstance(det.get(key), str):
+                                det[key] = _tc.sanitize_text(det[key], terms, fixes)
+                        if isinstance(det.get("steps"), list):
+                            det["steps"] = [_tc.sanitize_text(str(s), terms, fixes) for s in det["steps"]]
+            except Exception as exc:  # noqa: BLE001 - cleanup must not stop the render
+                log(f"WARN motion3d: card text cleanup skipped: {exc}")
             # an end card holds to the last video frame (the storyboard runs on
             # a slightly shorter pre-transition duration, so clamp to the real one)
             for card in cards:

@@ -29,6 +29,9 @@ BED_LINE_MIN_DB = 0.50          # median lift at the bed partials
 BED_LINE_EACH_DB = 0.30         # lift each counted partial must show
 BED_LINE_MIN_LINES = 3          # at least this many partials carry the bed
 BED_LINE_HALF_HZ = 1.2          # half width of the band around one partial
+DUCK_RANGE_DB = 8.0            # p95-p5 of the duck gain (no audible pumping)
+BED_WINDOW_SPREAD_DB = 6.0     # bed line lift spread across speech windows
+SFX_WORD_MASK_DB = 3.0         # max 50 ms mix lift over a spoken word under an effect
 
 
 def loudnorm_filter(loudness: float, true_peak: float, measured: dict | None = None) -> str:
@@ -70,9 +73,12 @@ def extras_graph(voice_chain: str, sfx: list, tp_lin: float, music_db: float = -
     the voice (sidechain). amix keeps normalize=0 so the voice is never divided
     down, and the limiter holds the true peak at the plan ceiling.
     """
-    # the voice feeds the mix and the sidechain: without asplit ffmpeg gives the
-    # second consumer silence and the bed plays alone
-    if music:
+    # the voice feeds the mix and the sidechains: without asplit ffmpeg gives
+    # the second consumer silence and the bed/effects play alone
+    n_keys = (1 if music else 0) + (1 if sfx else 0)
+    if n_keys == 2:
+        parts = [f"[0:a]{voice_chain},asplit=3[voice][sc][scs]"]
+    elif n_keys == 1:
         parts = [f"[0:a]{voice_chain},asplit=2[voice][sc]"]
     else:
         parts = [f"[0:a]{voice_chain}[voice]"]
@@ -89,12 +95,23 @@ def extras_graph(voice_chain: str, sfx: list, tp_lin: float, music_db: float = -
                      "threshold=0.03:ratio=3:attack=300:release=1200:makeup=1:knee=8[duck]")
         labels.append("[duck]")
         idx += 1
+    sfx_labels = []
     for i, p in enumerate(sfx):
         ms = int(round(float(p["time"]) * 1000.0))
         parts.append(f"[{idx}:a]volume={p['gain_db']}dB,aresample=48000,"
                      f"aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={ms}|{ms}[s{i}]")
-        labels.append(f"[s{i}]")
+        sfx_labels.append(f"[s{i}]")
         idx += 1
+    if sfx_labels:
+        # An effect ducks under speech, fast and deep: without this a swoosh on a
+        # cut sat +12 dB over a soft word and masked it (word lift gate).
+        bus = "[sfxbus]" if len(sfx_labels) > 1 else sfx_labels[0]
+        if len(sfx_labels) > 1:
+            parts.append("".join(sfx_labels) + f"amix=inputs={len(sfx_labels)}:duration=longest:"
+                                               f"dropout_transition=0:normalize=0[sfxbus]")
+        parts.append(f"{bus}[scs]sidechaincompress="
+                     "threshold=0.001:ratio=20:attack=2:release=80:makeup=1:knee=2[sduck]")
+        labels.append("[sduck]")
     parts.append("".join(labels) + f"amix=inputs={len(labels)}:duration=first:"
                                    f"dropout_transition=0:normalize=0[mix]")
     # A fast attack and short release clamp only the peaks that cross the ceiling.
@@ -360,6 +377,67 @@ def duck_smooth_ok(d: dict | None) -> bool:
                 and float(d.get("internal_silence_s") or 0) <= 0.05)
 
 
+def asr_word_spans(state: dict) -> list:
+    """(start, end) of every spoken word in the ASR transcript of this run."""
+    path = (state.get("artifacts") or {}).get("asr")
+    data = read_json(Path(path), {}) if path and Path(path).is_file() else {}
+    spans = []
+    for w in data.get("words") or []:
+        s = float(w.get("s", w.get("start", 0.0)) or 0.0)
+        e = float(w.get("e", w.get("end", 0.0)) or 0.0)
+        if e > s:
+            spans.append((s, e))
+    return sorted(spans)
+
+
+def sfx_word_lift(ref, out, sr: int, t0: float, dur: float, words: list,
+                  limit_db: float = 3.0) -> dict:
+    """Does an effect mask a spoken word? Max 50 ms lift of the mix over the
+    voice(+bed) reference inside the effect span, over windows that overlap speech.
+
+    +3 dB means the effect adds as much energy as the voice in that window: the
+    word is half-masked. A limit of 3 dB keeps every word on top of the effect.
+    Effects placed in a pause have no spoken window and pass with no value.
+    """
+    if ref is None or out is None or not words:
+        return {"word_lift_db": None, "word_windows": 0, "words_under_sfx": 0,
+                "word_mask_ok": True, "word_mask_limit_db": limit_db}
+    try:
+        import numpy as np
+    except ImportError:
+        return {"word_lift_db": None, "word_windows": 0, "words_under_sfx": 0,
+                "word_mask_ok": True, "word_mask_limit_db": limit_db}
+    win, hop = int(0.050 * sr), int(0.025 * sr)
+    a0 = int(round(float(t0) * sr))
+    n = min(int(round(float(dur) * sr)) - win, len(ref) - a0 - win, len(out) - a0 - win)
+    if a0 < 0 or n < 0:
+        return {"word_lift_db": None, "word_windows": 0, "words_under_sfx": 0,
+                "word_mask_ok": True, "word_mask_limit_db": limit_db}
+    max_lift, count, hit = None, 0, set()
+    for off in range(0, n + 1, hop):
+        ws_t = float(t0) + off / sr
+        we_t = ws_t + 0.050
+        over = [i for i, (ws, we) in enumerate(words)
+                if min(we, we_t) - max(ws, ws_t) >= 0.015]
+        if not over:
+            continue
+        seg_r = ref[a0 + off:a0 + off + win]
+        seg_o = out[a0 + off:a0 + off + win]
+        rr = float(np.sqrt(np.mean(seg_r ** 2)))
+        oo = float(np.sqrt(np.mean(seg_o ** 2)))
+        if rr < 1e-4:
+            continue
+        lift = 20.0 * math.log10(max(oo, 1e-9) / rr)
+        max_lift = lift if max_lift is None else max(max_lift, lift)
+        count += 1
+        hit.update(over)
+    return {"word_lift_db": None if max_lift is None else round(float(max_lift), 2),
+            "word_windows": count, "words_under_sfx": len(hit),
+            "word_peak_lift_note": "50 ms RMS lift inside spoken-word windows",
+            "word_mask_ok": bool(max_lift is None or max_lift <= limit_db),
+            "word_mask_limit_db": limit_db}
+
+
 def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: str,
                   bed: Path, bed_db: float, tp_lin: float, music_info: dict | None,
                   plan: dict, duration: float) -> dict | None:
@@ -403,10 +481,11 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
                        str(plain)], timeout=3600)
     # probe only needs the sidechain: an asplit branch into anullsink made
     # ffmpeg stop pulling the sidechain ~2.8 s before the end
-    dgraph = (f"[0:a]{chain2},aresample=48000,aformat=channel_layouts=stereo[scs];"
+    dgraph = (f"[0:a]{chain2},aresample=48000,aformat=channel_layouts=stereo,"
+              f"apad=whole_dur={dur:.3f}[scs];"
               f"[1:a]volume={bed_db:.1f}dB,aformat=channel_layouts=stereo[bed0];"
               f"[bed0][scs]sidechaincompress=threshold=0.03:ratio=3:attack=300:release=1200:makeup=1:knee=8[duck];"
-              f"[duck]apad=whole_dur={dur:.3f},atrim=start=0:end={dur:.3f},"
+              f"[duck]atrim=start=0:end={dur:.3f},asetpts=PTS-STARTPTS,"
               f"alimiter=limit={tp_lin:.4f}:level=false:attack=1:release=10[a]")
     r3, _o3 = run_cmd([ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                        "-stream_loop", "-1", "-i", str(bed), "-filter_complex", dgraph, "-map", "[a]",
@@ -452,8 +531,26 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
     line_starts = [float(t) for t, span in speech_t]
     band = bed_line_gain(mix_sig, vox_sig, partials, sr, line_starts, span=2.0)
     audible_in_mix = bed_line_pass(band)
+    # the bed in the mix over time: its partial-line lift measured separately in
+    # every speech window. A bed that pumps or dips shows up as a spread between
+    # windows, or as a window where it drops under the line threshold.
+    bed_windows = []
+    for t in line_starts:
+        wb = bed_line_gain(mix_sig, vox_sig, partials, sr, [t], span=2.0)
+        if wb:
+            bed_windows.append({"at": round(float(t), 2), "median_db": wb["median_db"],
+                                "max_db": wb["max_db"]})
+    spread = (round(max(w["median_db"] for w in bed_windows)
+                    - min(w["median_db"] for w in bed_windows), 2)
+              if len(bed_windows) >= 2 else None)
+    steady_ok = bool(bed_windows
+                     and all(w["median_db"] >= 0.0 for w in bed_windows)
+                     and spread is not None and spread <= BED_WINDOW_SPREAD_DB)
     duck_gain = duck_smoothness(plain, ducked, sr=48000)
     smooth_ok = duck_smooth_ok(duck_gain)
+    duck_range = (round(float(duck_gain["p95_db"]) - float(duck_gain["p5_db"]), 2)
+                  if duck_gain else None)
+    duck_range_ok = bool(duck_range is not None and duck_range <= DUCK_RANGE_DB)
     checks = {
         "exists": bool(Path(bed).is_file()),
         "long_enough": bool(bed_dur + 0.05 >= dur),
@@ -462,6 +559,8 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
         "audible_in_mix": audible_in_mix,
         "ducked": bool(duck_depth is not None and duck_depth >= 2.0),
         "duck_smooth": smooth_ok,
+        "duck_range": duck_range_ok,
+        "steady": steady_ok,
     }
     out = {
         "applied": True, "in_storyboard": True, "generated": bool(music_info),
@@ -484,13 +583,18 @@ def measure_music(state: dict, path: Path, out_path: Path, work: Path, chain2: s
                                 "min_lines": BED_LINE_MIN_LINES, "half_hz": BED_LINE_HALF_HZ},
         "duck_depth_db": duck_depth, "bed_vs_voice_db": bed_vs_voice,
         "duck_gain": duck_gain, "duck_smooth_ok": smooth_ok,
+        "duck_range_db": duck_range, "duck_range_limit_db": DUCK_RANGE_DB,
+        "bed_windows": bed_windows, "bed_window_spread_db": spread,
+        "bed_window_spread_limit_db": BED_WINDOW_SPREAD_DB,
         "checks": checks, "ok": all(checks.values()),
         "probes": {"voice": str(voice), "bed_plain": str(plain), "bed_ducked": str(ducked)},
         "note": "short-window RMS on probe renders through the same chain; duck depth = "
                 "un-ducked bed minus ducked bed in speech windows; audible_in_mix = median "
                 "power lift of the final mix over the voice-only stem at the bed's own partial "
                 "lines in 2 s speech windows (0 dB when the bed is muted); quiet_gain is "
-                "reported for reference only",
+                "reported for reference only; bed_windows is the same line lift per speech "
+                "window (spread limit 6 dB, every window >= 0.0 dB: the bed is there in every window); duck_range_db is "
+                "p95-p5 of the duck gain (limit 8 dB)",
     }
     sidecar = mdir / "music-mix.json"
     write_json(sidecar, out)
@@ -671,6 +775,7 @@ def main(argv=None) -> int:
                 run_cmd(ref_cmd, dry_run=args.dry_run, timeout=3600, check=True)
                 peaks: dict = {}
                 spans: dict = {}
+                wav_durs: dict = {}
                 for p in sfx_plan:
                     t0 = float(p["time"])
                     kind = p["type"]
@@ -684,6 +789,15 @@ def main(argv=None) -> int:
                         # a short pop lives inside 0.25 s; a 0.5 s window would
                         # dilute its added energy with pure voice
                         spans[kind] = round(max(0.25, min(0.5, dur)), 2)
+                        wav_durs[kind] = round(float(dur), 3)
+                # decode both mixes once for the word-mask check (50 ms windows
+                # inside the effect span that overlap a spoken word)
+                ref_sig, sr_mask = decode_mono(ref_path, sr=48000)
+                out_sig, _sr_out = decode_mono(out_path, sr=48000)
+                word_spans = asr_word_spans(state)
+                for p in sfx_plan:
+                    t0 = float(p["time"])
+                    kind = p["type"]
                     lift_span = spans[kind]
                     # speaker level over 2 s (a pause still refers to the voice),
                     # lift over the effect's own window, starting at its onset,
@@ -721,13 +835,21 @@ def main(argv=None) -> int:
                         "lift_mean_db": round(after_mean - ref_mean, 3),
                         "lift_peak_db": round(after_peak - ref_peak, 3),
                     })
+                    delivery[-1].update(sfx_word_lift(ref_sig, out_sig, sr_mask, t0,
+                                                       wav_durs.get(kind, 0.4), word_spans,
+                                                       SFX_WORD_MASK_DB))
                 try:
                     ref_path.unlink()
                 except OSError:
                     pass
                 delivery_path = lib_dir / "sfx-delivery.json"
+                word_ok = all(bool(r.get("word_mask_ok", True)) for r in delivery)
                 write_json(delivery_path, {"source": str(path), "output": str(out_path),
-                                           "rows": delivery,
+                                           "rows": delivery, "word_mask_ok": word_ok,
+                                           "word_mask_limit_db": SFX_WORD_MASK_DB,
+                                           "word_mask_note": "max 50 ms RMS lift of the final mix over the "
+                                                             "voice+bed reference, inside effect span and "
+                                                             "overlapping a spoken word",
                                            "true_peak_target": float((plan.get("output") or {}).get("true_peak", -1.0))})
             if music and music_on:
                 # prove the bed in the delivered mix: present, under the voice, ducked

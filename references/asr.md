@@ -69,6 +69,61 @@ is left alone. Repairs are listed in `words.json` under `corrections`.
 
 `glossary.json` with `{"terms": [...], "fixes": {...}}` is still accepted.
 
+If the project has no glossary yet, `asr.py` seeds `edit/glossary.txt` from the
+video itself after decoding: the core topic terms that the transcript uses or
+nearly uses (भ्रष्टाचार, संविधान, जनता, नागरिक, पारदर्शन, ...) plus the speaker's
+repeated long Devanagari words (up to 24). The seeded file carries an
+`auto-seeded` header: its terms are repair targets and word-list support, but
+they are NOT added to `initial_prompt` (offering 16 topic words in the prompt
+made a re-decode worse: words went missing and others changed). A glossary you
+write yourself has no such header and is offered to the decoder as before. The
+seeded hash is stored in `words.json` (`glossary`) so the next run hits the
+cache. A user glossary is never overwritten.
+
+## Text cleanup (the pass between the decoder and the screen)
+
+`scripts/_textclean.py` is the one repair pass used by `asr.py`, `caption.py`,
+`review.py`, `graphics.py` and the trust gate. Order:
+
+1. **Phrase fixes** for short spoken mistakes that span tokens
+   (`मुझे से -> मुझसे`, `चुका हूँ -> चुका है`, `ख़दा खत्म जाती है नहीं -> खुद खत्म नहीं`).
+2. **Known confusions** (`FIXES`): real decoder errors (`क्रांटी -> क्रांति`,
+   `चाहिई -> चाहिए`, `जगुरुक्त -> जागरूकता`, `भष्टाचार -> भ्रष्टाचार`,
+   `संमिदान -> संविधान`, `पूंच -> पूछा`, `जनकारी -> जानकारी`, ...).
+3. **Mixed-script repair**: a token mixing Devanagari with Tamil/Arabic/Thai
+   letters is transliterated back (`CONFUSABLE_TRANSLIT`) and repaired; if no
+   repair is found it is dropped.
+4. **Word list + glossary check**: `styles/wordlist/hindi_words.txt` and
+   `styles/wordlist/english_words.txt` plus the project glossary plus the
+   speaker's own confirmed words (said twice at p >= 0.85).
+5. **Near-miss snap**: one edit away (or two edits with identical consonants on
+   a long word, or one consonant off with the same skeleton) snaps to the
+   glossary/word list.
+6. **Trust decision**: a token that is still not in either list and not a
+   confirmed word is DROPPED from the transcript, so it never reaches a caption
+   or card. Low-confidence words (p < 0.60) that are valid dictionary/grammar
+   words are kept and listed in `text_cleanup.low_confidence_list`.
+
+Masked tokens (`गा****`) and numeric tokens are never changed by cleanup, and
+the sensitive-word mask still runs after it. `words.json` stores
+`text_cleanup`: `checked`, `fixed`, `dropped`, `low_confidence`, the full
+`fixed_list`, `dropped_list`, `low_confidence_list`, `glossary_seeded` and
+`untrusted` (the independent trust scan of the final segments, must be empty).
+
+## Gates
+
+- `asr_text_cleanup` (asr.py stage check): 0 untrusted tokens left in the
+transcript.
+- `text_trust` (`check.py`): scans the actual displayed caption lines and card
+texts against the word lists, glossary and confirmed transcript words. Any
+non-dictionary or mixed-script token fails the gate. Low-confidence dictionary
+words are listed in the value (`low_confidence_dictionary`), not hidden.
+- `caption_word_accuracy` and `asr_low_confidence` work as before.
+
+To fix a flagged word: add `wrong => right` to `edit/glossary.txt`, add the
+valid word to `styles/wordlist/hindi_words.txt` (or English), then re-run
+`asr.py --force`, `caption.py` and `graphics.py`.
+
 ## Confidence
 
 Every word in `words.json` carries `p` (the decoder's probability) and `low`
@@ -96,5 +151,7 @@ counts, not an independent ear check. The 30-word list and detailed errors are i
 ## Caching
 
 `words.json` is reused only when the audio hash, language, model, profile and
-glossary hash all match. Anything else re-transcribes, which is what you want when
-you are fixing a transcript.
+glossary hash all match. The seeded glossary changes the hash on the run that
+creates it, so the next run matches; any later edit to `glossary.txt` or the
+word list (run with `--force`) re-transcribes. Anything else re-transcribes,
+which is what you want when you are fixing a transcript.

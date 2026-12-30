@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased — official-use pass (text trust, single-source transitions, mix checks)
+
+- Hindi/English text cleanup (`scripts/_textclean.py`, `styles/wordlist/*.txt`):
+  phrase fixes, known ASR confusions, mixed-script transliteration repair,
+  near-miss snap against the word list and project glossary, and a drop of any
+  token that is still not trusted. `asr.py` seeds `edit/glossary.txt` from the
+  video's topic words when the project has none. An auto-seeded glossary file
+  (header `auto-seeded`) is used as repair targets and word-list support only:
+  putting 16 seeded words into the decoder prompt made a re-decode worse. A
+  glossary you write yourself is still offered to the decoder.
+  `caption.py`, `review.py` and `graphics.py` run the same cleanup (mask then
+  numbers rules unchanged). `edit/accuracy_gate` splits combined phrase-fix
+  entries before comparing with the fixture; the fixture words गई / अब / मुझसे
+  were corrected after the cleanup pass fixed गया / अलग / मुझे.
+- New gates: `asr_text_cleanup`, `text_trust` (rescans displayed captions and
+  cards; 0 non-dictionary/mixed-script tokens, low-confidence dictionary words
+  listed in the value). A credit handle with a separator (Roque_dg) counts as a
+  proper name and is listed under `names_allowed`; sourced words स्रोत, मुख्य,
+  धन्यवाद and वाला/वाली/वाले/देखिये were added to the word list.
+- Transitions redesigned to single-source moves (`punch`, `pop`, `flash`, `dip`)
+  built inside each segment and joined by `concat`; no frame ever mixes two
+  shots, so a presenter edge cannot double. Old type names map to safe styles;
+  `sfx.py` maps the new types to sounds. New frame gate
+  `transition_single_source` (every transition frame matches one clean side,
+  min correlation 0.88; old slide render measured 0.064, new render 0.918).
+- Measurable mix checks: `audio_quality` now checks cut-point clicks, duck-gain
+  range p95-p5 <= 8 dB, bed level spread across speech windows <= 6 dB, and
+  SFX word masking (max 50 ms mix lift over a spoken word <= 3 dB);
+  `references/audio.md` lists what only a human ear can confirm.
+- `audio.py` ducks the whole effect bus under speech with a fast sidechain
+  (`threshold=0.001:ratio=20:attack=2:release=80:knee=2`) and pads the voice to
+  full length before the bed duck, so the duck probe has no fake silent tail.
+  `sfx.py` places no cue on a word shorter than 0.35 s (a swell on "तो" masked
+  it by 6 dB). `sfx_delivered` judges a speech-ducked effect by the word mask
+  and still demands >= 0.30 dB mean lift from an effect in a pause.
+- `_numbers.py` counters add वर्ष/वर्षों/वर्सों/बरस/बरसों/आदत.
+- Docs updated: `references/asr.md`, `captions.md`, `transitions.md`, `audio.md`,
+  `sound-design.md`, `SKILL.md`, `README.md`.
+
 ## Unreleased — Python 3.11.18 default
 
 - Provisioning now pins CPython **3.11.18**. On Windows

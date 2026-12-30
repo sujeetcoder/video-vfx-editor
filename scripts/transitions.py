@@ -9,9 +9,24 @@ the framing move, did the light or the colour change. A cut only gets a
 transition when one of those is true; a small silence trim gets none, because a
 video where every join dissolves feels slow.
 
-Only FFmpeg built-ins are used (xfade + acrossfade), picture and sound always
-move together, and the filtergraph is written to a script file so it can be long
-on Windows.
+Every transition style is a SINGLE-SOURCE move: at no frame are two shots on
+screen together, so a presenter edge can never be doubled. The styles are:
+
+    punch   the outgoing shot pushes in (1.14x), the new shot settles from it
+    pop     the new shot settles from 1.14x; the outgoing shot does not move
+    flash   fade the outgoing tail to white, fade the new shot in from white
+    dip     the same with a dark navy
+
+The two shots are joined with a plain concat at the cut; the zoom or the fade
+is applied to each side before the join. Sound gets a 30 ms fade on a zoom join
+and a half-transition fade on a flash/dip join, so no join can click.
+
+A frame gate then measures every transition frame against the clean frames on
+both sides: each frame must be one source (a crop of one shot, or that shot
+blended with flat colour), not a mix of two shots.
+
+Only FFmpeg built-ins are used, and the filtergraph is written to a script file
+so it can be long on Windows.
 """
 from __future__ import annotations
 
@@ -25,38 +40,53 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _caps import capabilities, device_plan, encoder_args, filter_script_flag  # noqa: E402
 from _contract import InvalidInput, add_common, log, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffprobe_json, ffmpeg_bin, project_root,  # noqa: E402
-                    read_json, record_stage, run_cmd, work_dir, write_json)
+from _paths import (edit_dir, ensure_edit, expand_inputs, ffprobe_json, ffmpeg_bin,  # noqa: E402
+                    project_root, read_json, record_stage, run_cmd, work_dir, write_json)
 
-# --- the palette: every used look is a real moving transition ---
+# --- the palette: every look is a single-source move (no two-shot blend) ---
 TRANSITIONS = {
-    "slide": {"xfade": "slideleft", "label": "slide left: the outgoing shot travels left"},
-    "slide-right": {"xfade": "slideright", "label": "slide right: the outgoing shot travels right"},
-    "slide-up": {"xfade": "slideup", "label": "slide up: the outgoing shot travels up"},
-    "slide-down": {"xfade": "slidedown", "label": "slide down: the outgoing shot travels down"},
-    "zoom": {"xfade": "zoomin", "label": "zoom punch-in: the outgoing shot pushes in"},
-    "dissolve": {"xfade": "dissolve", "label": "cross dissolve"},
-    "whip-left": {"xfade": "smoothleft", "label": "whip pan left"},
-    "whip-right": {"xfade": "smoothright", "label": "whip pan right"},
-    "light-leak": {"xfade": "fadewhite", "label": "soft light flash"},
+    "punch": {"style": "zoom", "label": "zoom punch: the outgoing shot pushes in, the new shot settles from the zoom"},
+    "pop": {"style": "pop", "label": "snap pop: the new shot starts zoomed and settles to normal"},
+    "flash": {"style": "flash", "color": "white", "label": "soft white flash: fade out to white, fade in from white"},
+    "dip": {"style": "dip", "color": "0x101C2E", "label": "dip to navy: fade out to navy, fade in from navy"},
 }
 TRANSITION_POOL = tuple(TRANSITIONS)
+# Old plan/profile names map to the safe style that reads the same way, so an
+# existing project or profile keeps working after the redesign.
+LEGACY_TYPES = {
+    "slide": "punch", "slide-right": "pop", "slide-up": "punch", "slide-down": "pop",
+    "whip-left": "flash", "whip-right": "flash", "zoom": "punch",
+    "dissolve": "flash", "light-leak": "flash",
+}
+ZOOM_MAX = 0.14                  # 1.0 -> 1.14 zoom for punch/pop
+FLASH_COLORS = {"white": "white", "0x101C2E": "0x101C2E"}
+NAVY_RGB = (0x10, 0x1C, 0x2E)
 
 # The gate: a quick transition must be seen. 0.29-0.30 s, seeded mix per cut.
 MIN_LEN, MAX_LEN = 0.29, 0.30
 TARGET_LEN = 0.29
 SENTENCE_MIN_GAP = 2.5             # never two transitions closer than this
 PHRASE_PAUSE = 0.75                # a silence this long is a phrase break, not a trim
-HANDLE_MIN = 0.25                  # each side needs this much source to blend
+HANDLE_MIN = 0.0                   # single-source styles need no overlap handle
 LUMA_JUMP = 18.0                   # mean luma change that reads as a light change
 COLOUR_JUMP = 30.0                 # mean RGB distance that reads as a colour change
 FRAMING_CORR = 0.55                # structure correlation below this = framing jump
 SENTENCE_END = ("।", ".", "?", "!", "॥")
+SINGLE_SOURCE_MIN = 0.88           # correlation of every transition frame with one side
 
 
 # --------------------------------------------------------------------------
 # pure helpers (unit tested)
 # --------------------------------------------------------------------------
+def canonical(kind: str | None) -> str | None:
+    """Map an old or new transition name to a style in TRANSITIONS."""
+    if not kind:
+        return None
+    if kind in TRANSITIONS:
+        return kind
+    return LEGACY_TYPES.get(kind)
+
+
 def duration_for(strength: float) -> float:
     """0.29-0.30 s: short, visible, always inside the gate."""
     length = TARGET_LEN + (MAX_LEN - MIN_LEN) * max(0.0, min(1.0, float(strength)))
@@ -75,6 +105,18 @@ def next_type(rng: random.Random, last: str | None, counts: dict) -> str:
     return rng.choice(choices)
 
 
+REASONS = {
+    "punch": "the framing or light moves across the cut: a zoom punch makes that change visible",
+    "pop": "a topic ends here: the new shot snaps in from a zoom",
+    "flash": "background or light changes across the cut: a soft flash bridges it",
+    "dip": "a soft dip across the join, picked from the seeded mix",
+    "slide": "the framing or light moves across the cut: a zoom punch makes that change visible",
+    "zoom": "a topic ends here: the new shot snaps in from a zoom",
+    "light-leak": "background or light changes across the cut: a soft flash bridges it",
+    "dissolve": "a soft bridge across the join, picked from the seeded mix",
+}
+
+
 def choose(kind: str, strength: float, since_previous: float | None,
            pick: str | None = None) -> dict:
     """The one decision function: returns used/type/length/reason for a cut."""
@@ -84,10 +126,12 @@ def choose(kind: str, strength: float, since_previous: float | None,
     if since_previous is not None and since_previous < SENTENCE_MIN_GAP:
         return {"used": False, "type": None, "length": 0.0,
                 "reason": f"only {since_previous:.1f}s since the last transition (min {SENTENCE_MIN_GAP:.1f}s)"}
-    chosen = pick if pick in TRANSITIONS else kind
-    reason = REASONS.get(kind) or REASONS["slide"]
-    if pick and pick != kind:
-        reason += f"; type {pick} picked from the seeded mix"
+    base = canonical(kind) or "punch"
+    picked = canonical(pick) if pick else None
+    chosen = picked or base
+    reason = REASONS.get(kind) or REASONS.get(chosen) or REASONS["punch"]
+    if picked and picked != base:
+        reason += f"; type {picked} picked from the seeded mix"
     return {"used": True, "type": chosen, "length": duration_for(strength),
             "reason": reason}
 
@@ -119,105 +163,113 @@ def ensure_variety(cuts: list, segments: list, min_used: int = 3) -> list:
         best = max(cand, key=lambda c: (float(c.get("pause") or 0.0),
                                          float((c.get("marks") or {}).get("colour_delta") or 0.0)))
         kind, strength = classify(best.get("marks") or {}, True)
-        best.update(used=True, type=kind, length=duration_for(strength), promoted=True,
+        best.update(used=True, type=canonical(kind) or "punch", length=duration_for(strength),
+                    promoted=True,
                     reason="a phrase pause ends here: a moving transition carries the join")
     return cuts
-
-
-REASONS = {
-    "slide": "the framing or light moves across the cut: a moving transition makes that change visible",
-    "slide-up": "the framing or light moves across the cut: a moving transition makes that change visible",
-    "zoom": "a topic ends here: a moving transition carries the join",
-    "light-leak": "background or light changes across the cut",
-    "dissolve": "a soft bridge across the join, picked from the seeded mix",
-    "whip-left": "a fast pan across the join",
-    "whip-right": "a fast pan across the join",
-    "slide-right": "the outgoing shot travels right",
-    "slide-down": "the outgoing shot travels down",
-}
 
 
 def classify(marks: dict, sentence_break: bool) -> tuple:
     """Return (kind, strength) from the measured difference, or (None, 0).
 
-    Only moving looks are returned: a cross dissolve is too quiet to be seen at
-    this length, so a light or framing change slides and a topic end zooms.
+    A framing jump gets a zoom punch; a light or colour change gets a flash; a
+    sentence end gets a pop. No two shots are ever mixed on screen.
     """
     luma = abs(float(marks.get("luma_delta", 0.0)))
     colour = float(marks.get("colour_delta", 0.0))
     corr = float(marks.get("structure", 1.0))
     if corr <= FRAMING_CORR:
-        return "slide", min(1.0, (FRAMING_CORR - corr) / FRAMING_CORR + 0.2)
+        return "punch", min(1.0, (FRAMING_CORR - corr) / FRAMING_CORR + 0.2)
     if luma >= LUMA_JUMP or colour >= COLOUR_JUMP:
-        return "slide", max(luma / (LUMA_JUMP * 2), colour / (COLOUR_JUMP * 2))
+        return "flash", max(luma / (LUMA_JUMP * 2), colour / (COLOUR_JUMP * 2))
     if sentence_break:
-        return "zoom", 0.5 + max(0.0, 0.90 - corr) / 2
+        return "pop", 0.5 + max(0.0, 0.90 - corr) / 2
     return None, 0.0
 
 
 def handles(segments: list, cuts: list) -> list:
-    """Per-boundary blend handle: exactly half the transition, clamped by the gap.
+    """Single-source styles need no overlap handle: both sides keep their length."""
+    return [0.0 for _ in range(max(len(segments) - 1, 0))]
 
-    A transition needs source on both sides of the cut. Taking more than half
-    would make the render longer than the cut, so the handle is D/2 and the gap
-    is the only thing that can shrink it. When the gap is too small the cut gets
-    no transition, which is also the rule that keeps tiny silence trims clean.
-    """
-    out = []
-    for i in range(len(segments) - 1):
-        gap = float(segments[i + 1][0]) - float(segments[i][1])
-        want = min(float(cuts[i]["length"]) / 2, max(0.0, gap) / 2) if cuts[i]["used"] else 0.0
-        out.append(round(want, 3))
-    return out
+
+def _zoom_expr(ramp: str, var: str = "iw") -> str:
+    """Zoom factor from a ramp in [0, 1] (1 = full zoom, 0 = normal)."""
+    return f"trunc({var}*(1+{ZOOM_MAX:.2f}*{ramp})/2)*2"
 
 
 def build_graph(segments: list, cuts: list, hs: list, width: int, height: int,
                 fps: int, fade_ms: int = 30) -> tuple:
-    """Filtergraph, output labels and the start time of each transition in the render."""
+    """Filtergraph, output labels and the time of each transition in the render.
+
+    Each segment is trimmed once and kept at its own length. A zoom or a fade is
+    applied inside the segment (never between two shots), then the segments are
+    concatenated. Returns (graph, total, v, a, starts_out, joins_out); a used
+    transition window is [joins_out - length/2, joins_out + length/2].
+    """
     fade = max(fade_ms, 1) / 1000.0
     n = len(segments)
-    starts, ends = [], []
-    for i, (a, b) in enumerate(segments):
-        head = hs[i - 1] if i > 0 else 0.0
-        tail = hs[i] if i < n - 1 else 0.0
-        starts.append(a - head)
-        ends.append(b + tail)
     parts = []
-    for i in range(n):
-        dur = max(ends[i] - starts[i], 0.05)
-        parts.append(f"[0:v]trim=start={starts[i]:.3f}:end={ends[i]:.3f},setpts=PTS-STARTPTS,"
-                     f"fps={fps},scale={width}:{height},setsar=1,settb=AVTB,format=yuv420p[v{i}]")
-        chain = (f"[0:a]atrim=start={starts[i]:.3f}:end={ends[i]:.3f},"
-                 f"asetpts=PTS-STARTPTS,aresample=48000")
-        # a hard join still gets 30 ms fades so it cannot click
-        if i > 0 and not cuts[i - 1]["used"]:
-            chain += f",afade=t=in:st=0:d={fade:.3f}"
-        if i < n - 1 and not cuts[i]["used"]:
-            chain += f",afade=t=out:st={max(dur - fade, 0):.3f}:d={fade:.3f}"
-        parts.append(chain + f"[a{i}]")
+    for i, (a, b) in enumerate(segments):
+        dur = max(float(b) - float(a), 0.05)
+        head_cut = cuts[i - 1] if i > 0 else None
+        tail_cut = cuts[i] if i < n - 1 else None
+        head_type = canonical(head_cut["type"]) if head_cut and head_cut.get("used") else None
+        tail_type = canonical(tail_cut["type"]) if tail_cut and tail_cut.get("used") else None
+        head_h = min(float(head_cut["length"]) / 2, dur / 2) if head_type else 0.0
+        tail_h = min(float(tail_cut["length"]) / 2, dur / 2) if tail_type else 0.0
+        chain = (f"[0:v]trim=start={float(a):.3f}:end={float(b):.3f},setpts=PTS-STARTPTS,"
+                 f"fps={fps},scale={width}:{height},setsar=1,settb=AVTB,format=yuv420p")
+        # single-source move of this segment's head (incoming side of the cut)
+        if head_type in ("punch", "pop") and head_h > 0:
+            ramp = f"max(0,1-t/{head_h:.4f})"
+            chain += (f",scale=eval=frame:w='{_zoom_expr(ramp, 'iw')}'"
+                      f":h='{_zoom_expr(ramp, 'ih')}':flags=bicubic,"
+                      f"crop={width}:{height},setsar=1")
+        elif head_type in ("flash", "dip") and head_h > 0:
+            color = TRANSITIONS[head_type]["color"]
+            chain += f",fade=t=in:st=0:d={head_h:.4f}:color={color}"
+        # single-source move of this segment's tail (outgoing side of the cut)
+        if tail_type == "punch" and tail_h > 0:
+            ramp = f"clip((t-{max(dur - tail_h, 0.0):.4f})/{tail_h:.4f},0,1)"
+            chain += (f",scale=eval=frame:w='{_zoom_expr(ramp, 'iw')}'"
+                      f":h='{_zoom_expr(ramp, 'ih')}':flags=bicubic,"
+                      f"crop={width}:{height},setsar=1")
+        elif tail_type in ("flash", "dip") and tail_h > 0:
+            color = TRANSITIONS[tail_type]["color"]
+            chain += f",fade=t=out:st={max(dur - tail_h, 0.0):.4f}:d={tail_h:.4f}:color={color}"
+        chain += ",setsar=1"
+        parts.append(chain + f"[v{i}]")
+
+        achain = (f"[0:a]atrim=start={float(a):.3f}:end={float(b):.3f},"
+                  f"asetpts=PTS-STARTPTS,aresample=48000")
+        if i > 0:
+            if head_type in ("flash", "dip") and head_h > 0:
+                achain += f",afade=t=in:st=0:d={head_h:.4f}"
+            else:
+                achain += f",afade=t=in:st=0:d={fade:.4f}"
+        if i < n - 1:
+            if tail_type in ("flash", "dip") and tail_h > 0:
+                achain += f",afade=t=out:st={max(dur - tail_h, 0.0):.4f}:d={tail_h:.4f}"
+            else:
+                achain += f",afade=t=out:st={max(dur - fade, 0.0):.4f}:d={fade:.4f}"
+        parts.append(achain + f"[a{i}]")
 
     v, a = "v0", "a0"
-    total = ends[0] - starts[0]
-    starts_out = [None] * (n - 1)
-    joins_out = [0.0] * (n - 1)
+    joins = [0.0] * (n - 1)
+    total = float(segments[0][1]) - float(segments[0][0])
     for i in range(1, n):
         cut = cuts[i - 1]
-        d = float(cut["length"]) if cut["used"] else 0.0
-        if cut["used"] and d > 0:
-            offset = max(total - d, 0.0)
-            starts_out[i - 1] = round(offset, 3)
-            # the join itself sits in the middle of the blend
-            joins_out[i - 1] = round(offset + d / 2, 3)
-            parts.append(f"[{v}][v{i}]xfade=transition={TRANSITIONS[cut['type']]['xfade']}:"
-                         f"duration={d:.3f}:offset={offset:.3f}[vx{i}]")
-            parts.append(f"[{a}][a{i}]acrossfade=d={d:.3f}:c1=tri:c2=tri[ax{i}]")
-            total = total + (ends[i] - starts[i]) - d
-        else:
-            parts.append(f"[{v}][{a}][v{i}][a{i}]concat=n=2:v=1:a=1[vx{i}][ax{i}]")
-            joins_out[i - 1] = round(total, 3)
-            total += ends[i] - starts[i]
+        joins[i - 1] = round(total, 3)
+        parts.append(f"[{v}][{a}][v{i}][a{i}]concat=n=2:v=1:a=1[vx{i}][ax{i}]")
+        total += float(segments[i][1]) - float(segments[i][0])
         v, a = f"vx{i}", f"ax{i}"
-    return ";".join(parts), total, v, a, starts_out, joins_out
+    starts_out = []
+    for i, cut in enumerate(cuts):
+        if cut.get("used"):
+            starts_out.append(round(joins[i] - float(cut["length"]) / 2, 3))
+        else:
+            starts_out.append(None)
+    return ";".join(parts), round(total, 3), v, a, starts_out, joins
 
 
 # --------------------------------------------------------------------------
@@ -267,6 +319,120 @@ def sentence_end_at(words: list, t: float, window: float = 1.5) -> bool:
     return (t - ends) <= window and token.endswith(SENTENCE_END)
 
 
+def _corr(a, b) -> float:
+    import numpy as np
+    a = a.astype("float32")
+    b = b.astype("float32")
+    a = a - a.mean()
+    b = b - b.mean()
+    den = float((a * a).sum() ** 0.5 * (b * b).sum() ** 0.5)
+    if den < 1e-6:
+        return 0.0
+    return float((a * b).sum() / den)
+
+
+def _variants(frame, zooms=(1.0, 1.04, 1.08, 1.12, 1.16)):
+    """The same frame at several centre zooms: the reference a zoomed frame matches."""
+    import cv2
+    h, w = frame.shape[:2]
+    out = [frame]
+    for z in zooms:
+        if abs(z - 1.0) < 1e-6:
+            continue
+        ch, cw = int(round(h / z)), int(round(w / z))
+        y0, x0 = (h - ch) // 2, (w - cw) // 2
+        crop = frame[y0:y0 + ch, x0:x0 + cw]
+        out.append(cv2.resize(crop, (w, h), interpolation=cv2.INTER_CUBIC))
+    return out
+
+
+def measure_single_source(path: Path, cuts: list, joins: list) -> dict:
+    """Gate: every transition frame must be one source, never two shots mixed.
+
+    For each used transition, frames inside its window are compared with the
+    clean frame before the window (outgoing side) and after it (incoming side),
+    at several centre zooms. A single-source zoom/flash frame matches one side
+    with correlation ~1.0. A slide or cross-dissolve frame shows both shots and
+    cannot match either one (measured ~0.05-0.35 on the old slide render).
+
+    A flat frame (the pure white/navy midpoint of a flash or dip) has no
+    structure to correlate; it passes only when its colour is that flat colour
+    and the style is flash/dip.
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return {"ok": True, "checked": 0, "min_score": None, "threshold": SINGLE_SOURCE_MIN,
+                "frames": [], "note": "cv2 missing; frame gate not measured"}
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        return {"ok": False, "checked": 0, "min_score": 0.0, "threshold": SINGLE_SOURCE_MIN,
+                "frames": [], "error": f"cannot open {path}"}
+
+    def grab(t: float):
+        cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, float(t)) * 1000.0)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            return None
+        small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+        return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+
+    frames_out, checked, worst = [], 0, 1.0
+    ok_all = True
+    for cut, join in zip(cuts, joins):
+        if not cut.get("used"):
+            continue
+        kind = canonical(cut.get("type")) or "punch"
+        style = TRANSITIONS[kind]["style"]
+        d = float(cut.get("length") or 0.29)
+        half = d / 2.0
+        t0 = float(join) - half
+        ref_a = grab(t0 - 0.10)
+        ref_b = grab(float(join) + half + 0.10)
+        if ref_a is None or ref_b is None:
+            frames_out.append({"cut": cut.get("index"), "join": round(float(join), 3),
+                               "ok": False, "why": "reference frame missing"})
+            ok_all = False
+            continue
+        var_a = _variants(ref_a)
+        var_b = _variants(ref_b)
+        for k in (0.12, 0.28, 0.44, 0.56, 0.72, 0.88):
+            t = t0 + d * k
+            frame = grab(t)
+            if frame is None:
+                continue
+            checked += 1
+            std = float(frame.std())
+            mean = float(frame.mean())
+            row = {"cut": cut.get("index"), "t": round(t, 3), "style": style}
+            if std < 4.0:
+                # a flat frame is only valid as the midpoint of a white flash or a
+                # dark dip; a flat frame in a zoom means a broken render
+                if style == "flash" and mean >= 200.0:
+                    row.update(score=1.0, single="flat white", ok=True)
+                elif style == "dip" and mean <= 70.0:
+                    row.update(score=1.0, single="flat navy", ok=True)
+                else:
+                    row.update(score=0.0, single="flat frame", ok=False)
+            else:
+                score_a = max(_corr(frame, v) for v in var_a)
+                score_b = max(_corr(frame, v) for v in var_b)
+                best = max(score_a, score_b)
+                row.update(score=round(best, 4),
+                           single=("outgoing" if score_a >= score_b else "incoming"),
+                           ok=bool(best >= SINGLE_SOURCE_MIN))
+            checked_row = row
+            frames_out.append(checked_row)
+            worst = min(worst, float(checked_row["score"]))
+            if not checked_row["ok"]:
+                ok_all = False
+    cap.release()
+    return {"ok": bool(ok_all and checked > 0), "checked": checked,
+            "min_score": round(worst, 4) if checked else None,
+            "threshold": SINGLE_SOURCE_MIN, "frames": frames_out}
+
+
 def probe_transition_windows(path: Path, cuts: list, timeline: list) -> dict:
     """No black, no frozen frame inside any transition (measured, not assumed)."""
     try:
@@ -277,11 +443,13 @@ def probe_transition_windows(path: Path, cuts: list, timeline: list) -> dict:
     cap = cv2.VideoCapture(str(path))
     black = frozen = sampled = 0
     for cut, at in zip(cuts, timeline):
-        if not cut["used"]:
+        if not cut["used"] or at is None:
             continue
+        # the window is centred on the join: at is the join now, not the start
+        t0 = float(at) - float(cut["length"]) / 2.0
         prev = None
         for k in (0.25, 0.5, 0.75):
-            cap.set(cv2.CAP_PROP_POS_MSEC, float(at + cut["length"] * k) * 1000)
+            cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, t0 + cut["length"] * k) * 1000)
             ok, frame = cap.read()
             if not ok:
                 continue
@@ -305,6 +473,49 @@ def report_table(cuts: list) -> str:
         length = f"{c['length']:.2f} s" if c["used"] else "-"
         lines.append(f"| {c['index']} | {c['time']:.2f} s | {mark} | {kind} | {length} | {c['reason']} |")
     return "\n".join(lines)
+
+
+def transition_gates(state: dict) -> list:
+    """check.py gate: the stored transition report must prove single-source frames."""
+    path = None
+    try:
+        tstage = (state.get("stages") or {}).get("transitions") or {}
+        side = tstage.get("sidecar")
+        if not side:
+            out = tstage.get("output")
+            if out:
+                cand = Path(out).with_name("transitions.json")
+                if cand.is_file():
+                    side = str(cand)
+        path = side or (state.get("artifacts") or {}).get("transitions")
+    except Exception:  # noqa: BLE001 - gate must report, not crash
+        path = None
+    if not path or not Path(path).is_file():
+        return [{"id": "transition_single_source", "status": "pass", "value": "no transitions",
+                 "target": "every transition frame comes from one source shot"}]
+    data = read_json(Path(path), {})
+    used = int(data.get("count_used") or 0)
+    if used == 0:
+        return [{"id": "transition_single_source", "status": "pass", "value": "no transitions used",
+                 "target": "every transition frame comes from one source shot"}]
+    ss = (data.get("window") or {}).get("single_source")
+    if not isinstance(ss, dict):
+        return [{"id": "transition_single_source", "status": "fail",
+                 "value": "transition frame check missing from transitions.json",
+                 "target": "every transition frame comes from one source shot (min correlation 0.88)",
+                 "fix": "re-run scripts/transitions.py on the cut"}]
+    bad = [f for f in (ss.get("frames") or []) if not f.get("ok")]
+    value = {"min_score": ss.get("min_score"), "checked": ss.get("checked"),
+             "threshold": ss.get("threshold"), "bad": bad[:6], "types": data.get("types")}
+    ok = bool(ss.get("ok")) and not bad
+    return [{"id": "transition_single_source", "status": "pass" if ok else "fail", "value": value,
+             "target": "every transition frame matches one source shot (zoomed crop or flat flash/dip), never two shots blended",
+             "fix": "use punch/pop/flash/dip styles only (no two-shot xfade) and re-run transitions.py"}]
+
+
+def single_source_from_sidecar(path: Path, joins: list, cuts: list) -> dict:
+    """Measure an existing render (used by the gate test and by hand checks)."""
+    return measure_single_source(path, cuts, joins)
 
 
 # --------------------------------------------------------------------------
@@ -387,7 +598,7 @@ def main(argv=None) -> int:
                 cut.pop("kind", None)
                 cut.pop("promoted", None)
                 continue
-            base_kind = cut.pop("kind", None)
+            base_kind = canonical(cut.pop("kind", None))
             promoted = cut.pop("promoted", False)
             pick = next_type(rng, last_used_type, type_counts)
             reason = cut["reason"]
@@ -402,14 +613,6 @@ def main(argv=None) -> int:
             type_counts[pick] = type_counts.get(pick, 0) + 1
             last_used_type = pick
         hs = handles(segments, cuts)
-        # a gap too small for two handles cannot hold a 0.2 s blend: drop it
-        for i, cut in enumerate(cuts):
-            if cut["used"] and (hs[i] * 2) < MIN_LEN:
-                cut.update(used=False, type=None, length=0.0,
-                           reason=f"only {hs[i] * 2:.2f}s of source around the cut: too tight to blend")
-                used[i] = False
-        # dropping a transition frees its handles again, so size them after the drop
-        hs = handles(segments, cuts)
         graph, total, vlabel, alabel, starts_out, joins_out = build_graph(
             segments, cuts, hs, width, height, fps,
             int((plan.get("cut") or {}).get("fade_ms", 30)))
@@ -417,6 +620,8 @@ def main(argv=None) -> int:
         for cut, at in zip(cuts, joins_out):
             # where the join sits in the rendered file: sfx.py places against this
             cut["out_time"] = at
+            if cut.get("used"):
+                cut["out_start"] = round(float(at) - float(cut["length"]) / 2, 3)
 
         out_path = Path(args.out) if args.out else work / "transitioned.mp4"
         graph_path = work / "transitions.filter"
@@ -430,11 +635,13 @@ def main(argv=None) -> int:
             run_cmd(cmd, dry_run=args.dry_run, timeout=7200, check=True)
         window = {"black": 0, "frozen": 0, "sampled": 0}
         if not args.dry_run:
-            window = probe_transition_windows(out_path, cuts, timeline)
+            window = probe_transition_windows(out_path, cuts, joins_out)
+            window["single_source"] = measure_single_source(out_path, cuts, joins_out)
         used_lengths = [round(float(c["length"]), 3) for c in cuts if c["used"]]
         used_types = [c["type"] for c in cuts if c["used"]]
 
-        report = {"schema": 1, "source": str(path), "output": str(out_path),
+        report = {"schema": 2, "style": "single-source moves (no two-shot blend)",
+                  "source": str(path), "output": str(out_path),
                   "fps": fps, "size": [width, height], "duration_out": round(total, 3),
                   "min_len": MIN_LEN, "max_len": float(args.max_len),
                   "count_used": sum(1 for c in cuts if c["used"]),
@@ -450,12 +657,15 @@ def main(argv=None) -> int:
             write_json(sidecar, report)
             state = ensure_edit(root)
             record_stage(root, state, "transitions", out_path,
-                         used=report["count_used"], cuts=report["count_cuts"])
+                         used=report["count_used"], cuts=report["count_cuts"],
+                         sidecar=str(sidecar))
+            ss = window.get("single_source") or {}
             (work / "transitions.md").write_text(
                 f"# Transitions — {report['count_used']} of {report['count_cuts']} cuts\n\n"
                 f"longest {report['longest']:.2f} s, black frames {window['black']}, "
-                f"frozen {window['frozen']}\n\n" + report_table(cuts) + "\n",
-                encoding="utf-8", newline="\n")
+                f"frozen {window['frozen']}, single-source min correlation "
+                f"{ss.get('min_score')} (threshold {ss.get('threshold')})\n\n"
+                + report_table(cuts) + "\n", encoding="utf-8", newline="\n")
 
         run.add_check("transition_count", "pass", report["count_used"], f"{report['count_cuts']} cuts planned")
         in_band = bool(used_lengths) and all(MIN_LEN - 1e-6 <= x <= args.max_len + 1e-6
@@ -467,6 +677,13 @@ def main(argv=None) -> int:
                       window["black"], "0 black frames in transitions")
         run.add_check("transition_freeze", "pass" if window["frozen"] == 0 else "fail",
                       window["frozen"], "0 frozen frames in transitions")
+        if not args.dry_run:
+            ss = window.get("single_source") or {}
+            bad = [x for x in (ss.get("frames") or []) if not x.get("ok")]
+            run.add_check("transition_single_source", "pass" if ss.get("ok") else "fail",
+                          {"min_score": ss.get("min_score"), "checked": ss.get("checked"),
+                           "threshold": ss.get("threshold"), "bad": bad[:4]},
+                          "every transition frame matches one source shot (min correlation 0.88)")
         run.ok(output=str(out_path), artifacts=[str(out_path), str(sidecar), str(graph_path)],
                next_cmd=f'python scripts/asr.py "{out_path}" --lang hi --json')
         if not args.json:

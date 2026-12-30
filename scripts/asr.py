@@ -989,6 +989,14 @@ def main(argv=None) -> int:
                     break
         glossary = load_glossary(gloss_path)
         gloss_hash = glossary_hash(glossary)
+        # an auto-seeded glossary is a repair list, not a prompt hint: offering
+        # 16 topic words in initial_prompt changed a good decode into a worse one
+        auto_gloss = False
+        if gloss_path is not None and Path(gloss_path).is_file():
+            try:
+                auto_gloss = "auto-seeded" in Path(gloss_path).read_text(encoding="utf-8")[:400]
+            except OSError:
+                auto_gloss = False
         if not args.dry_run:
             wav = extract_audio(path, work, dry_run=False)
         digest = sha1_file(wav)[:12] if wav.is_file() else "dry"
@@ -1017,7 +1025,7 @@ def main(argv=None) -> int:
         backend = pick_backend(args.asr, caps)
         log(f"asr backend={backend} model={args.model} profile={args.profile} "
             f"device={plan['whisper']['device']}")
-        prompt = " ".join(glossary["terms"])
+        prompt = "" if auto_gloss else " ".join(glossary["terms"])
         try:
             if backend == "faster":
                 long_file = wav_seconds(wav) > WINDOW_S * 1.5
@@ -1084,17 +1092,44 @@ def main(argv=None) -> int:
             if dropped:
                 result["dropped_dupes"] = dropped
                 log(f"dropped {len(dropped)} duplicate overlapping word(s) after healing")
-        # The speaker's own fixed spelling wins over the built-in confusion table.
-        apply_fixes(result, {**CONFUSIONS, **(glossary["fixes"] or {})})
-        # Snap only to content terms. A fix value such as "मुझे" is one letter from
-        # "में", so using fix values as targets rewrites half the sentence.
-        result, snapped = correct_terms(result, glossary["terms"])
-        result, listed = snap_to_word_list(result)
-        if listed:
-            snapped = list(snapped) + listed
+        # The one text repair pass between the decoder and the screen:
+        # glossary + word list + known confusions + phrase fixes + near-miss
+        # snap; a token that still cannot be trusted is dropped, never printed.
+        import _textclean as _tc  # noqa: E402 - local module
+        seeded = []
+        if not glossary["terms"] and args.lang in ("hi", "hinglish", "auto"):
+            # no glossary yet: write the video's own topic terms to edit/glossary.txt
+            # so the project carries its glossary and the next run has a cache key
+            seeded = _tc.seed_glossary_terms(result.get("words") or [])
+            if seeded:
+                gfile = edit_dir(root) / "glossary.txt"
+                lines = ["# Project glossary (auto-seeded by asr.py from this video's topic words).",
+                         "# One term per line, or 'wrong => right' to fix a spelling.",
+                         "# Terms are offered to the decoder and used as repair targets."]
+                lines += seeded
+                gfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                glossary = load_glossary(gfile)
+                gloss_hash = glossary_hash(glossary)
+                gloss_path = gfile
+                log(f"glossary: wrote {len(seeded)} topic term(s) to {gfile}")
+        report = _tc.cleanup_result(result, terms=glossary["terms"],
+                                    fixes=glossary["fixes"] or {}, lang=args.lang)
+        snapped = (report.get("fixed") or [])[:40]
         zero = fix_zero_words(result)
         if zero:
             log(f"gave a short span to {len(zero)} zero-length word(s)")
+        scan = _tc.trust_scan([s.get("text", "") for s in result.get("segments") or []],
+                              result["words"], glossary["terms"])
+        result["text_cleanup"] = {
+            "checked": report.get("checked", 0), "fixed": report.get("fixed_n", 0),
+            "dropped": report.get("dropped_n", 0),
+            "low_confidence": report.get("low_confidence_n", 0),
+            "fixed_list": report.get("fixed") or [],
+            "dropped_list": report.get("dropped") or [],
+            "low_confidence_list": report.get("low_confidence") or [],
+            "glossary_seeded": seeded, "untrusted": scan.get("untrusted") or [],
+            "ok": bool(scan.get("ok")),
+        }
         low = [{"w": w["w"], "p": w["p"]} for w in result["words"] if w.get("low")]
         result.update({"heal_version": HEAL_VERSION,
                        "audio_hash": digest, "lang": args.lang, "backend": backend,
@@ -1127,7 +1162,13 @@ def main(argv=None) -> int:
         run.add_check("asr_low_confidence", "warn" if len(low) > len(result["words"]) * 0.3 else "pass",
                       len(low), "words below the confidence threshold")
         if glossary["terms"]:
-            run.add_check("glossary_terms", "pass", len(glossary["terms"]), "terms offered to the decoder")
+            run.add_check("glossary_terms", "pass", len(glossary["terms"]),
+                          "terms in the project glossary (repair targets; user terms also bias the decoder)")
+        run.add_check("asr_text_cleanup", "pass" if result["text_cleanup"]["ok"] else "fail",
+                      {"fixed": result["text_cleanup"]["fixed"],
+                       "dropped": result["text_cleanup"]["dropped"],
+                       "untrusted": len(result["text_cleanup"]["untrusted"])},
+                      "0 garbled or non-dictionary words left in the transcript")
         run.ok(output=str(out_path), artifacts=[str(out_path), str(gloss_path)] if gloss_path else
                [str(out_path)],
                next_cmd=f'python scripts/caption.py "{path}" --lang {args.lang}')

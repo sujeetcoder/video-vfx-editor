@@ -156,7 +156,7 @@ ASR model: **`large-v3` is the default** (3 GB; `ensure.py --models` fetches it,
 medium` is opt-in); `VFE_WHISPER_MODEL` overrides it. Cache key: audio, language, model,
 decoder profile, glossary.
 
-**Speech reaches the model prepared.** The wav is cut to 16 kHz mono, rumble under 80 Hz is removed and normalised (`highpass=f=80,loudnorm`); voice activity keeps only speech. The decoder uses beam search with a temperature fallback ladder (`--profile tuned`), never streaming. A Hindi prompt with punctuation, glossary and topic words from a first pass goes into `initial_prompt`. Words under 0.60 confidence are flagged in `words.json` (`low`, `low_confidence`). `edit/glossary.txt` holds project terms as `term` or `wrong => right`, biased in the decoder and repaired at one-letter distance after ASR.
+**Speech reaches the model prepared.** The wav is cut to 16 kHz mono, rumble under 80 Hz is removed and normalised (`highpass=f=80,loudnorm`); voice activity keeps only speech. The decoder uses beam search with a temperature fallback ladder (`--profile tuned`), never streaming. A Hindi prompt with punctuation, glossary and topic words from a first pass goes into `initial_prompt`. Words under 0.60 confidence are flagged in `words.json` (`low`, `low_confidence`). `edit/glossary.txt` holds project terms as `term` or `wrong => right`, biased in the decoder and repaired after ASR. If no glossary exists, `asr.py` seeds it from the video's own topic words. After decoding, one text-cleanup pass (`scripts/_textclean.py`) repairs known Hindi/English decoder confusions, mixed-script tokens, phrase-level mistakes and near misses against the glossary and `styles/wordlist/*.txt`, then DROPS any token still not in a word list or glossary, so captions and cards never print garbage; the `text_trust` gate rescans every displayed caption line and card text and lists low-confidence dictionary words in its value.
 
 ## 7. Gates — nothing is done until these pass
 
@@ -322,10 +322,15 @@ python scripts/audio.py captioned.mp4 --json      # mixes the plan, keeps the ga
 **A cut earns a transition** only for a phrase break (the removed silence is
 0.75 s or longer), a big framing jump or a light/colour change. Small silence
 trims get none, and two transitions never sit closer than 2.5 s. The type comes
-from what changed: dissolve for a phrase on a steady frame, slide for a framing
-jump, light-leak for a light change, zoom for a phrase on a drifting frame. All
-four are built-ins (`xfade` + `acrossfade`), 0.2–0.4 s, picture and sound together.
-`transitions.json` lists every cut with index, time, type, length and why.
+from what changed and then balanced by the seeded picker: `punch` (outgoing
+zooms in, new shot settles), `pop` (new shot settles from a zoom), `flash`
+(fade to white, fade in from white), `dip` (the same with navy). Every style
+moves ONE shot at a time and never blends two shots, so a presenter edge can
+never double; old names (`slide`, `zoom`, `dissolve`, `light-leak`, `whip-*`)
+map to these safe styles. 0.29–0.30 s, picture and sound together.
+`transitions.json` lists every cut with index, time, type, length and why; its
+`window.single_source` frame check (correlation of every transition frame with
+one clean side, min 0.88) is a gate in both `transitions.py` and `check.py`.
 
 **Sound design** uses local effects (`whoosh, swoosh, swish, zoom, click, pop,
 tick, chime, ...`); a CC0 Kenney pack is the first source, `sfx.py` synth is the

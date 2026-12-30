@@ -58,16 +58,17 @@ def test_no_two_transitions_inside_the_gap():
     assert d["used"] is False and "since the last transition" in d["reason"]
 
 
-def test_classify_only_returns_moving_looks():
+def test_classify_only_returns_single_source_looks():
     light = classify({"luma_delta": 40, "colour_delta": 60, "structure": 0.8}, True)
-    assert light[0] == "slide"          # a light change still slides: it must be seen
+    assert light[0] == "flash"          # a light change flashes to white, never slides two shots
     jump = classify({"luma_delta": 1, "colour_delta": 2, "structure": 0.30}, True)
-    assert jump[0] == "slide"
+    assert jump[0] == "punch"
     steady = classify({"luma_delta": 1, "colour_delta": 2, "structure": 0.97}, True)
-    assert steady[0] == "zoom"          # no cross dissolve: it is too quiet to notice
+    assert steady[0] == "pop"           # a topic end snaps the new shot in from a zoom
     drift = classify({"luma_delta": 1, "colour_delta": 2, "structure": 0.70}, True)
-    assert drift[0] == "zoom"
+    assert drift[0] == "pop"
     assert classify({"luma_delta": 1, "colour_delta": 2, "structure": 0.99}, False) == (None, 0.0)
+    assert set(TRANSITION_POOL) == {"punch", "pop", "flash", "dip"}
 
 
 def test_variety_promotes_a_spaced_phrase_pause_on_steady_footage():
@@ -83,7 +84,7 @@ def test_variety_promotes_a_spaced_phrase_pause_on_steady_footage():
     ensure_variety(cuts, segs)
     assert sum(1 for c in cuts if c["used"]) == 3
     promoted = next(c for c in cuts if c.get("promoted"))
-    assert promoted["index"] == 2 and promoted["type"] == "zoom" and promoted["length"] >= MIN_LEN
+    assert promoted["index"] == 2 and promoted["type"] == "pop" and promoted["length"] >= MIN_LEN
 
 
 def test_variety_never_forces_a_transition_into_a_tight_gap():
@@ -96,29 +97,44 @@ def test_variety_never_forces_a_transition_into_a_tight_gap():
     assert sum(1 for c in cuts if c["used"]) == 1
 
 
-def test_handles_need_source_on_both_sides():
+def test_handles_are_zero_single_source_needs_no_overlap():
     segs = [(0.0, 2.0), (2.1, 4.0), (10.0, 12.0)]
-    cuts = [{"used": True, "length": 0.2}, {"used": False, "length": 0.0}]
+    cuts = [{"used": True, "length": 0.3}, {"used": False, "length": 0.0}]
     hs = handles(segs, cuts)
-    assert hs[0] == 0.05           # only 0.1 s gap: half of it, never more
-    assert hs[1] == 0.0            # no transition -> no handle
-    wide = handles([(0.0, 2.0), (5.0, 7.0)], [{"used": True, "length": 0.3}])
-    assert wide[0] == 0.15         # exactly half the transition, never more
+    assert hs == [0.0, 0.0]
+    assert all(a < b for a, b in segs)          # nothing grows past its source span
 
 
-def test_graph_uses_xfade_only_where_a_transition_is_used():
-    segs = [(0.0, 1.0), (1.5, 2.5), (3.0, 4.0)]
-    cuts = [{"used": True, "type": "slide", "length": 0.5},
-            {"used": False, "type": None, "length": 0.0}]
-    hs = [0.25, 0.0]
-    graph, total, v, a, starts, joins = build_graph(segs, cuts, hs, 1920, 1080, 30)
-    assert graph.count("xfade=transition=slideleft") == 1
-    assert graph.count("acrossfade=") == 1
-    assert graph.count("concat=") == 1
-    assert v == "vx2" and a == "ax2"
-    # two transitions worth of time is only removed where a blend happens
-    assert round(total, 3) == round(1.5 + 1.0 + 1.0 - 0.5, 3)
-    assert starts[0] is not None and starts[1] is None
+def test_graph_never_blends_two_shots():
+    segs = [(0.0, 1.0), (1.5, 2.5), (3.0, 4.0), (4.5, 5.5)]
+    cuts = [{"used": True, "type": "punch", "length": 0.3},
+            {"used": True, "type": "flash", "length": 0.3},
+            {"used": True, "type": "dip", "length": 0.3}]
+    graph, total, v, a, starts, joins = build_graph(segs, cuts, [0.0] * 3, 1920, 1080, 30)
+    assert "xfade" not in graph and "acrossfade" not in graph
+    assert graph.count("concat=") == 3
+    assert graph.count("scale=eval=frame") == 2      # punch: outgoing push + incoming settle
+    assert graph.count(",fade=t=out") == 2           # flash + dip outgoing
+    assert graph.count(",fade=t=in") == 2            # flash + dip incoming
+    assert graph.count("afade=") == 6                # every join has an audio fade
+    assert "color=white" in graph and "color=0x101C2E" in graph
+    assert v == "vx3" and a == "ax3"
+    # no overlap is removed: every segment keeps its full length
+    assert round(total, 3) == 4.0
+    assert joins == [1.0, 2.0, 3.0]
+    assert starts == [0.85, 1.85, 2.85]
+
+
+def test_legacy_type_names_map_to_safe_styles():
+    from transitions import canonical
+    assert canonical("slide") == "punch"
+    assert canonical("slide-right") == "pop"
+    assert canonical("whip-left") == "flash"
+    assert canonical("light-leak") == "flash"
+    assert canonical("zoom") == "punch"
+    assert canonical("bogus") is None
+    d = choose("slide", 0.5, None, pick="dissolve")
+    assert d["used"] is True and d["type"] == "flash"
 
 
 # --- sound design ---------------------------------------------------------

@@ -113,6 +113,15 @@ def test_extras_graph_uses_smooth_sidechain_and_no_aloop():
     assert "aresample=48000" in pad and "apad=whole_dur=10.000" in pad
 
 
+def test_extras_graph_ducks_effects_under_speech():
+    g = audio.extras_graph("loudnorm", [{"time": 1.0, "gain_db": -12.0}], 0.89, music=False)
+    assert "asplit=2[voice][sc]" in g
+    assert "[s0][scs]sidechaincompress=threshold=0.001:ratio=20:attack=2:release=80" in g
+    both = audio.extras_graph("loudnorm", [{"time": 1.0, "gain_db": -12.0}], 0.89, music=True)
+    assert "asplit=3[voice][sc][scs]" in both
+    assert "[duck]" in both and "[sduck]" in both
+
+
 def _wav(path: Path, sig: np.ndarray, sr: int = 48000) -> None:
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)

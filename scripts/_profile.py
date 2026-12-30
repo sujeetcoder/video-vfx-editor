@@ -160,8 +160,7 @@ def apply_profile(plan: dict, profile: dict) -> dict:
         from transitions import TRANSITION_POOL
         pool = list(TRANSITION_POOL)
     except Exception:  # noqa: BLE001 - keep the plan readable if the helper is missing
-        pool = ["slide", "slide-right", "slide-up", "slide-down", "zoom",
-                "dissolve", "whip-left", "whip-right", "light-leak"]
+        pool = ["punch", "pop", "flash", "dip"]
     out["transition"] = {"length": 0.30, "type": "mixed", "pool": pool,
                          "seed": None}
     return out

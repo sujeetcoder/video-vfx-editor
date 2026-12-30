@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _contract import add_common, log, stage  # noqa: E402
-from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, full_path,  # noqa: E402
+from _paths import (edit_dir, ensure_edit, expand_inputs, ffmpeg_bin, ffprobe_json, full_path,  # noqa: E402
                     project_root, read_json, record_stage, run_cmd, work_dir)
 
 DEFAULT_GATES = {
@@ -341,9 +341,15 @@ def report_gates(state: dict, duration: float) -> list:
             under = bool(audio_rows) and all(float(r["sfx_peak_db"]) <= float(r["voice_rms_db"])
                                              for r in audio_rows)
             in_band = bool(dv) and all(AUDIBLE_DB[0] - 0.25 <= v <= AUDIBLE_DB[1] for v in dv)
-            # every single effect must add audible energy, not only the median
-            delivered_ok = bool(drows) and min_lift >= MIN_LIFT_DB and under and in_band
-            low = [r for r in drows if float(r.get("lift_mean_db") or 0.0) < MIN_LIFT_DB]
+            # An effect over speech ducks under it (word clarity), so its mean
+            # lift can be small by design: those rows are judged by the word
+            # mask. An effect with no spoken word under it must add mean energy.
+            word_masked = [r for r in drows if not bool(r.get("word_mask_ok", True))]
+            pause_rows = [r for r in drows if not int(r.get("words_under_sfx") or 0)]
+            low = [r for r in pause_rows if float(r.get("lift_mean_db") or 0.0) < MIN_LIFT_DB]
+            pause_ok = all(float(r.get("lift_mean_db") or 0.0) >= MIN_LIFT_DB for r in pause_rows)
+            delivered_ok = (bool(drows) and under and in_band and not word_masked
+                            and pause_ok and bool(pause_rows or drows))
             out.append({"id": "sfx_delivered", "status": "pass" if delivered_ok else "fail",
                         "value": {"rows": len(drows),
                                   "min_mean_lift_db": round(min_lift, 3),
@@ -355,13 +361,20 @@ def report_gates(state: dict, duration: float) -> list:
                                                   "delta_db": r.get("delta_db")} for r in drows],
                                   "below_min_lift": [{"time": r.get("time"), "type": r.get("type"),
                                                       "lift_mean_db": r.get("lift_mean_db")} for r in low],
+                                  "pauses_without_sfx": len(pause_rows),
+                                  "ducked_under_words": sum(1 for r in drows
+                                                            if int(r.get("words_under_sfx") or 0)),
+                                  "word_mask_ok": not word_masked,
+                                  "word_masked": [{"time": r.get("time"), "type": r.get("type"),
+                                                  "word_lift_db": r.get("word_lift_db")} for r in word_masked],
                                   "min_lift_target_db": MIN_LIFT_DB,
                                   "lift_window_s": sorted({r.get("lift_window_s") for r in drows if r.get("lift_window_s")}),
                                   "voice_window_s": sorted({r.get("voice_window_s") for r in drows if r.get("voice_window_s")}),
                                   "sfx_vs_voice_db": [round(v, 2) for v in dv],
                                   "under_voice": under},
-                        "target": f"measured on the final mix: every single effect adds mean energy "
-                                  f"(min >= {MIN_LIFT_DB:.2f} dB in its short window) and stays under voice",
+                        "target": f"measured on the final mix: every effect adds mean energy "
+                                  f"(>= {MIN_LIFT_DB:.2f} dB in its short window) when no word is under it, "
+                                  f"never masks a word (50 ms lift <= 3 dB) and stays under the voice",
                         "fix": None if delivered_ok else
                         ("raise the low effects or their mean body in sfx.py; keep each peak under the voice"
                          if low else "check audio.py delivery log and the sfx gain in sfx.py")})
@@ -499,8 +512,11 @@ def audio_tail_gate(path: Path, tol: float = 0.15, floor: float = -45.0) -> list
              "audio.py pads a short track; check the export stream mapping and music/SFX tail"}]
 
 
-_AUDIO_DEFECT_NOTE = ("full-file decode: clipping, exact-silence gaps, start/end clicks; "
-                      "duck gain curve from the bed probes; every SFX/beep wav tail and level")
+_AUDIO_DEFECT_NOTE = ("full-file decode: clipping, exact-silence gaps, start/end clicks, "
+                      "cut-point clicks; duck gain curve and range from the bed probes; bed level "
+                      "stability across speech windows; SFX 50 ms lift over spoken words (masking); "
+                      "every SFX/beep wav tail and level. Ear-only: whether the mix feels pleasant, "
+                      "the music genre/mood fits the speech, and subtle timbre/tonal balance")
 
 
 def _decode_audio_signal(path: Path, sr: int = 48000, ch: int = 2):
@@ -601,14 +617,28 @@ def audio_quality_gate(state: dict, path: Path) -> list:
     # ducking: the gain curve itself (the old sidechain pumped ~10 dB in 20 ms)
     music_path = astage.get("music")
     mdata = read_json(Path(music_path), {}) if music_path and Path(music_path).is_file() else {}
+    steady_ok, range_ok = True, True
     if mdata.get("applied"):
         dg = mdata.get("duck_gain") or {}
         duck_ok = bool(mdata.get("checks", {}).get("duck_smooth")) and duck_smooth_ok(dg)
         out["ducking"] = {"applied": True, "smooth_ok": duck_ok, **(dg or {})}
+        bw = mdata.get("bed_windows") or []
+        spread = mdata.get("bed_window_spread_db")
+        drange = mdata.get("duck_range_db")
+        if drange is None and dg.get("p95_db") is not None and dg.get("p5_db") is not None:
+            drange = round(float(dg["p95_db"]) - float(dg["p5_db"]), 2)
+        steady_ok = bool(mdata.get("checks", {}).get("steady")) and spread is not None \
+            and float(spread) <= 6.0 + 1e-6
+        range_ok = bool(mdata.get("checks", {}).get("duck_range")) and drange is not None \
+            and float(drange) <= 8.0 + 1e-6
+        out["music_steady"] = {"bed_windows": bw, "spread_db": spread, "spread_limit_db": 6.0,
+                               "duck_range_db": drange, "duck_range_limit_db": 8.0,
+                               "ok": bool(steady_ok and range_ok)}
     else:
         duck_ok = True
         out["ducking"] = {"applied": False, "skipped": "no music bed in this run", "smooth_ok": True}
-    ok = ok and duck_ok
+        out["music_steady"] = {"applied": False, "skipped": "no music bed in this run", "ok": True}
+    ok = ok and duck_ok and steady_ok and range_ok
 
     # SFX wavs: a tail that stops at full level clicks in the mix; also check
     # that every delivered effect sits under the voice (no SFX too loud)
@@ -655,6 +685,76 @@ def audio_quality_gate(state: dict, path: Path) -> list:
     under_ok = not drows or (max_delta is not None and max_delta <= 0.05)
     out["sfx_under_voice"] = {"rows": len(drows), "max_delta_db": max_delta, "ok": under_ok}
     ok = ok and under_ok
+    # SFX masking: max 50 ms mix lift over the voice(+bed) reference inside the
+    # effect span, measured only on windows that overlap a spoken word
+    wlimit = float(delivery.get("word_mask_limit_db") or 3.0)
+    wlifts = [float(r["word_lift_db"]) for r in drows if r.get("word_lift_db") is not None]
+    max_wlift = round(max(wlifts), 2) if wlifts else None
+    word_rows = sum(1 for r in drows if r.get("word_lift_db") is not None)
+    word_mask_ok = bool(delivery.get("word_mask_ok", True)) and \
+        (max_wlift is None or max_wlift <= wlimit + 1e-6)
+    out["sfx_word_mask"] = {"rows_over_words": word_rows, "max_lift_db": max_wlift,
+                            "limit_db": wlimit,
+                            "rows": [{"time": r.get("time"), "type": r.get("type"),
+                                      "lift_db": r.get("word_lift_db"),
+                                      "words": r.get("words_under_sfx")} for r in drows],
+                            "ok": word_mask_ok}
+    lk_ok = word_mask_ok
+    ok = ok and word_mask_ok
+
+    # cut-point clicks: at every join, b-roll in/out and transition midpoint the
+    # sample step must not stand far above the local waveform slope
+    def _cut_clicks(sig) -> dict:
+        mono = np.asarray(sig, dtype="float64").mean(axis=1)
+        diffs = np.abs(np.diff(mono))
+        bounds = []
+        tr_p = art.get("transitions")
+        tr_data = {}
+        if tr_p:
+            for cand in (Path(tr_p).with_name("transitions.json"), Path(tr_p).with_suffix(".json")):
+                if cand.is_file():
+                    tr_data = read_json(cand, {})
+                    break
+        for c in tr_data.get("cuts") or []:
+            if c.get("out_time") is not None:
+                bounds.append(("transition" if c.get("used") else "cut_join", float(c["out_time"])))
+        bman = ((state.get("stages") or {}).get("broll") or {}).get("manifest")
+        if not bman and art.get("broll"):
+            base = Path(art["broll"])
+            for cand in (base.with_name("broll.json"), base.with_suffix(".json")):
+                if cand.is_file():
+                    bman = str(cand)
+                    break
+        br = read_json(Path(bman), {}) if bman and Path(bman).is_file() else {}
+        for ins in br.get("inserts") or []:
+            for key, kind in (("start", "broll_in"), ("end", "broll_out")):
+                v = ins.get(key, ins.get("in" if key == "start" else "out"))
+                if v is not None:
+                    bounds.append((kind, float(v)))
+        step, local = int(0.010 * sr), int(0.25 * sr)
+        rows, clicks, worst = [], 0, 0.0
+        for kind, t in sorted(bounds, key=lambda x: x[1]):
+            i = int(round(t * sr))
+            if i < local or i > len(diffs) - local:
+                continue
+            seg = diffs[max(0, i - step):i + step]
+            step_max = float(seg.max()) if len(seg) else 0.0
+            ref = np.concatenate([diffs[i - local:i - step], diffs[i + step:i + local]])
+            if len(ref) < 200:
+                continue
+            base_p = float(np.percentile(ref, 99.5))
+            ratio = step_max / (base_p + 1e-6)
+            click = bool(step_max > 0.05 and ratio > 8.0)
+            worst = max(worst, ratio)
+            rows.append({"kind": kind, "at": round(t, 3), "step": round(step_max, 4),
+                         "local_p995": round(base_p, 5), "ratio": round(ratio, 2), "click": click})
+            clicks += 1 if click else 0
+        return {"boundaries": len(rows), "clicks": clicks, "max_ratio": round(worst, 2),
+                "limit_ratio": 8.0, "limit_step": 0.05, "rows": rows, "ok": clicks == 0}
+
+    out["cut_clicks"] = _cut_clicks(arr)
+    cut_ok = bool(out["cut_clicks"].get("ok"))
+    ok = ok and cut_ok
 
     # bleeps: every beep wav must fade out and finish inside the video
     bleep_path = art.get("bleep")
@@ -696,6 +796,14 @@ def audio_quality_gate(state: dict, path: Path) -> list:
         fails.append("SFX wav tail ends loud / clicks")
     if not under_ok:
         fails.append("an SFX sits above the voice")
+    if not lk_ok:
+        fails.append("an SFX lifts a spoken word by more than 3 dB in a 50 ms window (word masked)")
+    if not steady_ok:
+        fails.append("music bed dips or pumps across speech windows (bed level spread > 6 dB or a window below 0 dB: no bed lift)")
+    if not range_ok:
+        fails.append("duck gain range p95-p5 > 8 dB (audible pumping)")
+    if not cut_ok:
+        fails.append("click at a cut/b-roll boundary (step > 8x local slope and > 0.05)")
     if not beep_ok:
         fails.append("bleep beep cut off or missing")
     fix = ("read audio_quality: smooth the sidechain in audio.py, keep the Kenney tail fade in "
@@ -764,7 +872,9 @@ def accuracy_gate(state: dict) -> list:
     ref = norm_tokens(" ".join(fixture.get("words") or []))
     asr_path = (state.get("artifacts") or {}).get("asr")
     transcript = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
-    hyp = norm_tokens(" ".join(str(w.get("w", "")) for w in (transcript.get("words") or [])[:len(ref)]))
+    # phrase fixes can hold several spoken words in one entry: split first,
+    # then take the first len(ref) words the speaker said
+    hyp = norm_tokens(" ".join(str(w.get("w", "")) for w in (transcript.get("words") or [])))[:len(ref)]
     if not hyp:
         return [{"id": "caption_word_accuracy", "status": "warn", "value": 0.0,
                  "target": ">= 0.80", "fix": "run asr.py first"}]
@@ -774,6 +884,92 @@ def accuracy_gate(state: dict) -> list:
              "value": result["accuracy"], "target": f">= {target:.2f} of {result['ref']} words",
              "fix": None if result["accuracy"] >= target else
              "add the wrong spellings to edit/glossary.txt as `wrong => right` and re-run asr.py --force"}]
+
+
+def text_trust_gate(state: dict, root=None) -> list:
+    """Gate on the words a viewer reads: captions and card text must be trusted.
+
+    Every displayed token is checked against the Hindi/English word list, the
+    project glossary and the transcript's own confirmed words (said twice). A
+    mixed-script token or a word that is in neither list is untrusted and fails
+    the gate. A dictionary word the decoder heard with low confidence is listed
+    in the value (not hidden), so the check is never silent about it.
+    """
+    from _textclean import trust_scan, glossary_terms_from_dir  # noqa: E402 - local module
+    art = state.get("artifacts") or {}
+    stages = state.get("stages") or {}
+    asr_path = art.get("asr")
+    transcript = read_json(Path(asr_path), {}) if asr_path and Path(asr_path).is_file() else {}
+    words = transcript.get("words") or []
+    terms = []
+    if root is not None:
+        try:
+            terms, _fixes = glossary_terms_from_dir(edit_dir(root))
+        except Exception:  # noqa: BLE001 - gate must report, not crash
+            terms = []
+    if not terms:
+        terms = list(((transcript.get("text_cleanup") or {}).get("glossary_seeded")) or [])
+    caption_side = {}
+    cap_side = ((stages.get("caption") or {}).get("sidecar"))
+    if cap_side and Path(cap_side).is_file():
+        caption_side = read_json(Path(cap_side), {})
+    captions_texts = []
+    if not (caption_side.get("skipped") or caption_side.get("disabled")):
+        captions_texts = [str(ln.get("text") or "") for ln in caption_side.get("lines") or []]
+    card_texts = []
+    gman = (stages.get("graphics") or {}).get("manifest")
+    if gman and Path(gman).is_file():
+        gfx = read_json(Path(gman), {})
+        for c in gfx.get("cards") or []:
+            for key in ("text", "kicker"):
+                if c.get(key):
+                    card_texts.append(str(c[key]))
+            det = c.get("detail") if isinstance(c.get("detail"), dict) else {}
+            for key in ("text", "kicker", "label", "value", "raw", "a", "b"):
+                if det.get(key):
+                    card_texts.append(str(det[key]))
+            for s in det.get("steps") or []:
+                card_texts.append(str(s))
+    if not captions_texts and not card_texts:
+        return [{"id": "text_trust", "status": "pass", "value": "no on-screen text in this run",
+                 "target": "0 garbled words in captions and cards"}]
+    cap_scan = trust_scan(captions_texts, words, terms)
+    card_scan = trust_scan(card_texts, words, terms)
+    untrusted = ([{"where": "caption", **u} for u in cap_scan["untrusted"]]
+                 + [{"where": "card", **u} for u in card_scan["untrusted"]])
+    # a credit name with a separator is a proper name (Roque_dg), not a garble
+    import re as _re
+    handle = _re.compile(r"[A-Za-z][A-Za-z0-9]*(?:[_.-][A-Za-z0-9]+)+")
+    named = [u for u in untrusted if handle.fullmatch(str(u.get("word") or ""))]
+    untrusted = [u for u in untrusted if not handle.fullmatch(str(u.get("word") or ""))]
+    lows = {}
+    for where, rows in (("caption", cap_scan["low_confidence"]), ("card", card_scan["low_confidence"])):
+        for x in rows:
+            key = (x["word"], where)
+            if key not in lows or float(x["p"]) < float(lows[key]["p"]):
+                lows[key] = {"where": where, "word": x["word"], "p": x["p"]}
+    cleanup_t = transcript.get("text_cleanup") or {}
+    cleanup_c = caption_side.get("text_cleanup") or {}
+    value = {
+        "caption_lines": len(captions_texts), "caption_tokens": cap_scan["tokens"],
+        "cards": len(card_texts), "card_tokens": card_scan["tokens"],
+        "untrusted_n": len(untrusted), "untrusted": untrusted[:10],
+        "names_allowed": sorted({str(u.get("word")) for u in named}),
+        "low_confidence_dictionary": sorted(lows.values(), key=lambda x: (x["word"], x["where"]))[:12],
+        "low_confidence_dictionary_n": len(lows),
+        "cleanup": {
+            "transcript_fixed": cleanup_t.get("fixed"), "transcript_dropped": cleanup_t.get("dropped"),
+            "caption_fixed": cleanup_c.get("fixed"), "caption_dropped": cleanup_c.get("dropped"),
+        },
+        "glossary_terms": len(terms),
+    }
+    ok = not untrusted
+    return [{"id": "text_trust", "status": "pass" if ok else "fail", "value": value,
+             "target": "0 non-dictionary or mixed-script words shown in captions and cards; "
+                       "low-confidence words are listed, garbled ones are repaired or dropped before display",
+             "fix": None if ok else
+             "add 'wrong => right' lines to edit/glossary.txt, extend styles/wordlist, or "
+             "re-run asr.py --force, caption.py and graphics.py"}]
 
 
 def caption_gates(state: dict) -> list:
@@ -2079,6 +2275,9 @@ def main(argv=None) -> int:
                 checks += broll_gates(p, read_json(manifest_path, {}), read_json(credits_path, {}),
                                       duration)
             checks += report_gates(state, duration)
+            checks += text_trust_gate(state, root)
+            from transitions import transition_gates  # noqa: E402 - local module
+            checks += transition_gates(state)
             checks += caption_gates(state)
             checks += matte_gates(state)
             checks += sfx_sync_gates(state)

@@ -753,8 +753,12 @@ def _garbled(text: str) -> bool:
     if not toks:
         return True
     bad = 0
+    try:
+        from _textclean import has_foreign_script  # noqa: E402 - local helper
+    except Exception:  # noqa: BLE001 - helper is optional
+        has_foreign_script = lambda _t: False  # noqa: E731
     for t in toks:
-        if len(t) >= 14 or not re.search(r"[A-Za-z\u0900-\u097f]", t):
+        if len(t) >= 14 or not re.search(r"[A-Za-z\u0900-\u097f]", t) or has_foreign_script(t):
             bad += 1
     return bad / len(toks) > 0.30
 
