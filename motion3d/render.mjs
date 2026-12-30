@@ -42,10 +42,11 @@ const DUR = Math.max(0.5, Number(args.duration || 3.0));
 const SCENE = String(args.scene || "phrase");
 const LAYOUT = String(args.layout || "inset") === "full" ? "full" : "inset";
 const FULL = LAYOUT === "full";
-// full-screen cards reserve the bottom caption band: the card draws in the top
-// W x H_V region and the band stays transparent, so captions are never hidden.
-const RESERVE = FULL ? Math.max(0, Math.min(H - 200, Math.round(Number(args["reserve-bottom"] || 0)))) : 0;
-const H_V = H - RESERVE;
+// A full-screen card covers the WHOLE frame (no split screen, no reserved band):
+// captions are cut inside its span so the picture never looks half-covered.
+// Inset cards are compact corner panels, never a half-frame split.
+const RESERVE = 0;
+const H_V = H;
 // face box (x,y,w,h in full-frame pixels) from the caption stage's face boxes
 const FACE_BOX = (() => {
   const p = String(args.face || "").split(",").map(Number);
@@ -532,7 +533,7 @@ const easeInOutCubic = (p) => { const x = clamp01(p); return x < 0.5 ? 4 * x * x
 function easeOutBack(p, s = 1.25) { const t = clamp01(p) - 1; return 1 + (s + 1) * t * t * t + s * t * t; }
 
 function entranceState(t, entrance, exit) {
-  const e = easeOutBack(clamp01(t / entrance), 1.35);
+  const e = easeOutBack(clamp01(t / entrance), 1.05);
   const er = easeOutCubic(clamp01(t / (entrance + 0.10)));
   const out = clamp01((DUR - t - 1 / FPS) / exit);
   const eo = easeInOutSine(out);
@@ -544,30 +545,27 @@ function entranceState(t, entrance, exit) {
 const POP_FROM = 0.56;
 const popScale = (s) => POP_FROM + (1 - POP_FROM) * s.e;
 
-// Devanagari / ASCII number formatting for the stat-card count-up.
+// Numbers ALWAYS render as ASCII digits (1, 2, 3): Devanagari digits in the
+// input are converted, never shown, and the count-up stays ASCII.
 const DEV_DIGITS = "०१२३४५६७८९";
 function digitsToAscii(s) {
   return String(s || "").replace(/[०-९]/g, (ch) => String(DEV_DIGITS.indexOf(ch)));
 }
-function asciiToDigits(s, dev) {
-  return dev ? String(s).replace(/[0-9]/g, (d) => DEV_DIGITS[Number(d)]) : String(s);
-}
 function parseCount(text) {
-  const m = String(text || "").match(/([0-9]+(?:\.[0-9]+)?|[०-९]+)/);
+  const clean = digitsToAscii(String(text || ""));
+  const m = clean.match(/([0-9]+(?:\.[0-9]+)?)/);
   if (!m) return null;
   const raw = m[1];
-  const dev = /[०-९]/.test(raw);
-  const ascii = digitsToAscii(raw);
-  const to = Number(ascii);
+  const to = Number(raw);
   if (!Number.isFinite(to)) return null;
-  const dec = (ascii.split(".")[1] || "").length;
-  return { prefix: String(text).slice(0, m.index), suffix: String(text).slice(m.index + raw.length),
-           to, dec, dev, raw };
+  const dec = (raw.split(".")[1] || "").length;
+  return { prefix: clean.slice(0, m.index), suffix: clean.slice(m.index + raw.length),
+           to, dec, raw, asciiOnly: true };
 }
 
 const LAYOUT_CFG = {
-  full: { baseY: LANDSCAPE ? 0.0 : 0.0 },
-  inset: { baseY: LANDSCAPE ? 0.50 : 0.55 },
+  full: { baseY: 0.0 },
+  inset: { baseY: LANDSCAPE ? 0.30 : 0.38 },
 };
 
 // ---- scene 1: phrase (word/phrase emphasis) --------------------------------
@@ -631,7 +629,7 @@ function buildPhrase() {
     planes: ["kicker", "main", "detail underline"],
     accentLines: 4, particles: 18, stagger: 0.16,
     cameraMode: "orbit", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.66 rad orbit`,
-    entrance: 0.30, exit: 0.30, scale: (FULL ? 1.04 : 0.56) * PK, rise: 0.75,
+    entrance: 0.30, exit: 0.30, scale: (FULL ? 1.04 : 0.42) * PK, rise: 0.75,
     tiltX: 0.30, tiltY: -0.34, sweepSpeed: 0.86,
     update(t, s, fade) {
       g.position.set(0.34 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.75 * (1 - s.e) + 0.014 * Math.sin(t * 1.6) - 0.04 * (1 - s.eo), -0.35 * (1 - s.er));
@@ -779,7 +777,7 @@ function buildStat() {
     countUp: count ? { from: 0, to: count.to, decimals: count.dec, duration_s: 0.85 } : null,
     accentLines: 4, particles: 16, stagger: 0.14,
     cameraMode: "push-low", cameraMove: `low dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.38 rad orbit`,
-    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.98 : 0.58) * PK, rise: 0.70,
+    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.98 : 0.42) * PK, rise: 0.70,
     update(t, s, fade) {
       g.position.set(0.0, LAYOUT_CFG[LAYOUT].baseY - 0.70 * (1 - s.e) + 0.012 * Math.sin(t * 1.5) - 0.05 * (1 - s.eo), -0.30 * (1 - s.er));
       g.rotation.set(0.26 * (1 - s.er), -0.26 * (1 - s.er) + 0.028 * Math.sin(t * 0.85), 0.012 * Math.sin(t * 0.6));
@@ -790,7 +788,7 @@ function buildStat() {
         const cp = easeOutCubic(clamp01((t - 0.10) / 0.85));
         const val = count.to * cp;
         const numStr = count.dec ? val.toFixed(count.dec) : String(Math.round(val));
-        const shown = count.prefix + asciiToDigits(numStr, count.dev) + count.suffix;
+        const shown = count.prefix + numStr + count.suffix;
         if (shown !== lastShown) {
           numPlane.material.map = numTex(shown);
           numPlane.material.needsUpdate = true;
@@ -989,7 +987,7 @@ function buildDiagram() {
     planes: ["kicker", `${n} node labels`],
     accentLines: 5, particles: 18, stagger: 0.14,
     cameraMode: "orbit-z", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.46 rad orbit and slight descend`,
-    entrance: 0.30, exit: 0.30, scale: (FULL ? 0.74 : 0.54) * PK, rise: 0.65,
+    entrance: 0.30, exit: 0.30, scale: (FULL ? 0.73 : 0.42) * PK, rise: 0.65,
     update(t, s, fade) {
       g.position.set(0, LAYOUT_CFG[LAYOUT].baseY - 0.105 - 0.55 * (1 - s.e) + 0.012 * Math.sin(t * 1.4) - 0.04 * (1 - s.eo), -0.20 * (1 - s.er));
       g.rotation.set(0.16 * (1 - s.er), -0.22 * (1 - s.er) + 0.020 * Math.sin(t * 0.8), 0.008 * Math.sin(t * 0.6));
@@ -1149,7 +1147,7 @@ function buildSource() {
     source_layout: sourceLayout,
     accentLines: 4, particles: 14, stagger: 0.14,
     cameraMode: "orbit-tilt", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.40 rad orbit and gentle roll`,
-    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.95 : 0.60) * PK, rise: 0.65,
+    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.95 : 0.40) * PK, rise: 0.65,
     update(t, s, fade) {
       // scale and fade in place: no horizontal slide across the panel, so no
       // frame ever shows the credit text cut at its edge
@@ -1365,7 +1363,7 @@ function buildIcon() {
     planes: ["kicker", "label", "accent underline"],
     accentLines: 5, particles: 18, stagger: 0.14,
     cameraMode: "orbit-up", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with 0.52 rad orbit and slight lift`,
-    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.80 : 0.54) * PK, rise: 0.72,
+    entrance: 0.30, exit: 0.28, scale: (FULL ? 0.86 : 0.38) * PK, rise: 0.72,
     update(t, s, fade) {
       g.position.set(0, LAYOUT_CFG[LAYOUT].baseY + 0.29 - 0.62 * (1 - s.e) + 0.012 * Math.sin(t * 1.5) - 0.04 * (1 - s.eo), -0.20 * (1 - s.er));
       g.rotation.set(0.16 * (1 - s.er), -0.28 * (1 - s.er) + 0.025 * Math.sin(t * 0.85), 0.01 * Math.sin(t * 0.6));
@@ -1489,7 +1487,7 @@ function buildEndCard() {
     planes: ["kicker", "main", "detail accent bar"],
     accentLines: 4, particles: 20, stagger: 0.16,
     cameraMode: "orbit-wide", cameraMove: `dolly ${CAM_FAR.toFixed(2)} -> ${CAM_NEAR.toFixed(2)} with wide 0.60 rad orbit`,
-    entrance: 0.30, exit: 0.32, scale: (FULL ? 1.00 : 0.56) * PK, rise: 0.78,
+    entrance: 0.30, exit: 0.32, scale: (FULL ? 1.00 : 0.42) * PK, rise: 0.78,
     update(t, s, fade) {
       g.position.set(0.42 * (1 - s.er), LAYOUT_CFG[LAYOUT].baseY - 0.78 * (1 - s.e) + 0.012 * Math.sin(t * 1.7) - 0.03 * (1 - s.eo), -0.35 * (1 - s.er));
       g.rotation.set(0.34 * (1 - s.er), -0.44 * (1 - s.er) + 0.025 * Math.sin(t * 0.9), 0.018 * Math.sin(t * 0.65));
@@ -1589,7 +1587,6 @@ let currentAdj = null;   // adaptive placement for an inset card (face clear / s
 function setTime(t) {
   const s = entranceState(t, built.entrance, built.exit);
   built.update(t, s, s.fade);
-  if (RESERVE > 0) group.scale.multiplyScalar(0.88);   // fit the shorter content area
   group.scale.multiplyScalar(popScale(s));
   if (currentAdj) {
     group.position.x += currentAdj.dx;
@@ -1683,8 +1680,10 @@ if (LAYOUT === "inset") {
     FACE_BOX[0] + FACE_BOX[2] + pad, FACE_BOX[1] + FACE_BOX[3] + pad] : null;
   const lim = [safeMargins.side, safeMargins.top, W - safeMargins.side,
     Math.min(H - safeMargins.bottom, captionBandTop - 10)];
+  // compact corner panel: never a half-frame split over the a-roll
+  const compact = (bb) => Boolean(bb && (bb[2] - bb[0]) <= W * 0.36 && (bb[3] - bb[1]) <= H * 0.42);
   const fits = (bb, f) => Boolean(bb && bb[0] >= lim[0] && bb[1] >= lim[1] && bb[2] <= lim[2]
-    && bb[3] <= lim[3] && (!f || boxOverlapArea(bb, f) === 0));
+    && bb[3] <= lim[3] && compact(bb) && (!f || boxOverlapArea(bb, f) === 0));
   const base = measureFg(peakT, null);
   let chosen = null;
   let probes = 1;
@@ -1696,7 +1695,7 @@ if (LAYOUT === "inset") {
     probes += 2;
     const kx = px.bbox ? Math.max(40, (px.bbox[0] - base.bbox[0]) / 0.5) : 220;
     const ky = py.bbox ? Math.max(40, (base.bbox[3] - py.bbox[3]) / 0.5) : 220;
-    for (const sc of [1, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52]) {
+    for (const sc of [1, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52, 0.44, 0.36]) {
       if (chosen) break;
       const m0 = sc === 1 ? base : measureFg(peakT, { dx: 0, dy: 0, scale: sc });
       if (sc !== 1) probes += 1;
@@ -1727,10 +1726,11 @@ if (LAYOUT === "inset") {
       }
     }
   }
-  if (!chosen) chosen = { dx: 0, dy: 0, scale: 0.52, bbox: base.bbox };
+  if (!chosen) chosen = { dx: 0, dy: 0, scale: 0.34, bbox: base.bbox };
   currentAdj = { dx: chosen.dx, dy: chosen.dy, scale: chosen.scale };
+  const maxBox = { max_width_frac: 0.36, max_height_frac: 0.42 };
   placement = {
-    face_box: FACE_BOX,
+    face_box: FACE_BOX, max_box: maxBox,
     clear_of_face: Boolean(face && chosen.bbox && boxOverlapArea(chosen.bbox, face) === 0),
     adjust: { dx: Math.round(chosen.dx * 1000) / 1000, dy: Math.round(chosen.dy * 1000) / 1000,
               scale: chosen.scale },
@@ -1784,11 +1784,11 @@ const firstFrame = {
 };
 
 const marker = {
-  scene: SCENE, layout: LAYOUT, opaque: FULL && RESERVE === 0, reserve_bottom: RESERVE,
+  scene: SCENE, layout: LAYOUT, opaque: FULL, reserve_bottom: 0, full_bleed: FULL,
   content_height: H_V,
   engine: "three.js", revision: THREE.REVISION,
   webgl: gl.getParameter(gl.VERSION), renderer: "webgl-raub + glfw-raub (invisible window)",
-  frames, fps: FPS, duration: DUR, width: W, height: H, alpha: !FULL || RESERVE > 0,
+  frames, fps: FPS, duration: DUR, width: W, height: H, alpha: !FULL,
   text: TEXT, kicker: KICKER, label: LABEL || undefined, a: A_TEXT, b: B_TEXT, icon: ICON,
   icon_set: ICON_SET || undefined, icon_name: ICON_NAME || undefined,
   icon_source: ICON_IMG ? ICON_SRC : "built-in-shapes",

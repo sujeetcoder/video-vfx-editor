@@ -514,8 +514,17 @@ def main(argv=None) -> int:
             spans = caption_hide_spans(root, state, transcript, _duration, plan)
             motion_spans = [[round(float(a), 3), round(float(b), 3)] for a, b in spans]
             if spans:
-                log(f"captions: {len(spans)} full-screen graphic span(s); captions stay on screen "
-                    f"(full cards keep the caption band transparent)")
+                # a full-screen graphic covers the whole frame: cut the caption
+                # lines inside it; a behind-the-presenter card keeps its captions
+                keep = [ln for ln in lines
+                        if not any(float(ln[0].get("s", 0)) < float(b) - 0.02
+                                   and float(ln[-1].get("e", 0)) > float(a) + 0.02
+                                   for a, b in spans)]
+                cards_cut = len(lines) - len(keep)
+                if keep:
+                    lines = keep
+                log(f"captions: {len(spans)} full-screen graphic span(s); "
+                    f"{cards_cut} caption line(s) cut inside them")
         except Exception as exc:  # noqa: BLE001 - a span lookup must not stop the burn
             log(f"WARN captions: could not read graphic spans: {exc}")
 

@@ -18,14 +18,14 @@
     3,
     4
   ],
-  "colour_grade": "warm",
+  "colour_grade": "cool-cinematic",
   "grade": {
-    "look": "warm-cinematic",
+    "look": "cool-cinematic",
     "strength": 0.65,
-    "white_balance": 0.22,
-    "vibrance": 0.25,
-    "grain": 0.06,
-    "vignette": 0.22
+    "white_balance": -0.20,
+    "vibrance": 0.16,
+    "grain": 0.05,
+    "vignette": 0.20
   },
   "graphic_cards": [
     "lower-third",

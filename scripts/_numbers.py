@@ -122,9 +122,11 @@ def normalize_card(card: dict) -> dict:
     if not isinstance(card, dict):
         return card
     out = dict(card)
-    for key in ("text", "kicker"):
+    for key in ("text", "kicker", "label", "value", "raw", "a", "b"):
         if isinstance(out.get(key), str):
             out[key] = normalize_numbers(out[key])
+    if isinstance(out.get("steps"), list):
+        out["steps"] = [normalize_numbers(str(s)) for s in out["steps"]]
     detail = out.get("detail")
     if isinstance(detail, dict):
         d = dict(detail)

@@ -192,7 +192,7 @@ def build_plan(probe: dict, answers: dict, playbook: str, caps: dict, device: st
             "sfx_enabled": True,
             "duck_db": 1.5,
         },
-        "grade": {"enabled": True, "look": "warm-cinematic", "mode": "warm-cinematic", "strength": 1.0},
+        "grade": {"enabled": True, "look": "cool-cinematic", "mode": "cool-cinematic", "strength": 1.0},
         "graphics": {"enabled": True},
         "cut": {
             "enabled": True,
@@ -251,8 +251,8 @@ def apply_option_overrides(plan: dict, answers: dict) -> dict:
     elif lang in ("none", "off", "no"):
         cap["lang"], cap["enabled"] = "none", False
 
-    grade = out.setdefault("grade", {"enabled": True, "look": "warm-cinematic",
-                                       "mode": "warm-cinematic", "strength": 1.0})
+    grade = out.setdefault("grade", {"enabled": True, "look": "cool-cinematic",
+                                       "mode": "cool-cinematic", "strength": 1.0})
     gv = str(answers.get("grade") or "").strip().lower()
     if gv in ("skip", "off", "no", "false", "0", "none"):
         grade["enabled"] = False
@@ -260,7 +260,7 @@ def apply_option_overrides(plan: dict, answers: dict) -> dict:
     elif gv in ("on", "yes", "true", "1", "profile", "choose", "pick"):
         grade["enabled"] = True
         if grade.get("look") in (None, "none"):
-            grade["look"] = grade["mode"] = "warm-cinematic"
+            grade["look"] = grade["mode"] = "cool-cinematic"
     look = str(answers.get("grade_look") or answers.get("look") or "").strip().lower()
     if look in ("off", "skip", "none"):
         grade["enabled"] = False

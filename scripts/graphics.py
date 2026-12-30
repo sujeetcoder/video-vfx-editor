@@ -126,7 +126,9 @@ def main(argv=None) -> int:
                                  "kicker": info.get("kicker") or "",
                                  "why": info.get("why") or info.get("reason") or ""})
                     if not card.get("placement"):
-                        card["placement"] = "full" if card["type"] in ("stat-card", "end-card") else "inset"
+                        card["placement"] = "inset" if card["type"] == "source-card" else "full"
+                    from _numbers import normalize_card  # noqa: E402 - display digits
+                    card = normalize_card(card)
                     cards.append(card)
                     log_rows.append({"type": card["type"], "start": card["start"], "end": card["end"],
                                      "placement": card["placement"], "sentence": card.get("sentence"),
@@ -201,12 +203,34 @@ def main(argv=None) -> int:
                 icon_sets = ensure_local(root)
             except Exception as exc:  # noqa: BLE001 - icons never stop the graphics stage
                 log(f"WARN icons: local sets skipped: {str(exc)[:140]}")
+            # a "behind" card was already rendered and composited behind the
+            # presenter by the textbehind stage (before captions): do not draw it again
+            behind_entries = []
+            tb_stage = (state.get("stages") or {}).get("textbehind") or {}
+            tb_side = tb_stage.get("sidecar") or tb_stage.get("manifest")
+            tb_data = read_json(Path(tb_side), {}) if tb_side and Path(tb_side).is_file() else {}
+            behind_done = None
+            if isinstance(tb_data.get("behind_card"), dict) and tb_data.get("marker"):
+                bc = dict(tb_data["behind_card"])
+                bc["placement"] = "behind"
+                behind_done = bc
+                behind_entries.append({"card": bc, "frames_dir": tb_data.get("frames_dir"),
+                                       "marker": tb_data.get("marker"), "behind": True})
+            render_cards = []
+            for c in cards:
+                if c.get("placement") == "behind":
+                    if (behind_done and c.get("type") == behind_done.get("type")
+                            and abs(float(c.get("start", 0)) - float(behind_done.get("start", -99))) < 0.05):
+                        continue
+                    c["placement"] = "full"
+                    c["placement_reason"] = "full-screen beat (no presenter mask for a behind card)"
+                render_cards.append(c)
             if three_off:
                 # the storyboard turned the 3D card off: the card stays flat
-                flat, big = list(cards), []
+                flat, big = list(render_cards), []
                 log("graphics: 3D card is off in the storyboard - flat card only")
             else:
-                flat, big = pick_3d(cards)
+                flat, big = pick_3d(render_cards)
             three_d = []
             if big and not args.dry_run and renderer(root):
                 frames_root = work / "motion3d"
@@ -229,6 +253,9 @@ def main(argv=None) -> int:
                     "missing) - skipped, flat cards only")
                 flat = list(cards)
                 big = []
+            from _scenes import scene_relevance  # noqa: E402 - local helper
+            relevance = scene_relevance(cards)
+            all_three = behind_entries + three_d
             card_ass = work / "motion-cards.ass"
             card_ass.write_text(cards_ass(flat, width, height, font) if flat else "",
                                 encoding="utf-8", newline="\n")
@@ -247,6 +274,7 @@ def main(argv=None) -> int:
                 "driven_by": "asr transcript",
                 "flat_cards": [c["type"] for c in flat],
                 "flat_boxes": flat_card_boxes(flat, width, height),
+                "relevance": relevance,
                 "scenes": picked.get("log") or [],
                 "content_scene_count": len(content_scenes),
                 "required_scene_count": need_scenes,
@@ -286,12 +314,16 @@ def main(argv=None) -> int:
                               "icon_file": d["marker"].get("icon_file"),
                               "safe": d["marker"].get("safe"),
                               "reserve_bottom": d["marker"].get("reserve_bottom"),
-                              "placement": d["marker"].get("placement"),
+                              "placement": ("behind" if d.get("behind")
+                                            else d["marker"].get("placement")),
+                              "layout": ("behind" if d.get("behind")
+                                         else d["marker"].get("layout")),
                               "source_layout": d["marker"].get("source_layout"),
                               "first_frame": d["marker"].get("first_frame"),
-                              "animation": d["marker"].get("animation")} for d in three_d],
+                              "animation": d["marker"].get("animation"),
+                              "behind_presenter": bool(d.get("behind"))} for d in all_three],
                 "icon_sets": icon_sets,
-                "renderer": (f"three.js {three_d[0]['marker'].get('revision')}" if three_d
+                "renderer": (f"three.js {all_three[0]['marker'].get('revision')}" if all_three
                              else "unavailable"),
                 "three_d_off": bool(sb_rows is not None and three_off),
             })
@@ -324,6 +356,8 @@ def main(argv=None) -> int:
                           coverage_pct, "<= 20% of the video")
             run.add_check("motion_traced", "pass" if traced else "fail", len(cards),
                           "every graphic traced to a transcript sentence")
+            run.add_check("motion_relevance", "pass" if relevance.get("ok") else "fail",
+                          relevance, "every card type has its cue and its text comes from the sentence")
             three_d_sets = sorted({d["marker"].get("icon_set") or d["marker"].get("icon_source")
                                    for d in three_d if d["card"]["type"] == "icon"}
                                   - {None})

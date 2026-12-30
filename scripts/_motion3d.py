@@ -76,6 +76,8 @@ def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
         scene = "phrase"
     detail = card.get("detail") if isinstance(card.get("detail"), dict) else {}
     layout = str(card.get("placement") or "")
+    if layout == "behind":
+        layout = "full"
     if layout not in ("full", "inset"):
         layout = "full" if scene in ("stat-card", "end-card") else "inset"
     kicker = str(card.get("kicker") or detail.get("kicker") or "")
@@ -93,13 +95,7 @@ def render_card(root, card: dict, out_dir: Path, fonts: str | None = None,
            "--duration", str(duration), "--fps", str(fps),
            "--width", str(width), "--height", str(height),
            "--out", str(out_dir), "--json"]
-    # full-screen cards reserve the bottom caption band (transparent), so the
-    # captions burned into the picture are never hidden by a card
-    if layout == "full":
-        band_frac = 0.72 if width > height else 0.78
-        reserve = height - int(round(height * band_frac))
-        if reserve > 0:
-            cmd += ["--reserve-bottom", str(reserve)]
+    # full-screen cards cover the whole frame (captions are cut in caption.py)
     if face_box:
         cmd += ["--face", str(face_box)]
     # local icon set first, then Kenney; built-in shapes stay when both are missing

@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import re
 
+from _numbers import normalize_card, normalize_numbers
+
 SCENE_TYPES = ("stat-card", "phrase", "diagram", "source-card", "icon")
 CARDS = SCENE_TYPES + ("end-card",)
 MIN_SCENE_S = 3.0
@@ -58,7 +60,7 @@ NUM_DIGITS = {"एक": "1", "दो": "2", "तीन": "3", "चार": "4", 
               "hundred": "100", "thousand": "1000", "lakh": "100000", "lakhs": "100000",
               "crore": "10000000", "crores": "10000000", "do": "2", "teen": "3", "char": "4",
               "paanch": "5", "panch": "5", "chhe": "6", "chhah": "6", "saat": "7", "aath": "8",
-              "nau": "9", "das": "10", "sau": "11", "hazar": "1000", "hazaar": "1000",
+              "nau": "9", "das": "10", "sau": "100", "hazar": "1000", "hazaar": "1000",
               "lac": "100000", "karod": "10000000"}
 CONTRAST_WORDS = ("नहीं", "बल्कि", "लेकिन", "मगर", "जब", "तब", "पहले", "बाद", "जितना",
                   "उतना", "कम", "ज्यादा", "सिर्फ", "अलग", "बदल", "से", "तक",
@@ -147,7 +149,8 @@ def _num_token(text: str) -> tuple[str | None, int]:
     """
     hit = DIGIT_RE.search(text)
     if hit:
-        return hit.group(1), 3
+        # Devanagari digits always become ASCII digits (१, २ -> 1, 2)
+        return normalize_numbers(hit.group(1)), 3
     tokens = [t.strip(PUNCT) for t in re.split(r"\s+", str(text or "")) if t.strip(PUNCT)]
     for i, tok in enumerate(tokens):
         base = tok.lower() if tok.isascii() else tok
@@ -269,6 +272,12 @@ def diagram_parts(text: str) -> dict:
         m = re.search(r"\bnahi[n]?\b(.+?)\bbalki\b(.+)$", raw, flags=re.I)
         if m:
             a, b = clean(m.group(1)), clean(m.group(2))
+    if not a:
+        # cause -> effect split: "X इसलिए/क्योंकि Y" (a leading "नहीं" is not a side)
+        core = re.sub(r"^(?:नहीं|नही|not)\s+", "", raw, flags=re.I)
+        m = re.search(r"(.+?)\s+(?:इसलिए|इसीलिए|क्योंकि|जिससे|ताकि|isliye|kyunki|because|therefore)\s+(.+)$", core, flags=re.I)
+        if m:
+            a, b = clean(m.group(1)), clean(m.group(2))
     for sep in ("बल्कि", "लेकिन", "मगर", "परंतु", "जबकि"):
         if not a and sep in raw:
             a, b = raw.split(sep, 1)
@@ -305,25 +314,46 @@ def diagram_parts(text: str) -> dict:
         b = "आगे" if norm(a) != norm("आगे") else "बदलाव"
     # 3-5 connected steps for the diagram layout: use the sentence's own clauses
     # when it has 3-5, else build an A -> change -> B chain.
+    mid_word = "change" if re.search(r"[A-Za-z]", raw) and not re.search(r"[\u0900-\u097f]", raw) else "बदलाव"
+
+    def _core(text: str) -> str:
+        toks = [t.strip(PUNCT) for t in re.split(r"\s+", str(text or "")) if t.strip(PUNCT)]
+        return norm(" ".join(t for t in toks if t.lower() not in AUX_WORDS))
+
     clause_shorts = [short(c, keep_last=True) for c in split_clauses(raw)]
-    clause_shorts = [c for c in clause_shorts if c and len(c) >= 2]
+    # a step needs at least two real words; a stray "नहीं" or "है" is not a step,
+    # and "is not a habit" only repeats side a, so it is not a separate step
+    clause_shorts = [c for c in clause_shorts if c and len(c.split()) >= 2
+                     and _core(c) not in ("", _core(a), _core(b))]
+    clause_shorts = [c for c in clause_shorts if not _aux_only(c)]
     if 3 <= len(clause_shorts) <= 5:
         steps = clause_shorts
     else:
-        mids = [c for c in clause_shorts if norm(c) not in (norm(a), norm(b), "आगे", "बदलाव")]
+        mids = [c for c in clause_shorts if _core(c) not in (_core(a), _core(b))]
         if mids:
             steps = [a] + mids[:3] + [b]
-            steps = steps[:5] if len(steps) >= 3 else [a, "बदलाव", b]
+            steps = steps[:5] if len(steps) >= 3 else [a, mid_word, b]
         else:
-            steps = [a, "बदलाव", b]
+            steps = [a, mid_word, b]
     return {"a": a, "b": b, "steps": steps}
+
+
+AUX_WORDS = {"है", "हैं", "था", "थी", "थे", "हो", "होता", "होती", "होते", "रह", "रहा", "रही",
+             "गया", "गई", "गए", "चुका", "चुकी", "सकता", "सकती", "सकते", "जा", "जाता", "जाती",
+             "जाते", "कर", "करता", "करती", "करते", "आगे", "बदलाव", "नहीं", "नही", "और", "कि",
+             "में", "तक", "से", "का", "की", "के", "को", "पर", "ये", "यह", "वो", "जो", "भी",
+             "ही", "तो", "अब", "जाए", "लिए", "हमें", "आपको", "मुझे"}
+
+
+def _aux_only(text: str) -> bool:
+    toks = [t.strip(PUNCT).lower() for t in re.split(r"\s+", str(text or "")) if t.strip(PUNCT)]
+    return not any(t not in AUX_WORDS for t in toks)
 
 
 def _diagram_ok(parts: dict) -> bool:
     """A -> B is useful only when both sides carry meaning (not 'है' or 'जा सकती')."""
-    aux = {"है", "हैं", "था", "थी", "थे", "हो", "होता", "होती", "होते", "रह", "रहा", "रही",
-           "गया", "गई", "गए", "चुका", "चुकी", "सकता", "सकती", "सकते", "जा", "जाता", "जाती",
-           "जाते", "कर", "करता", "करती", "करते", "आगे", "बदलाव",
+    aux = AUX_WORDS | {
+           "is", "are", "was", "were", "be", "been", "being", "will", "can", "could", "should",
            "is", "are", "was", "were", "be", "been", "being", "will", "can", "could", "should",
            "would", "to", "of", "the", "a", "an", "and", "or", "it", "that", "this", "its", "in",
            "on", "for", "at", "by", "with", "as", "from", "not", "no", "do", "does", "did", "has",
@@ -332,6 +362,9 @@ def _diagram_ok(parts: dict) -> bool:
         toks = [t.strip(PUNCT) for t in re.split(r"\s+", str(parts.get(key) or "")) if t.strip(PUNCT)]
         content = [t for t in toks if t.lower() not in aux]
         if not content or len("".join(content)) < 3:
+            return False
+        # one strong word ("habit", "system", "आदत") is enough; a bare "नहीं" is not
+        if len(content) == 1 and len(content[0]) < 4:
             return False
     return True
 
@@ -465,26 +498,34 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
             "covered": covered, "presenter_only": presenter_only,
         }
         looks = []
+        if _garbled(text):
+            # a garbled ASR line gets no card: the content would not match the speech
+            continue
         cues = line_cues(tokens)
         # number / count / percentage -> stat card. A written digit or percent is
         # a strong stat; a count word (चार साल) is weaker and must not push a
         # process or warning line out of the card budget.
         if num and num_score >= 2:
-            value = NUM_DIGITS.get(num, num)
+            value = NUM_DIGITS.get(num, normalize_numbers(num))
             looks.append(("stat-card", (130 if num_score >= 3 else 106) + (8 if empty_here else 0),
-                          f"number/count '{num}' in the sentence; a big stat card makes it land",
-                          {"value": value, "raw": num, "kicker": "आँकड़ा", "label": phrase_text(text, 56)}))
+                          f"number/count '{value}' in the sentence; a big stat card makes it land",
+                          {"value": value, "raw": num, "kicker": "आँकड़ा",
+                           "label": normalize_numbers(phrase_text(text, 56))}))
         elif num and num_score == 1 and (contrast >= 2 or is_claim or
                                          any(t.lower() in ("अकेला", "अकेले", "अकेली", "सिर्फ", "only", "just", "sirf")
                                              for t in tokens)):
             looks.append(("stat-card", 84 + (8 if empty_here else 0),
                           "the sentence counts one; a big stat card makes the count land",
-                          {"value": "1", "raw": num, "kicker": "एक बात", "label": phrase_text(text, 56)}))
-        # contrast / process / cause-and-effect -> diagram
-        flow = (contrast >= 2 or any(t.lower() in ("नहीं", "बल्कि", "लेकिन", "मगर", "परंतु", "जबकि",
-                                                    "not", "but", "instead", "rather", "lekin", "balki")
-                                       for t in tokens)
-                or cues["cause"] or cues["steps"])
+                          {"value": "1", "raw": num, "kicker": "एक बात",
+                           "label": normalize_numbers(phrase_text(text, 56))}))
+        # contrast / cause / process -> diagram, only with a clear cue and real parts
+        flow_words = sum(1 for t in tokens if t.lower() in (
+            "नहीं", "बल्कि", "लेकिन", "मगर", "परंतु", "जबकि", "not", "but", "instead", "rather",
+            "lekin", "balki"))
+        cause_link = bool(re.search(r"इसलिए|इसीलिए|क्योंकि|जिससे|ताकि|isliye|kyunki|because|therefore",
+                                    text, re.I))
+        flow = (flow_words >= 2 or (cues["cause"] >= 1 and cause_link)
+                or (cues["steps"] >= 2 and contrast >= 1))
         if flow:
             parts = diagram_parts(text)
             if _diagram_ok(parts):
@@ -494,44 +535,27 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
                         if cues["steps"] else
                         "contrast/flow in the line can be shown as connected steps"))
                 looks.append(("diagram",
-                              110 + (14 if cues["cause"] else 0) + (8 if cues["steps"] else 0)
-                              + (12 if empty_here else 0) + (8 if is_claim else 0),
+                              112 + (14 if cues["cause"] else 0) + (8 if cues["steps"] else 0)
+                              + (8 if is_claim else 0),
                               why,
-                              {"a": parts["a"], "b": parts["b"], "steps": parts["steps"],
+                              {"a": normalize_numbers(parts["a"]), "b": normalize_numbers(parts["b"]),
+                               "steps": [normalize_numbers(x) for x in parts["steps"]],
                                "kicker": "फ़र्क़"}))
-        # main claim or a presenter-only stretch -> phrase emphasis
-        if is_claim or claim_hits >= 2 or presenter_only:
+        # phrase only for the strongest claim line: not every talking-head sentence
+        strong_claim = is_claim and len(tokens) >= 5 and claim_hits >= 1
+        if strong_claim or (claim_hits >= 2 and len(tokens) >= 6):
             why = ("main claim line: the sentence carries the point"
-                   if is_claim else
-                   ("long presenter-only stretch with no b-roll; a phrase beat gives the eye something"
-                    if presenter_only else "the line states the point with claim words"))
-            if empty_here:
-                why += "; the b-roll slot stayed empty"
-            looks.append(("phrase", (118 if is_claim else 74) + (12 if empty_here else 0) +
-                          (8 if presenter_only else 0), why,
-                          {"kicker": "मुख्य बात" if is_claim else "", "emphasis": True}))
-        # a symbol scene for a single key idea, object or warning line, or a
-        # presenter-only stretch / empty b-roll slot
-        if presenter_only or empty_here or cues["icon"] or (contrast >= 1 and num_score == 0):
+                   if strong_claim else "the line states the point with claim words")
+            looks.append(("phrase", 118 if strong_claim else 90, why,
+                          {"kicker": "मुख्य बात" if strong_claim else "", "emphasis": True}))
+        # a symbol scene only when the sentence names one concrete idea
+        if cues["icon"] >= 1:
             icon = icon_for(text)
-            if cues["icon"]:
-                what = "warning" if cues["warning"] else "key idea"
-                why = f"{what} line names one concrete idea; a symbol scene shows it"
-            elif presenter_only:
-                why = "long presenter-only stretch with no b-roll; a symbol scene adds visual support"
-            elif empty_here:
-                why = "no b-roll found for this sentence; an icon scene fills the gap"
-            else:
-                why = "the line names a concrete idea; a symbol scene shows it"
-            looks.append(("icon", 88 + (12 if empty_here else 0) + (6 if presenter_only else 0)
-                          + (14 if cues["icon"] else 0), why,
+            what = "warning" if cues["warning"] else "key idea"
+            looks.append(("icon", 92 + 14 + (8 if cues["warning"] else 0),
+                          f"{what} line names one concrete idea; a symbol scene shows it",
                           {"icon": icon, "kicker": ICON_KICKER.get(icon, "सवाल"),
                            "emphasis": True}))
-        # fallback: every sentence can carry a phrase beat if it has enough words
-        if not looks or (len(tokens) >= 4 and max(x[1] for x in looks) < 60):
-            looks.append(("phrase", 58,
-                          "sentence with visual weight; a phrase beat keeps the screen alive",
-                          {"kicker": "", "emphasis": False}))
         for typ, prio, why, detail in looks:
             cands.append({**base, "type": typ, "priority": prio, "reason": why, "detail": detail})
 
@@ -596,10 +620,11 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
         item = {
             "type": cand["type"], "scene": cand["type"],
             "start": start, "end": end, "duration": dur_out,
-            "text": (cand["detail"].get("text") or cand["detail"].get("value") or
-                     phrase_text(cand["sentence"], 72 if cand["type"] == "phrase" else 54)),
-            "kicker": cand["detail"].get("kicker") or "",
-            "placement": "full" if cand["type"] in ("stat-card",) else "inset",
+            "priority": cand["priority"],
+            "text": normalize_numbers(cand["detail"].get("text") or cand["detail"].get("value") or
+                                      phrase_text(cand["sentence"], 72 if cand["type"] == "phrase" else 54)),
+            "kicker": normalize_numbers(cand["detail"].get("kicker") or ""),
+            "placement": "inset" if cand["type"] == "source-card" else "full",
             "placement_reason": "", "sentence": cand["sentence"],
             "sentence_s": cand["sentence_s"], "sentence_e": cand["sentence_e"],
             "word_range": cand["word_range"], "reason": cand["reason"],
@@ -608,25 +633,23 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
                       "start": cand["sentence_s"], "end": cand["sentence_e"]},
             "broll_covered": bool(cand.get("covered")),
         }
-        if item["type"] == "phrase" and cand["priority"] >= 90:
-            item["placement"] = "full"
-        item["placement_reason"] = ("full-screen beat hides the presenter for the strongest visual line"
-                                    if item["placement"] == "full" else
-                                    "inset panel keeps the presenter visible and stays above the caption band")
+        item["placement_reason"] = ("compact credit card in a corner; the presenter stays clear"
+                                    if item["placement"] == "inset" else
+                                    "full-screen beat covers the whole frame; captions are cut inside it")
         chosen.append(item)
         used_units.add(cand["unit"])
         used_types.add(cand["type"])
         selected_total += dur_out
 
-    # keep the placements honest: use both when two or more content scenes are chosen
-    if len(chosen) >= 2 and all(c["placement"] == "full" for c in chosen):
-        c = max(chosen, key=lambda s: (s["type"] == "phrase", s["start"]))
-        c["placement"] = "inset"
-        c["placement_reason"] = "inset panel keeps the presenter visible and stays above the caption band"
-    if len(chosen) >= 2 and all(c["placement"] == "inset" for c in chosen):
-        c = max(chosen, key=lambda s: (s["type"] == "icon", s["start"]))
-        c["placement"] = "full"
-        c["placement_reason"] = "full-screen beat hides the presenter for the strongest visual line"
+    # one strong content beat goes BEHIND the presenter (same idea as text-behind words);
+    # only where the line suits it, never every card
+    behind_cands = [c for c in chosen if c["type"] in SCENE_TYPES
+                    and c["type"] != "source-card" and (c.get("priority") or 0) >= 90]
+    if behind_cands:
+        c = max(behind_cands, key=lambda s: ((s.get("priority") or 0), -float(s["start"])))
+        c["placement"] = "behind"
+        c["placement_reason"] = ("rendered behind the presenter with the chroma mask; "
+                                 "the presenter stays in front of the graphic")
 
     # closing title card, traced to the last spoken sentence
     if has_end and title_text and units:
@@ -649,6 +672,7 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
                 "broll_covered": False,
             })
 
+    chosen = [normalize_card(c) for c in chosen]
     chosen.sort(key=lambda c: c["start"])
     content = [c for c in chosen if c["type"] in SCENE_TYPES]
     coverage = round(sum(c["end"] - c["start"] for c in chosen), 2)
@@ -667,7 +691,74 @@ def scene_plan(transcript: dict, duration: float, title: str | None = None,
         "empty_broll_slots": int(empty_slots or (1 if requested and not inserts else 0)),
         "empty_slot_required": 2 if (empty_slots or (requested and not inserts)) else 1,
         "source": source_text or None,
+        "relevance": scene_relevance(chosen),
     }
+
+
+def _garbled(text: str) -> bool:
+    """A line the recogniser mangled: a card built from it would not match the speech."""
+    toks = [t.strip(PUNCT) for t in re.split(r"\s+", str(text or "")) if t.strip(PUNCT)]
+    if not toks:
+        return True
+    bad = 0
+    for t in toks:
+        if len(t) >= 14 or not re.search(r"[A-Za-z\u0900-\u097f]", t):
+            bad += 1
+    return bad / len(toks) > 0.30
+
+
+def scene_relevance(cards: list) -> dict:
+    """Gate: every card's content must come from the sentence and fit its type."""
+    rows = []
+    for c in cards or []:
+        typ = str(c.get("type") or "")
+        raw = str(c.get("sentence") or "")
+        sent = norm(raw)
+        detail = c.get("detail") if isinstance(c.get("detail"), dict) else {}
+        pieces = [str(c.get("text") or ""), str(c.get("kicker") or ""),
+                  str(detail.get("text") or ""), str(detail.get("label") or "")]
+        pieces += [str(x) for x in (detail.get("steps") or [])]
+        disp = norm(" ".join(pieces))
+        toks = [t for t in re.split(r"\s+", disp) if len(t) >= 2]
+        sent_toks = [t for t in re.split(r"\s+", sent) if len(t) >= 2]
+
+        def matches(tok: str) -> bool:
+            if tok in sent_toks:
+                return True
+            if len(tok) < 4:
+                return False
+            return any(len(s) >= 4 and (s.startswith(tok[:4]) or tok.startswith(s[:4]))
+                       for s in sent_toks)
+
+        hit = sum(1 for t in toks if matches(t))
+        share = round(hit / max(len(toks), 1), 3) if toks else 0.0
+        if typ == "end-card":
+            ok, why = True, "closing title card built from the opening line"
+        elif typ == "source-card":
+            ok = bool(sent) and bool(str(detail.get("text") or c.get("text") or ""))
+            why = "credit matches the b-roll on screen"
+        elif typ in ("stat-card", "stat-callout"):
+            num, _score = _num_token(raw)
+            ok = bool(num) and share >= 0.5
+            why = f"number '{num}' and label come from the sentence" if num else "no number in the sentence"
+        elif typ == "diagram":
+            cue = sum(1 for t in sent_toks if t in ("नहीं", "बल्कि", "लेकिन", "मगर", "not", "but", "instead", "lekin", "balki"))
+            ok = (cue >= 1 or any(t in sent_toks for t in ("इसलिए", "क्योंकि", "जिससे", "isliye", "kyunki"))) \
+                and share >= 0.4 and len(toks) >= 4
+            why = "diagram labels use the sentence's own words and a contrast or cause cue"
+        elif typ == "icon":
+            name = str(detail.get("icon") or "")
+            keys = next((ks for n, ks in ICON_WORDS if n == name), ())
+            ok = any(k.lower() in raw.lower() for k in keys) and share >= 0.25
+            why = f"icon '{name}' matches a word in the sentence"
+        elif typ in ("phrase", "key-claim"):
+            ok = share >= 0.5 and len(toks) >= 3 and bool(sent)
+            why = "phrase text is taken from the sentence"
+        else:
+            ok, why = True, "card type has no strict cue"
+        rows.append({"type": typ, "sentence": raw[:70], "text": str(c.get("text") or "")[:48],
+                     "text_match": share, "ok": bool(ok), "why": why})
+    return {"ok": bool(rows) and all(r["ok"] for r in rows), "cards": rows}
 
 
 def _presenter_gap(unit: dict, inserts: list) -> float:

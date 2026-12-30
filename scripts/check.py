@@ -130,6 +130,103 @@ def evaluate(info: dict, loud: dict, black: list, freeze: list, caption_report: 
     return checks
 
 
+def visual_events(state: dict) -> list[dict]:
+    """Real picture events a sound may land on: transitions, b-roll in/out, cards."""
+    art = state.get("artifacts") or {}
+    stages = state.get("stages") or {}
+    events = []
+    tr = {}
+    if art.get("transitions"):
+        base = Path(art["transitions"])
+        for cand in (base.with_name("transitions.json"), base.with_suffix(".json")):
+            if cand.is_file():
+                tr = read_json(cand, {})
+                break
+    for c in tr.get("cuts") or []:
+        if c.get("used"):
+            events.append({"at": float(c.get("out_time", c.get("time", 0)) or 0),
+                           "kind": "transition", "type": str(c.get("type") or ""),
+                           "beat": "transition_midpoint"})
+    br = {}
+    bman = (stages.get("broll") or {}).get("manifest")
+    if bman and Path(bman).is_file():
+        br = read_json(Path(bman), {})
+    elif art.get("broll"):
+        base = Path(art["broll"])
+        for cand in (base.with_name("broll.json"), base.with_suffix(".json")):
+            if cand.is_file():
+                br = read_json(cand, {})
+                break
+    for ins in br.get("inserts") or []:
+        a = float(ins.get("start", ins.get("in", 0)) or 0)
+        b = float(ins.get("end", ins.get("out", 0)) or 0)
+        events.append({"at": a, "kind": "broll_in", "type": str(ins.get("layout") or "full-frame"),
+                       "beat": "broll_in"})
+        if b > 0:
+            events.append({"at": b - 0.05, "kind": "broll_out",
+                           "type": str(ins.get("layout") or "full-frame"), "beat": "broll_out"})
+    gfx = {}
+    gman = (stages.get("graphics") or {}).get("manifest")
+    if gman and Path(gman).is_file():
+        gfx = read_json(Path(gman), {})
+    for card in gfx.get("cards") or []:
+        events.append({"at": float(card.get("start") or 0), "kind": "card_entrance",
+                       "type": str(card.get("type") or ""), "beat": "card_entrance"})
+    return events
+
+
+def expected_sounds(event: dict) -> list[str]:
+    """The sound families that fit one visual event, best first."""
+    from sfx import CARD_SFX, SOUND_FAMILY, TRANSITION_SFX  # local import
+    kind = event.get("kind")
+    if kind == "transition":
+        base = TRANSITION_SFX.get(str(event.get("type") or ""), "whoosh")
+    elif kind == "broll_in":
+        base = "whoosh"
+    elif kind == "broll_out":
+        base = "swoosh"
+    else:
+        base = CARD_SFX.get(str(event.get("type") or ""), "pop")
+    out = [base]
+    out += [s for s in SOUND_FAMILY.get(base, []) if s not in out]
+    return out
+
+
+def sfx_visual_gate(state: dict, placements: list) -> list:
+    """Every placed sound must have a real visual event at its time, and match it."""
+    events = visual_events(state)
+    tol = 0.20
+    unmatched, wrong = [], []
+    for p in placements:
+        t = float(p.get("time") or 0)
+        sound = str(p.get("sound") or p.get("type") or "")
+        beat = p.get("beat")
+        cands = [ev for ev in events if abs(t - float(ev["at"])) <= tol and ev.get("beat") == beat]
+        if not cands:
+            cands = [ev for ev in events if abs(t - float(ev["at"])) <= tol]
+        if not cands:
+            unmatched.append({"time": round(t, 3), "sound": sound, "beat": beat,
+                              "why": str(p.get("why") or p.get("reason") or "")[:120]})
+            continue
+        ev = cands[0]
+        pool = expected_sounds(ev)
+        if sound not in pool:
+            wrong.append({"time": round(t, 3), "sound": sound, "event": ev.get("kind"),
+                          "event_type": ev.get("type"), "expected": pool})
+    ok = bool(placements) and not unmatched and not wrong
+    if not placements and not events:
+        ok = True
+    return [{"id": "sfx_visual_event",
+             "status": "pass" if ok else "fail",
+             "value": {"events": len(events), "placements": len(placements),
+                       "unmatched": unmatched, "wrong_sound": wrong,
+                       "event_kinds": sorted({str(e.get("kind")) for e in events})},
+             "target": "every sound lands on a transition, b-roll in/out or card entrance, "
+                       "and its sound type matches that event",
+             "fix": None if ok else
+             "re-run sfx.py design; place only on transitions, b-roll cuts and card entrances"}]
+
+
 def report_gates(state: dict, duration: float) -> list:
     """Gates that come from the stage reports: transitions and sound design."""
     out = []
@@ -193,11 +290,14 @@ def report_gates(state: dict, duration: float) -> list:
         stat = density(places, duration)
         out.append({"id": "sfx_count", "status": "pass" if stat["ok"] else "warn",
                     "value": stat["count"],
-                    "target": f">= {stat['min_required']} (1 per 10 s)",
-                    "fix": None if stat["ok"] else "add cut or pause cues in the plan"})
+                    "target": f"every cue on a visual event; at most {stat['max_allowed']} cues",
+                    "fix": None if stat["ok"] else
+                    "re-run sfx.py design; only transitions, b-roll cuts and card entrances carry sound"})
         out.append({"id": "sfx_density", "status": "pass" if stat["ok"] else "warn",
-                    "value": stat["seconds_per_sfx"], "target": "<= 10 s between effects",
+                    "value": stat["seconds_per_sfx"],
+                    "target": f"<= {stat['max_per_minute']} per minute (never crowded)",
                     "fix": None})
+        out.extend(sfx_visual_gate(state, places))
         raises = [float(p.get("raise_db") or 0.0) for p in places]
         loud_enough = bool(raises) and min(raises) >= MIN_RAISE_DB
         out.append({"id": "sfx_gain_raise", "status": "pass" if loud_enough else "fail",
@@ -227,6 +327,8 @@ def report_gates(state: dict, duration: float) -> list:
                               ">= 3 sounds, every placement records sound + why",
                     "fix": None if variety_ok else
                     "re-run sfx.py design; match the sound to the transition, card or insert"})
+        if sfx_off:
+            pass
         delivery_path = ((state.get("stages") or {}).get("audio") or {}).get("delivery")
         if delivery_path and Path(delivery_path).is_file():
             ddata = read_json(Path(delivery_path), {})
@@ -693,6 +795,21 @@ def textbehind_gates(state: dict) -> list:
     data = read_json(manifest, {})
     proof = data.get("proof") or {}
     ok = bool(proof.get("ok"))
+    if data.get("effect") == "card_behind":
+        card = data.get("behind_card") or {}
+        return [
+            {"id": "text_behind", "status": "pass",
+             "value": "skipped: no text-behind card in this profile",
+             "target": "text behind the presenter when a key-claim card is scheduled"},
+            {"id": "motion_behind_presenter", "status": "pass" if ok else "fail",
+             "value": {"type": card.get("type"), "text": card.get("text"),
+                       "start": data.get("start"), "end": data.get("end"),
+                       "outside_card_share": proof.get("outside_card_share"),
+                       "inside_presenter_share": proof.get("inside_presenter_share"),
+                       "outside_px": proof.get("outside_px"), "inside_px": proof.get("inside_px")},
+             "target": "card visible behind the presenter; presenter pixels stay in front",
+             "fix": None if ok else "check the chroma mask and the behind card compose in textbehind.py"},
+        ]
     return [{"id": "text_behind", "status": "pass" if ok else "fail",
              "value": {k: proof.get(k) for k in ("outside_silhouette", "hidden_behind_person",
                                                  "text_over_person", "over_person_share")},
@@ -896,9 +1013,16 @@ def motion_gates(state: dict) -> list:
     for c in cards3:
         info, safe = _marker_info(c)
         layout = c.get("layout") or info.get("layout") or ("full" if c.get("placement") == "full" else "inset")
+        behind = bool(c.get("behind_presenter") or c.get("placement") == "behind"
+                      or info.get("placement") == "behind")
         start, end = float(c["start"]), float(c["end"])
         overlapping = [ln for ln in cap_lines
                        if float(ln.get("start", 0)) < end - 0.02 and float(ln.get("end", 0)) > start + 0.02]
+        if behind:
+            # captions are burned after the behind-card composite: they sit on top
+            band_items.append({"type": c.get("type"), "layout": "behind",
+                               "captions_on_top": len(overlapping), "ok": True})
+            continue
         bbox = safe.get("bbox")
         rect_hits = 0
         if layout == "inset" and bbox and cap_lines:
@@ -946,8 +1070,8 @@ def motion_gates(state: dict) -> list:
                    "value": {"items": band_items, "captions_checked": len(cap_lines),
                              "captions_cut": (read_json(Path(cap_side), {}).get("cards_cut", 0)
                                               if cap_side and Path(cap_side).is_file() else None)},
-                   "target": "captions never hidden: full cards keep the bottom caption band transparent; inset panels stay above it",
-                   "fix": None if band_status == "pass" else "reserve the caption band on full cards or lift the inset panel"})
+                   "target": "captions never hidden behind a card: full cards cut the caption line inside their span; inset panels stay above the caption band; behind cards keep captions on top",
+                   "fix": None if band_status == "pass" else "cut captions inside full cards or lift the inset panel"})
 
     # every caption word box against every card box (time and pixels): 3D card
     # boxes come from the marker; flat ASS cards use their estimated style box
@@ -957,6 +1081,8 @@ def motion_gates(state: dict) -> list:
     for c in cards3:
         info, safe = _marker_info(c)
         layout = c.get("layout") or info.get("layout") or ("full" if c.get("placement") == "full" else "inset")
+        if c.get("behind_presenter") or c.get("placement") == "behind" or info.get("placement") == "behind":
+            continue  # captions are drawn on top of a behind-presenter card
         band_top = int(safe.get("caption_band_top") or round(h3d * 0.72))
         if layout == "full":
             if int(info.get("reserve_bottom") or 0) > 0:
@@ -1116,6 +1242,94 @@ def motion_gates(state: dict) -> list:
                    "value": hold_items,
                    "target": "entrance, readable hold >= 1.8 s, clean exit",
                    "fix": None if hold_ok else "lengthen the scene or shorten entrance/exit"})
+
+    # no half split screen: full cards cover the whole frame; inset panels are
+    # compact corner cards (never a half-frame panel over the a-roll)
+    split_items, split_ok = [], True
+    for c in cards3:
+        info, safe = _marker_info(c)
+        behind = bool(c.get("behind_presenter") or c.get("placement") == "behind"
+                      or info.get("placement") == "behind")
+        layout = c.get("layout") or info.get("layout") or ("full" if c.get("placement") == "full" else "inset")
+        bb = safe.get("bbox")
+        if layout in ("full", "behind"):
+            ok = (bool(info.get("opaque", True)) and int(info.get("reserve_bottom") or 0) == 0
+                  and bool(safe.get("visible")) and bool(safe.get("inside_safe")))
+            detail = {"type": c.get("type"), "layout": "full", "full_bleed": ok,
+                      "reserve_bottom": int(info.get("reserve_bottom") or 0),
+                      "behind_presenter": behind, "ok": ok}
+        else:
+            w = (float(bb[2]) - float(bb[0])) if bb else 0.0
+            h = (float(bb[3]) - float(bb[1])) if bb else 0.0
+            wf = round(w / max(w3d, 1), 3)
+            hf = round(h / max(h3d, 1), 3)
+            af = round((w * h) / max(w3d * h3d, 1), 3)
+            ok = bool(bb) and wf <= 0.40 and hf <= 0.48 and af <= 0.25
+            detail = {"type": c.get("type"), "layout": "inset", "box": bb,
+                      "width_frac": wf, "height_frac": hf, "area_frac": af, "ok": ok}
+        split_items.append(detail)
+        split_ok = split_ok and detail["ok"]
+    checks.append({"id": "motion_no_split",
+                   "status": "pass" if (split_ok and cards3) else ("warn" if not cards3 else "fail"),
+                   "value": split_items,
+                   "target": "full cards cover the whole frame (opaque, no reserved band); inset panels are compact "
+                             "(<= 40% width, <= 48% height, <= 25% area) so the presenter side stays clear",
+                   "fix": None if split_ok or not cards3 else
+                   "render full cards full-bleed and shrink inset panels in motion3d/render.mjs"})
+
+    # numbers in every animation are ASCII digits (1, 2, 3): never Devanagari digits
+    dev_hits = []
+
+    def _scan_dev(where: str, value) -> None:
+        if isinstance(value, str):
+            if re.search(r"[०-९]", value):
+                dev_hits.append({"where": where, "text": value[:80]})
+        elif isinstance(value, dict):
+            for k, v in value.items():
+                if k in ("sentence", "trace", "word_range"):
+                    continue
+                _scan_dev(f"{where}.{k}", v)
+        elif isinstance(value, list):
+            for i, v in enumerate(value[:30]):
+                _scan_dev(f"{where}[{i}]", v)
+
+    for card in cards:
+        for k in ("text", "kicker", "label", "value", "a", "b", "steps"):
+            _scan_dev(f"card.{card.get('type')}.{k}", card.get(k))
+        _scan_dev(f"card.{card.get('type')}.detail", card.get("detail") if isinstance(card.get("detail"), dict) else None)
+    for c in cards3:
+        info, _safe = _marker_info(c)
+        for k in ("text", "kicker", "label", "a", "b", "lines"):
+            _scan_dev(f"3d.{c.get('type')}.{k}", info.get(k) or c.get(k))
+    tb_side = ((state.get("stages") or {}).get("textbehind") or {}).get("sidecar")
+    if tb_side and Path(tb_side).is_file():
+        tbd = read_json(Path(tb_side), {}) or {}
+        _scan_dev("behind_card", tbd.get("behind_card"))
+        _scan_dev("behind_text", tbd.get("text"))
+    digits_ok = not dev_hits
+    checks.append({"id": "motion_digits", "status": "pass" if digits_ok else "fail",
+                   "value": {"cards_checked": len(cards), "cards_3d_checked": len(cards3),
+                             "devanagari_found": dev_hits, "rule": "numbers always ASCII 0-9"},
+                   "target": "every number in animation text, card labels and the stat count-up is ASCII 0-9 "
+                             "(1, 2, 3), never Devanagari digits",
+                   "fix": None if digits_ok else
+                   "normalise card text with _numbers.normalize_card and keep render.mjs count-up ASCII"})
+
+    # relevance: every card type has its cue in the sentence and its content matches the line
+    rel = data.get("relevance")
+    if not isinstance(rel, dict):
+        try:
+            from _scenes import scene_relevance  # noqa: E402 - local helper
+            rel = scene_relevance(cards)
+        except Exception:  # noqa: BLE001 - keep the gate with an explicit failure
+            rel = {}
+    rel_rows = rel.get("cards") or []
+    rel_ok = bool(rel_rows) and all(r.get("ok") for r in rel_rows)
+    checks.append({"id": "motion_relevance", "status": "pass" if rel_ok else "fail",
+                   "value": rel_rows,
+                   "target": "a card is placed only when the line has its cue (number, contrast/cause, "
+                             "symbol word, main claim, credit, closing title) and its text comes from that sentence",
+                   "fix": None if rel_ok else "tighten scene_plan cues in _scenes.py; drop cards that do not match"})
 
     checks.append({"id": "motion_from_transcript", "status": "pass" if data.get("driven_by") else "warn",
                    "value": data.get("driven_by") or "fixed times", "target": "asr transcript"})

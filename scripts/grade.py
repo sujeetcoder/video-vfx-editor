@@ -68,7 +68,8 @@ BALANCE_KEYS = ("rs", "gs", "bs", "rm", "gm", "bm", "rh", "gh", "bh")
 # close to the source mean luma so the picture does not get muddy or washed out.
 LUMA_TOLERANCE = 4.0
 # the three looks shown on one frame for the user to choose from
-PREVIEW_LOOKS = ("warm-cinematic", "teal-orange", "cool-cinematic")
+PREVIEW_LOOKS = ("cool-cinematic", "warm-cinematic", "teal-orange")
+DEFAULT_LOOK = "cool-cinematic"
 
 
 def grade_spec(source: dict | None) -> dict:
@@ -495,7 +496,7 @@ def render_previews(root, state, run, args, path, plan) -> int:
     t = max(0.0, round(duration * 0.4, 3)) if duration > 0 else 0.0
     plan_grade = plan.get("grade") or {}
     enabled = bool(plan_grade.get("enabled", True))
-    chosen = str(plan_grade.get("look") or plan_grade.get("mode") or "warm-cinematic").lower()
+    chosen = str(plan_grade.get("look") or plan_grade.get("mode") or DEFAULT_LOOK).lower()
     if not enabled:
         meta = {"enabled": False, "skipped": True, "reason": "grade off (user/profile choice)",
                 "source": str(path), "looks": [], "chosen": "none"}
@@ -510,7 +511,7 @@ def render_previews(root, state, run, args, path, plan) -> int:
         return 0
     looks = list(PREVIEW_LOOKS)
     if chosen in GRADES and chosen not in ("none",) and chosen not in looks:
-        looks[2] = chosen
+        looks[-1] = chosen
     strength = float(plan_grade.get("strength") if plan_grade.get("strength") is not None else 0.65)
     rows = []
     for look in looks:

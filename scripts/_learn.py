@@ -23,7 +23,8 @@ from _profile import NAME_MAX, NAME_RE, normalize_profile_name, unique_profile_n
 
 PROFILE_DIR = Path(__file__).resolve().parent.parent / "styles" / "profiles"
 KINDS = ("documentary", "awareness", "tutorial", "reel", "other")
-GRADES = ("none", "warm", "cool", "bw", "bw-beats")
+GRADES = ("none", "neutral", "warm", "warm-cinematic", "cool", "cool-cinematic",
+          "teal-orange", "bw", "bw-beats")
 TRANSITION_TYPES = ("slide", "zoom", "light-leak")
 CAPTION_PRESETS = ("shorts-pop", "minimal", "bold-yellow", "accuse")
 STOP_TOPIC = {"video", "final", "reel", "short", "clip", "edit", "output", "youtube", "export",

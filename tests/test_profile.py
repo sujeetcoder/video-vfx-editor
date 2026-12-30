@@ -26,7 +26,8 @@ def test_every_video_type_has_a_profile_with_every_key():
             assert key in data, (name, key)
         assert 0 < data["cut_rhythm"] <= 6
         assert data["shot_len"][0] <= data["shot_len"][1]
-        assert data["colour_grade"] in ("none", "warm", "cool", "bw", "bw-beats")
+        assert data["colour_grade"] in ("none", "neutral", "warm", "warm-cinematic", "cool",
+                                        "cool-cinematic", "teal-orange", "bw", "bw-beats")
 
 
 def test_a_profile_is_numbers_only(monkeypatch, tmp_path):

@@ -140,13 +140,13 @@ QUESTIONS = [
         "header": "Look",
         "question": "If you chose previews (grade=choose), which look? (run grade.py previews first)",
         "options": [
-            {"label": "auto", "description": "profile look or the chosen preview", "recommended": True},
+            {"label": "cool-cinematic", "description": "cool, clean, slightly crisp - the default look", "recommended": True},
+            {"label": "auto", "description": "use the profile look (cool-cinematic by default)"},
             {"label": "warm-cinematic", "description": "warm, soft contrast, light grain"},
             {"label": "teal-orange", "description": "teal shadows, warm skin"},
-            {"label": "cool-cinematic", "description": "cool, clean, slightly crisp"},
             {"label": "none", "description": "no colour grade"},
         ],
-        "default": "auto",
+        "default": "cool-cinematic",
     },
     {
         "id": "music",

@@ -134,30 +134,34 @@ def _words(n=20, step=1.0, dur=0.6):
     return [{"w": f"w{i}", "s": i * step, "e": i * step + dur} for i in range(n)]
 
 
-def test_placement_covers_cuts_pauses_and_emphasis():
+def test_placement_lands_only_on_real_visual_events():
     words = _words(20)
     words[5]["e"] = words[5]["s"] - 0.5  # long pause before word 6
     cuts = [{"index": 1, "out_time": 4.0, "used": True, "type": "dissolve", "pause": 1.0},
             {"index": 2, "out_time": 12.0, "used": False, "type": None, "pause": 1.2}]
     levels = [1.0] * len(words)
     levels[17] = 9.0  # loudest word of its sentence
-    plan = place_plan(60.0, words, cuts, [{"t": 22.0, "score": 4.0}], levels)
+    inserts = [{"start": 22.0, "end": 26.0, "layout": "full-frame"}]
+    plan = place_plan(60.0, words, cuts, inserts, levels)
     kinds = {p["type"] for p in plan}
-    assert {"whoosh", "riser", "pop", "impact"} <= kinds
-    assert all(p["reason"] for p in plan)
+    # a used transition and a b-roll cut get sound; pauses, quiet cuts, loud words do not
+    assert {"whoosh", "swish", "swoosh"} & kinds
+    assert not ({"riser", "pop", "impact", "click"} & kinds)
+    assert all(p["beat"] in ("transition", "transition_midpoint", "broll_in", "broll_out", "card_entrance")
+               or "transition" in str(p.get("beat")) or "broll" in str(p.get("beat")) for p in plan)
+    assert all(p["reason"] and p.get("visual_event") for p in plan)
     times = [p["time"] for p in plan]
     assert times == sorted(times)
+    # plain talking-head stretch (only words, no event) gets no sound at all
+    assert place_plan(30.0, _words(10), [], [], levels) == []
 
 
-def test_a_breath_trim_gets_no_whoosh():
+def test_a_breath_trim_gets_no_sound():
     cuts = [{"index": 1, "out_time": 4.0, "used": False, "type": None, "pause": 0.2}]
     plan = place_plan(30.0, [], cuts, [], None)
-    # a breath trim earns no transition sound; any cue left is a quiet cadence marker
-    assert not any(p["type"] in ("whoosh", "swoosh", "swish", "zoom", "riser", "pop") for p in plan)
-    assert all(p["type"] in ("click", "tick", "thud") for p in plan)
-    seq = [p["type"] for p in plan]
-    assert all(a != b for a, b in zip(seq, seq[1:]))   # variety: never twice in a row
-    assert all(p["reason"] for p in plan)
+    assert plan == []
+    # no visual event means no sound effect, not even a cadence click
+    assert not any(p["type"] in ("whoosh", "swoosh", "swish", "zoom", "riser", "pop", "click") for p in plan)
 
 
 def test_density_gate_counts_one_per_ten_seconds():
@@ -168,31 +172,33 @@ def test_density_gate_counts_one_per_ten_seconds():
     assert density([], 72.0)["ok"] is False
 
 
-def test_effects_on_a_word_are_ducked():
+def test_transition_sound_under_voice_is_ducked():
     words = [{"w": "hello", "s": 4.0, "e": 4.8}]
-    cuts = [{"index": 1, "out_time": 4.3, "used": False, "type": None, "pause": 1.0}]
+    cuts = [{"index": 1, "out_time": 4.3, "used": True, "type": "dissolve", "pause": 1.0}]
     plan = place_plan(30.0, words, cuts, [], None)
     assert plan and plan[0]["overlaps_voice"] is True
     assert -12.0 < plan[0]["gain_db"] < -6.0   # ducked under the voice, clearly there
     assert plan[0]["raise_db"] >= 3.0          # and louder than the old mix
 
 
-def test_cards_and_key_word_get_pop_and_impact():
+def test_cards_get_entrance_sound_and_loud_words_do_not():
     words = _words(20, step=1.0, dur=0.6)
     levels = [1.0] * len(words)
     levels[18] = 9.0
-    cards = [{"type": "lower-third", "start": 0.3, "end": 3.0},
+    cards = [{"type": "lower-third", "start": 1.0, "end": 3.0},
              {"type": "end-card", "start": 16.0, "end": 19.0}]
     plan = place_plan(20.0, words, [], [], levels, cards=cards)
     kinds = {p["type"] for p in plan}
-    assert "impact" in kinds
+    assert "impact" not in kinds and "pop" not in kinds   # no word emphasis sound
     card_hits = [p for p in plan if p["beat"] == "card_entrance"]
-    assert card_hits and all(p["type"] in ("pop", "tick", "thud", "click", "swish", "chime")
-                             for p in card_hits)
+    assert len(card_hits) == 2
+    assert all(p["type"] in ("tick", "thud", "click", "swish", "chime", "rise", "stamp")
+               for p in card_hits)
     assert all("card" in p["reason"] and p["why"] for p in card_hits)
+    assert [round(p["time"], 2) for p in card_hits] == [1.0, 16.0]
+    # segments without a card or cut get no sound
     segs = [{"s": 0, "e": 5}, {"s": 5, "e": 10}, {"s": 10, "e": 15}]
-    plan2 = place_plan(20.0, words, [], [], levels, segments=segs)
-    assert sum(1 for p in plan2 if p["type"] in ("pop", "tick", "thud")) >= 2
+    assert place_plan(20.0, words, [], [], levels, segments=segs) == []
 
 
 def test_audio_tail_pad_and_verdict():

@@ -31,7 +31,7 @@ Only numbers and capabilities are learned from the reference. No frames, audio, 
 | `punch_in` | `{"strength": 1.0, "every": 30.0}` |
 | `caption_preset` | `"shorts-pop"` |
 | `caption_words_per_line` | `[1, 1]` |
-| `colour_grade` | `"cool"` |
+| `colour_grade` | `"cool-cinematic"` |
 | `graphic_cards` | `["lower-third", "end-card"]` |
 | `sfx_db` | `-16.0` |
 | `music_db` | `-22.0` |

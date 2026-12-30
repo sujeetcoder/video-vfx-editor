@@ -191,11 +191,15 @@ decoder profile, glossary.
     the person's alpha, and a band across the silhouette proves the text shows
     outside the body and is hidden behind it (a full-size frame is kept)
 
-19. 3D motion graphics: every card that is not a lower third is rendered locally
-    with three.js (`motion3d/render.mjs`), proved by its `marker.json`, a
-    non-blank RGBA frame inside the safe area, and laid over the picture with
-    FFmpeg; a flat ASS card never shows at the same time. No renderer on the
-    machine means one log line and the old flat cards still run
+19. 3D motion graphics: cards are rendered locally with three.js
+    (`motion3d/render.mjs`), proved by `marker.json` (visible RGBA inside the safe
+    area), and laid over the picture; no renderer means old flat cards still run.
+    Full cards cover the frame (captions cut inside); inset panels stay compact
+    (<= 40% width, 48% height, 25% area), never half split (`motion_no_split`).
+    One content card and one b-roll may play behind the presenter via the chroma
+    mask (`motion_behind_presenter`, `broll_behind_presenter`, `broll_no_split`).
+    Cards need a real cue and sentence match (`motion_relevance`); digits are
+    ASCII 0-9 (`motion_digits`).
 
 20. social-media safe mode: the word list (`styles/wordlist/badwords.txt`, plain
     text the user edits) is matched whole-word only on the ASR timings; each hit
@@ -323,16 +327,13 @@ jump, light-leak for a light change, zoom for a phrase on a drifting frame. All
 four are built-ins (`xfade` + `acrossfade`), 0.2–0.4 s, picture and sound together.
 `transitions.json` lists every cut with index, time, type, length and why.
 
-**Sound design** is six effects — `whoosh, riser, impact, click, pop, swoosh`.
-A CC0 Kenney pack (`scripts/kenney.py`, fetched once into `edit/library/kenney/`)
-is the first source, shaped to the same body; `sfx.py` synth stays the fallback.
-Placement is measured: cut joins get a swoosh (transition) or whoosh (hard cut
-that also ends a phrase),
-pauses ≥1.2 s get a riser, the loudest word of each sentence gets a pop, and
-frame-difference spikes get a whoosh. Every placement carries its time, type,
-level and reason in `edit/work/sfx/sfx-plan.json`. Effects that land on a word
-are cut 6 dB lower. Density: at least one per 10 s, never more than one per 8 s
-(a breath trim gets nothing).
+**Sound design** uses local effects (`whoosh, swoosh, swish, zoom, click, pop,
+tick, chime, ...`); a CC0 Kenney pack is the first source, `sfx.py` synth is the
+fallback. A sound lands only on a real visual event: a used transition, a b-roll
+in/out, or a card entrance. Plain talking-head stretches get nothing. The
+`sfx_visual_event` gate checks the time and the sound type against the picture.
+Every placement carries time, type, level and reason in the sfx plan. On-voice
+effects are ducked; density is capped at one per 8 s; a breath trim gets nothing.
 The mix keeps `amix normalize=0`, so the voice is not divided down, and ends in a
 true-peak limiter.
 
@@ -344,8 +345,9 @@ video (no click), `music_db` under the voice with the sidechain duck.
 
 **Colour grade.** `grade.py` applies the profile look in one FFmpeg pass, built-in
 filters only (`colortemperature`, `colorbalance`, `eq`/`hue`, `vibrance`, `noise`,
-`vignette`, optional `lut3d`); looks `warm-cinematic`, `cool-cinematic`, `teal-orange`,
-`warm`, `cool`, `bw`, `bw-beats`. It runs before text, captions and graphics; `grade.json` proves the change.
+`vignette`, optional `lut3d`); default look `cool-cinematic` (also `warm-cinematic`,
+`teal-orange`, `warm`, `cool`, `bw`, `bw-beats`). It runs before text, captions and
+graphics; `grade.json` proves the change.
 
 **Resource guard.** One lock (`scripts/_guard.py`) for all heavy calls: free-RAM check,
 stale-lock recovery by pid and start time, stage and hold-time log; see `references/stock-media.md`.

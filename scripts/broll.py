@@ -1046,7 +1046,21 @@ def build_graph(inserts: list, width: int, height: int, fps: int) -> tuple[str, 
         if ins.get("kind") != "video":
             base = (f"{motion_filter('zoom-in', max(int(dur * fps), 2), width, height, fps, amount=1.08)},"
                     f"setsar=1")
-        if ins.get("layout") == "hero-circle":
+        if ins.get("layout") == "behind-presenter":
+            # b-roll plays BEHIND the keyed presenter: the full-frame clip is the
+            # background and the presenter (from the chroma mask) stays in front
+            mask_idx = int(ins["behind"]["mask_input"])
+            parts.append(f"[{i}:v]{base},trim=duration={dur},setpts=PTS-STARTPTS[bg{i}]")
+            parts.append(f"[0:v]trim=start={start:.3f}:end={start + dur:.3f},setpts=PTS-STARTPTS,"
+                         f"fps={fps}[fg{i}]")
+            parts.append(f"[{mask_idx}:v]trim=start={start:.3f}:end={start + dur:.3f},"
+                         f"setpts=PTS-STARTPTS,format=gray,scale={width}:{height}[mk{i}]")
+            parts.append(f"[fg{i}][mk{i}]alphamerge[cir{i}]")
+            parts.append(f"[bg{i}][cir{i}]overlay=0:0:shortest=1[eof{i}]")
+            parts.append(f"[eof{i}]fade=t=in:st=0:d={fade}:alpha=1,"
+                         f"fade=t=out:st={dur - fade:.3f}:d={fade}:alpha=1,"
+                         f"setpts=PTS+{start:.3f}/TB[o{i}]")
+        elif ins.get("layout") == "hero-circle":
             size = int(ins["hero"]["size"])
             mask_idx = int(ins["hero"]["mask_input"])
             yc = int((height - size) / 2)
@@ -1397,6 +1411,25 @@ def main(argv=None) -> int:
             log(f"hero insert at {hero['start']:.2f}s: circle {size}px, "
                 f"soft edge {soft['edge_pixels']} px")
 
+        # Where a b-roll inset suits it, play it BEHIND the keyed presenter
+        # (same idea as text-behind words): the presenter stays in front.
+        behind_used = 0
+        mask_path = None
+        chroma_art = (state.get("artifacts") or {}).get("chroma")
+        if chroma_art:
+            cand_mask = Path(chroma_art).with_name("presenter-mask.mp4")
+            if cand_mask.is_file():
+                mask_path = cand_mask
+        if inserts and mask_path is not None:
+            pool = [i for i in inserts if i.get("layout") != "hero-circle"]
+            if pool:
+                ins = max(pool, key=lambda i: (float(i.get("score") or 0), float(i.get("dur") or 0)))
+                ins["layout"] = "behind-presenter"
+                ins["behind"] = {"mask": str(mask_path), "mask_input": None, "mask_source": "chroma presenter mask",
+                                 "why": "b-roll plays behind the presenter; the presenter stays in front"}
+                behind_used = 1
+                log(f"behind-presenter b-roll at {float(ins['start']):.2f}s: presenter stays in front")
+
         cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path)]
         if inserts:
             for n, ins in enumerate(inserts, 1):
@@ -1407,12 +1440,15 @@ def main(argv=None) -> int:
                             "-i", ins["path"]]
             mask_at = 1 + len(inserts)
             for ins in inserts:
-                if ins.get("layout") != "hero-circle":
-                    continue
-                cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{float(ins['dur']):.2f}",
-                        "-i", ins["hero"]["mask"]]
-                ins["hero"]["mask_input"] = mask_at
-                mask_at += 1
+                if ins.get("layout") == "behind-presenter":
+                    cmd += ["-i", ins["behind"]["mask"]]
+                    ins["behind"]["mask_input"] = mask_at
+                    mask_at += 1
+                elif ins.get("layout") == "hero-circle":
+                    cmd += ["-loop", "1", "-framerate", str(fps), "-t", f"{float(ins['dur']):.2f}",
+                            "-i", ins["hero"]["mask"]]
+                    ins["hero"]["mask_input"] = mask_at
+                    mask_at += 1
             graph, label = build_graph(inserts, width, height, fps)
             cmd += ["-filter_complex", graph, "-map", f"[{label}]", "-map", "0:a?"]
         else:
@@ -1455,6 +1491,8 @@ def main(argv=None) -> int:
                 "rejected_candidates": rejected, "frame_reports": frame_reports,
                 "width": width, "height": height, "frame": rect,
                 "hero_count": hero_used,
+                "behind_count": behind_used,
+                "layouts": sorted({str(i.get("layout") or "") for i in inserts}),
                 "share": round(share, 4),
                 "inserts": inserts, "skipped": skipped, "unresolved": unresolved,
                 "picks": picks, "used_ids": sorted(used_ids),
@@ -1505,6 +1543,17 @@ def main(argv=None) -> int:
                           "signal only: share of pixels changed from the presenter frame")
         run.add_check("broll_hero_layout", "pass" if hero_used <= 1 else "fail", hero_used,
                       "0 or 1 hero insert per video")
+        layouts = sorted({str(i.get("layout") or "full-frame") for i in inserts})
+        bad_layout = [x for x in layouts if x in ("inset", "split", "half", "panel", "split-screen")]
+        run.add_check("broll_no_split", "pass" if not bad_layout else "fail",
+                      {"layouts": layouts, "forbidden": bad_layout},
+                      "b-roll is full-frame or behind the presenter, never a half split screen")
+        behinds = [i for i in inserts if i.get("layout") == "behind-presenter"]
+        run.add_check("broll_behind_presenter", "pass" if behind_used <= 1 else "fail",
+                      {"count": behind_used, "inserts": len(behinds),
+                       "mask_inputs": [bool((i.get("behind") or {}).get("mask_input")) for i in behinds],
+                       "skipped": None if mask_path is not None else "no presenter mask"},
+                      "at most one b-roll insert plays behind the presenter, using the chroma mask")
         run.add_check("broll_credits", "pass" if not missing_credit else "fail",
                       len(items), "every item has a title, author, licence and URL")
         run.add_check("broll_credit_url", "pass" if not dead else "fail",

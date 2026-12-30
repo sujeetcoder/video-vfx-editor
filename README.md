@@ -333,21 +333,39 @@ sfx.py `--no-sfx`, `graphics.py --no-graphics`).
 
 Colour grade previews: with `grade=choose` run
 `python scripts/grade.py previews <video> --json`. That takes one frame of the main
-video and writes three preview images — `preview-warm-cinematic.jpg`,
-`preview-teal-orange.jpg` and `preview-cool-cinematic.jpg` — into
+video and writes three preview images — `preview-cool-cinematic.jpg`,
+`preview-warm-cinematic.jpg` and `preview-teal-orange.jpg` — into
 `edit/work/grade_previews/` with full absolute paths in `previews.json`. Show the
 three paths to the user and set the chosen look with `grade_look=<look>` (or
 `plan.py --look <look>`); only that look is applied. The forge stage `gradelooks`
 runs this automatically before `grade`; a `--no-grade`/`grade=skip` run records the
 previews and grade gates as `skipped`.
 
-Sound design: each placement names its `sound` and `why`. Transitions pick by type
-(slide → swoosh, whip → whoosh, zoom → zoom, dissolve → swish, light-leak → chime),
-b-roll inserts get a whoosh in and a soft swoosh out, cards get their own pop/tick,
-and the impact hit lands only on the strongest line. The `sfx_variety` gate requires
-at least three sounds, no sound over 40% of placements, and no identical sound twice
-in a row. Captions and graphics normalise counts to Arabic digits (`do tarah ke` →
-`2 tarah ke`, `एक` → `1`, `१०` → `10`).
+Colour grade default: every profile, plan, intake answer and stage fallback uses
+`cool-cinematic` (cool, clean, slightly crisp) unless the user picks another look
+or turns grading off (`grade=skip`, `--no-grade`, or `look: none`).
+
+Sound design: each placement names its `sound` and `why`. A sound only lands on a
+real visual event: a used transition (slide → swoosh, whip → whoosh, zoom → zoom,
+dissolve → swish, light-leak → chime), a b-roll inset in (whoosh) or out (swoosh),
+or a motion card entrance (pop/tick/click/chime). Plain talking-head stretches get
+no sound. The `sfx_visual_event` gate checks every placement against those events
+and the sound type, and the `sfx_variety` gate requires at least three sounds, no
+sound over 40% of placements, and no identical sound twice in a row. Captions and
+graphics normalise counts to Arabic digits (`do tarah ke` → `2 tarah ke`, `एक` →
+`1`, `१०` → `10`), and the three.js renderer always draws ASCII digits (the
+`motion_digits` gate fails any Devanagari digit left in card text or the count-up).
+
+Graphics layout: a full-screen card covers the whole frame and `caption.py` cuts
+the caption lines inside its span; an inset card is a compact panel (at most 40%
+width, 48% height, 25% area) placed above the caption band and clear of the face,
+so the presenter side is never a half split screen. One strong content card per
+video can sit behind the presenter (the chroma mask keeps the presenter in front,
+captions stay on top), and one b-roll insert can use the same behind-presenter
+layout. The `motion_no_split`, `motion_behind_presenter` and `broll_no_split`
+gates check this. A card is placed only when the line has its cue (number,
+contrast/cause, symbol word, main claim, credit, closing title) and its text comes
+from that sentence; `motion_relevance` checks every card.
 
 Background follows the presenter: when chroma replaces the background and the
 camera stage moves the presenter per shot, `chroma.py` applies the same per-shot

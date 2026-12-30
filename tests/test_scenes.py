@@ -78,16 +78,24 @@ def test_scene_plan_uses_every_scene_type_once_and_traces_every_item():
                         plan={"profile": {"numbers": {"graphic_max_s": 5.0}}})
     scenes = picked["scenes"]
     types = [c["type"] for c in scenes]
+    # every supported type has a matching line in this transcript
     assert set(types) == {"stat-card", "diagram", "icon", "phrase", "source-card", "end-card"}
     assert types[-1] == "end-card"
     assert [c["start"] for c in scenes] == sorted(c["start"] for c in scenes)
     assert len({c["sentence"] for c in scenes if c["type"] != "end-card"}) >= 4
-    assert {c["placement"] for c in scenes} == {"full", "inset"}
+    # content cards are full (or one behind the presenter); only source-card is inset
+    assert {c["placement"] for c in scenes} == {"full", "inset", "behind"}
+    assert [c["type"] for c in scenes if c["placement"] == "behind"] == ["stat-card"]
+    assert [c["type"] for c in scenes if c["placement"] == "inset"] == ["source-card"]
     assert picked["content_count"] == 5
     assert picked["coverage_pct"] <= 20.0
-    assert scenes[0]["text"] == "40"
-    assert scenes[0]["detail"]["label"].startswith("भारत में 40")
-    assert scenes[1]["detail"]["a"] and scenes[1]["detail"]["b"]
+    assert picked["relevance"]["ok"] is True
+    stat = next(c for c in scenes if c["type"] == "stat-card")
+    assert stat["text"] == "40"
+    assert stat["detail"]["label"].startswith("भारत में 40")
+    diag = next(c for c in scenes if c["type"] == "diagram")
+    assert diag["detail"]["a"] and diag["detail"]["b"]
+    assert all(s not in ("is not a habit", "नहीं") for s in diag["detail"]["steps"])
     for c in scenes:
         assert c["reason"] and c["sentence"] and c["trace"]["sentence"] == c["sentence"]
         assert 3.0 - 1e-6 <= c["end"] - c["start"] <= 5.0 + 1e-6
@@ -111,11 +119,13 @@ def test_scene_plan_empty_broll_slots_give_two_content_scenes_and_reason():
           "segments": [{"s": 0.4, "e": 2.2, "text": "भारत में समस्या है।"},
                        {"s": 12.0, "e": 14.2, "text": "समय पर बदलाव जरूरी है।"}]}
     picked = scene_plan(tr, 60.0, broll_requested=3)
-    assert picked["content_count"] >= 2
+    # plain lines do not get a filler card just because a b-roll slot is empty
     assert picked["empty_broll_slots"] == 3
     assert picked["coverage_pct"] <= 20.0
     reasons = " ".join(c["reason"] for c in picked["scenes"])
-    assert "b-roll" in reasons or "slot" in reasons
+    assert "slot" not in reasons and "empty" not in reasons
+    assert picked["relevance"]["ok"] is True
+    assert not any(c["type"] == "source-card" for c in picked["scenes"])
 
 
 def test_caption_spans_cut_only_full_screen_scenes():

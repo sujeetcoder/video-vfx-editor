@@ -40,7 +40,7 @@ profile of that kind whose topic matches, else the playbook's built-in profile.
 | `punch_in.every` | seconds | shortest gap between two punch-ins |
 | `caption_preset` | name | file in `styles/captions/`: `shorts-pop`, `minimal`, `bold-yellow`, `accuse` |
 | `caption_words_per_line` | `[min, max]` | words per caption line; `[1, 1]` gives one word at a time |
-| `colour_grade` | `none`, `neutral`, `warm`, `warm-cinematic`, `cool`, `cool-cinematic`, `teal-orange`, `bw`, `bw-beats` | fallback grade look when no `grade` block is set. `bw-beats` turns the picture black and white around the hard cuts only (awareness profile) |
+| `colour_grade` | `none`, `neutral`, `warm`, `warm-cinematic`, `cool`, `cool-cinematic`, `teal-orange`, `bw`, `bw-beats` | fallback grade look when no `grade` block is set. The default look is `cool-cinematic`. `bw-beats` turns the picture black and white around the hard cuts only (awareness profile) |
 | `grade` | object or `null` | optional grade block: `look` (one of the names above), `strength` 0..1, `white_balance` (signed: + warm, - cool), `vibrance`, `grain`, `vignette` (0 = off) and an optional `lut` `.cube` file path. FFmpeg colour filters only; text and graphics are drawn after the grade |
 | `music` | `true` or `false` | music bed on/off. When `true` and no track file is given, `audio.py` generates a soft ambient bed locally with Python (no download, no API); the bed ducks under speech. Storyboard `keep: no` leaves it out |
 | `graphic_cards` | list | motion cards to allow, same names as `_motioncards.py`: `lower-third`, `stat-callout`, `key-claim`, `source-card`, `end-card` |

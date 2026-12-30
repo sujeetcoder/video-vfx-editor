@@ -112,9 +112,11 @@ def test_tutorial_profile_selects_a_grade_and_music():
     tut = _profile.load_profile("tutorial")
     plan = _profile.apply_profile({"audio": {}}, tut)
     g = plan["grade"]
-    assert g["look"] == "warm-cinematic" and 0 < g["strength"] <= 1
+    assert g["look"] == "cool-cinematic" and 0 < g["strength"] <= 1
     assert g["grain"] > 0 and g["vignette"] > 0 and g["vibrance"] > 0
     assert "colortemperature" in grade.look_chain(g)
+    assert grade.DEFAULT_LOOK == "cool-cinematic"
+    assert grade.PREVIEW_LOOKS[0] == "cool-cinematic"
 
 
 def _measured(delta, after=None, in_beat=None, out_beat=None):

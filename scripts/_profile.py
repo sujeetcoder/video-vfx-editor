@@ -79,7 +79,7 @@ def load_profile(name: str, folder: Path | None = None) -> dict:
                                    fix="write a number: strength 0..1, amounts 0 = off")
     elif g is not None:
         raise InvalidInput(f"profile {path.name} grade must be an object or null",
-                           fix='use {"look": "warm-cinematic", "strength": 0.6}')
+                           fix='use {"look": "cool-cinematic", "strength": 0.6}')
     # a learned profile carries its source block in the JSON; older learned files
     # keep it in the .meta.json sidecar instead
     data["file"] = str(path)

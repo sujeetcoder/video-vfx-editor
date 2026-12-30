@@ -32,7 +32,7 @@ from _paths import (ensure_edit, expand_inputs, ffmpeg_bin, project_root, read_j
 
 KINDS = ("whoosh", "riser", "impact", "click", "pop", "swoosh",
          "tick", "zoom", "swish", "chime", "thud")
-LIBRARY_VERSION = 16    # bump when a recipe or the Kenney conversion changes: cached wavs rebuild
+LIBRARY_VERSION = 17    # bump when a recipe or the Kenney conversion changes: cached wavs rebuild
 # every effect needs some body: a very short click adds too little mean energy
 # under a loud voice to pass the 0.3 dB delivery-lift gate
 MIN_BODY_S = 0.22
@@ -88,8 +88,9 @@ LIBRARY = {
                      "acompressor=threshold=0.25:ratio=6:attack=2:release=100:makeup=2.0,"
                      "alimiter=limit=0.70:level=false"),
     # a bright marker under a word, with enough decay tail for real mean lift
-    "click": (0.24, "aevalsrc=exprs='0.65*sin(2*PI*2300*t)*exp(-13*t)':d=0.24:s=48000,"
-                    "afade=t=out:st=0.20:d=0.04,alimiter=limit=0.65:level=false"),
+    "click": (0.28, "aevalsrc=exprs='0.62*sin(2*PI*(1500-900*t)*t)*exp(-5.0*t)"
+                    "+0.25*sin(2*PI*900*t)*exp(-8*t)':d=0.28:s=48000,"
+                    "afade=t=out:st=0.22:d=0.06,alimiter=limit=0.55:level=false"),
     # mouth pop: brighter falling pluck with a fuller body (crest ~7 dB) so its
     # mean level is audible once its peak is trimmed under the voice
     "pop": (0.28, "aevalsrc=exprs='0.60*sin(2*PI*(760-2200*t)*t)*exp(-4.5*t)':d=0.28:s=48000,"
@@ -100,8 +101,9 @@ LIBRARY = {
                      "afade=t=in:st=0:d=0.05:curve=tri,afade=t=out:st=0:d=0.36:curve=tri,"
                      "aecho=0.7:0.35:10:0.13,volume=2.0"),
     # short bright tick for diagram / lower-third cards, with a real tail
-    "tick": (0.24, "aevalsrc=exprs='0.62*sin(2*PI*1750*t)*exp(-11*t)':d=0.24:s=48000,"
-                   "afade=t=out:st=0.20:d=0.04,alimiter=limit=0.65:level=false"),
+    "tick": (0.28, "aevalsrc=exprs='0.62*sin(2*PI*(1250-500*t)*t)*exp(-5.2*t)"
+                   "+0.22*sin(2*PI*700*t)*exp(-9*t)':d=0.28:s=48000,"
+                   "afade=t=out:st=0.22:d=0.06,alimiter=limit=0.55:level=false"),
     # rising sweep for zoom transitions
     "zoom": (0.42, "aevalsrc=exprs='0.55*sin(2*PI*(160+1500*t)*t)*exp(-3.2*t)"
                    "+0.25*sin(2*PI*(300+900*t)*t)':d=0.42:s=48000,"
@@ -350,15 +352,38 @@ def on_voice(t: float, words: list) -> dict | None:
 
 
 def assign_sounds(items: list) -> list:
-    """Give each placement the best sound for its job, never twice in a row."""
+    """Give each placement the best sound for its job, never twice in a row
+    and never one sound over 40% of placements (swap inside the same family)."""
+    rows = sorted(items, key=lambda x: float(x.get("time") or 0.0))
     prev = None
-    for c in sorted(items, key=lambda x: float(x.get("time") or 0.0)):
+    for c in rows:
         base = str(c.get("type") or "whoosh")
         pool = SOUND_FAMILY.get(base, [base])
         pick = next((k for k in pool if k != prev), base)
         c["type"] = pick
         c["sound"] = pick
         prev = pick
+    n = len(rows)
+    limit = max(1, int(0.40 * n)) if n else 0
+    if n:
+        counts: dict = {}
+        for c in rows:
+            counts[c["sound"]] = counts.get(c["sound"], 0) + 1
+        for i, c in enumerate(rows):
+            cur = c["sound"]
+            if counts.get(cur, 0) <= limit:
+                continue
+            pool = SOUND_FAMILY.get(cur, [cur])
+            before = rows[i - 1]["sound"] if i > 0 else None
+            after = rows[i + 1]["sound"] if i + 1 < n else None
+            alts = [k for k in pool if k != before and k != after
+                    and counts.get(k, 0) < limit and k != cur]
+            if alts:
+                pick = min(alts, key=lambda k: counts.get(k, 0))
+                counts[cur] -= 1
+                counts[pick] = counts.get(pick, 0) + 1
+                c["type"] = pick
+                c["sound"] = pick
     return items
 
 
@@ -386,72 +411,25 @@ def variety(placements: list) -> dict:
 def place_plan(duration: float, words: list, cuts: list, motion: list,
                levels: list | None = None, segments: list | None = None,
                cards: list | None = None, inserts: list | None = None) -> list:
-    """Decide every placement. Pure: same input, same output, so it can be reviewed."""
+    """Decide every placement. Pure: same input, same output, so it can be reviewed.
+
+    A sound only lands on a real visual event: a used transition, a b-roll inset
+    in or out, or a motion card entrance. Plain talking-head stretches get no
+    sound, so every cue has a picture change the viewer can see.
+    """
     cands = []
     for cut in cuts or []:
         t = float(cut.get("out_time", cut.get("time", 0)) or 0)
         if not (0.4 < t < duration - 0.3):
             continue
         # transitions.build_graph writes out_time as the midpoint of a used
-        # transition and as the join time of a hard cut: both are the beat.
+        # transition; a hard cut with no transition carries no effect.
         if cut.get("used"):
             tr_type = str(cut.get("type") or "")
             sfx_name = TRANSITION_SFX.get(tr_type, "whoosh")
             cands.append({"time": beat_time(t), "beat_time": t, "beat": "transition_midpoint",
                           "type": sfx_name, "prio": 100,
                           "reason": f"{sfx_name} matches the {tr_type or 'cut'} transition at cut {cut.get('index')}"})
-        elif float(cut.get("pause") or 0) >= CUT_PAUSE:
-            # a whoosh on every breath trim is the classic amateur tell: only
-            # cuts that also end a phrase get one
-            cands.append({"time": beat_time(t), "beat_time": t, "beat": "cut",
-                          "type": "whoosh", "prio": 90,
-                          "reason": f"hard cut {cut.get('index')} after a "
-                                    f"{float(cut.get('pause') or 0):.1f}s pause"})
-    for a, b in zip(words, words[1:]):
-        gap = float(b.get("s", 0)) - float(a.get("e", 0))
-        if gap >= PAUSE_MIN:
-            at = max(float(a.get("e", 0)) + 0.10, float(b.get("s", 0)) - 1.0)
-            if 0.4 < at < duration - 0.3:
-                cands.append({"time": beat_time(at), "beat_time": at, "beat": "pause",
-                              "type": "riser", "prio": 70,
-                              "reason": f"long pause of {gap:.1f}s before the next line"})
-    groups = sentence_groups(words, segments)
-    level_of = {id(w): float(lv) for w, lv in zip(words, levels or [])}
-    key_at = None
-    if levels and len(levels) == len(words) and words:
-        # one hard hit on the key word of the strongest line
-        key_group = max(groups, key=lambda g: sum(level_of.get(id(w), 0.0) for w in g) / max(len(g), 1))
-        # keep the hit clear of every cut and card so the mix never drops it
-        blocks = [float(c.get("out_time", c.get("time", 0)) or 0) for c in (cuts or [])]
-        blocks += [float(c.get("start") or 0) for c in (cards or [])]
-        ranked_key = sorted(key_group, key=lambda w: level_of.get(id(w), 0.0), reverse=True)
-        key_word = None
-        for w in ranked_key:
-            t = float(w.get("s", w.get("start", 0)) or 0)
-            if 0.4 < t < duration - 0.3 and all(abs(t - b) >= MIN_GAP for b in blocks):
-                key_word = w
-                break
-        key_at = float(key_word.get("s", key_word.get("start", 0)) or 0) if key_word else None
-        if key_word is not None:
-            cands.append({"time": beat_time(key_at), "beat_time": key_at, "beat": "word",
-                          "type": "impact", "prio": 80,
-                          "reason": f"impact on key word '{key_word.get('w')}' of the strongest line"})
-        else:
-            key_at = None
-        for group in groups:
-            # the emphasis pop keeps its own moment: never the same slot as the impact
-            eligible = []
-            for w in group:
-                t = float(w.get("s", w.get("start", 0)) or 0)
-                if 0.4 < t < duration - 0.3 and (key_at is None or abs(t - key_at) >= MIN_GAP):
-                    eligible.append(w)
-            if not eligible:
-                continue
-            loud = max(eligible, key=lambda w: level_of.get(id(w), 0.0))
-            at = float(loud.get("s", loud.get("start", 0)) or 0)
-            cands.append({"time": beat_time(at), "beat_time": at, "beat": "word",
-                          "type": "pop", "prio": 60,
-                          "reason": f"emphasis: '{loud.get('w')}' is the loudest word in its sentence"})
     # a pop or tick lands as each motion card appears; the card type picks it
     for card in cards or []:
         at = float(card.get("start") or 0)
@@ -474,53 +452,15 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
             cands.append({"time": ex, "beat_time": b - 0.05, "beat": "broll_out",
                           "type": "swoosh", "prio": 58,
                           "reason": f"soft swoosh as b-roll inset {i} leaves at {b:.2f}s"})
-    # A frame-difference peak is a visual cue only when it sits on a cut. An
-    # unanchored motion whoosh has no beat to hit and is dropped.
-    cut_times = [float(c.get("out_time", c.get("time", 0)) or 0) for c in (cuts or [])]
-    for peak in motion or []:
-        t = float(peak["t"])
-        near = min(cut_times, key=lambda ct: abs(ct - t)) if cut_times else None
-        if near is not None and abs(near - t) <= 0.30 and 0.4 < near < duration - 0.3:
-            cands.append({"time": beat_time(near), "beat_time": near, "beat": "cut",
-                          "type": "whoosh", "prio": 50,
-                          "reason": f"motion cue {peak['score']} snapped to cut at {near:.2f}s"})
 
-    # keep the strongest candidate inside MIN_GAP, then hold the density band
+    # keep the strongest candidate inside MIN_GAP
     cands.sort(key=lambda c: (-c["prio"], c["time"]))
-    kept, times, last_emphasis_pop = [], [], -99.0
+    kept, times = [], []
     for c in cands:
         if any(abs(c["time"] - t) < MIN_GAP for t in times):
             continue
-        # spacing applies to spoken emphasis only; a card pop must never be dropped
-        if c["type"] == "pop" and c.get("prio", 0) <= 60:
-            if (c["time"] - last_emphasis_pop) < EMPHASIS_EVERY:
-                continue
-            last_emphasis_pop = c["time"]
         kept.append(c)
         times.append(c["time"])
-    # Fill sparse intervals on an even, quiet cadence. When possible, place the
-    # accent on a word so the existing voice duck is applied by the mix.
-    need = int(-(-(duration / MIN_PER_SECONDS) // 1)) if duration else 0
-    if len(kept) < need:
-        for index in range(need):
-            target = min(duration - 0.4, (index + 0.5) * duration / need)
-            if any(abs(target - t) < MIN_GAP for t in times):
-                continue
-            candidates = [c for c in cands if c not in kept
-                          and abs(c["time"] - target) < MIN_PER_SECONDS / 2
-                          and all(abs(c["time"] - t) >= MIN_GAP for t in times)]
-            if candidates:
-                c = min(candidates, key=lambda item: abs(item["time"] - target))
-            else:
-                word = min(words, key=lambda item: abs(float(item.get("s", 0)) - target)) if words else None
-                at = float(word.get("s", target)) if word else target
-                if not (0.4 < at < duration - 0.3) or any(abs(at - t) < MIN_GAP for t in times):
-                    at = target
-                c = {"time": beat_time(at), "beat_time": at, "beat": "cadence",
-                     "type": "click", "prio": 10,
-                     "reason": "quiet cadence accent to maintain the one-per-10-second sound bed"}
-            kept.append(c)
-            times.append(c["time"])
     cap = max(1, int(duration / MAX_PER_SECONDS))
     if len(kept) > cap:
         # over the ceiling: drop the weakest, never the cuts (they carry the picture)
@@ -544,6 +484,8 @@ def place_plan(duration: float, words: list, cuts: list, motion: list,
         bt = c.get("beat_time", c["time"])
         out.append({"time": round(c["time"], 3), "beat_time": round(float(bt), 6),
                     "beat": c.get("beat", "cut"),
+                    "visual_event": {"transition_midpoint": "transition", "card_entrance": "card",
+                                     "broll_in": "broll", "broll_out": "broll"}.get(c.get("beat"), "transition"),
                     "offset_ms": round((float(c["time"]) - float(bt)) * 1000.0, 1),
                     "type": c["type"], "sound": c.get("sound", c["type"]),
                     "gain_db": round(gain, 1),
@@ -757,13 +699,15 @@ def audibility(placements: list, lib: dict, voice_wav: Path,
 
 
 def density(placements: list, duration: float) -> dict:
+    """Placement density: every cue sits on a visual event, never too crowded."""
     n = len(placements)
     per_min = round(n / (duration / 60.0), 2) if duration else 0.0
-    need = (duration / MIN_PER_SECONDS) if duration else 0
+    max_n = int(duration / MAX_PER_SECONDS) if duration else 0
     return {"count": n, "per_minute": per_min,
             "seconds_per_sfx": round(duration / n, 2) if n else None,
-            "min_required": int(-(-need // 1)) if duration else 0,
-            "ok": n >= need}
+            "max_per_minute": round(60.0 / MAX_PER_SECONDS, 2),
+            "max_allowed": max_n,
+            "ok": n > 0 and (n <= max_n if duration else True)}
 
 
 def plan_table(placements: list) -> str:
@@ -881,14 +825,6 @@ def main(argv=None) -> int:
                 run.ok(output=str(skip_path), artifacts=[str(skip_path)],
                        next_cmd=f'python scripts/audio.py "{path}" --no-sfx --json')
                 return 0
-            # the cards the graphics stage will show: a pop lands on each one
-            cards = []
-            try:
-                from _motioncards import build_cards
-                kinds = list((plan.get("graphics") or {}).get("cards") or [])
-                cards = build_cards(transcript, duration, kinds=kinds or None)
-            except Exception as exc:  # noqa: BLE001 - cards are an optional accent
-                log(f"WARN sfx: card plan not built: {exc}")
             inserts = []
             try:
                 bstage = (state.get("stages") or {}).get("broll") or {}
@@ -905,17 +841,30 @@ def main(argv=None) -> int:
                     if bcount > 0:
                         slots, _skipped = _broll.plan_inserts(
                             transcript.get("segments") or [], plan, duration, bcount)
-                        inserts = [{"start": s.get("start"), "end": s.get("end")}
-                                   for s in slots if s.get("start") is not None]
+                        # keep every slot field (dur, text, ...): scene_plan needs dur
+                        # to place cards exactly where the real b-roll stage will
+                        inserts = [dict(s) for s in slots if s.get("start") is not None]
             except Exception as exc:  # noqa: BLE001 - inserts are an optional accent
                 log(f"WARN sfx: b-roll inserts unreadable: {str(exc)[:120]}")
+            # the cards the graphics stage will show: a pop lands on each one
+            cards = []
+            try:
+                from _scenes import scene_plan as _scene_plan  # noqa: E402 - local helper
+                bcount = int((plan.get("broll") or {}).get("count") or 0)
+                prof = (plan.get("profile") or {}).get("numbers") or {}
+                picked = _scene_plan(transcript, duration, profile=prof, plan=plan,
+                                     broll_inserts=inserts, broll_requested=bcount)
+                cards = [{"type": c.get("type"), "start": c.get("start"), "end": c.get("end")}
+                         for c in (picked.get("scenes") or [])]
+            except Exception as exc:  # noqa: BLE001 - cards are an optional accent
+                log(f"WARN sfx: card plan not built: {exc}")
             placements = place_plan(duration, words, info.get("cuts") or [], peaks, levels,
                                     segments=segments, cards=cards, inserts=inserts)
             # the mix reads these wavs; a plan without them is a silent plan
             lib = {} if args.dry_run else ensure_library(work, root=root)
             src_map = {} if args.dry_run else library_sources(work)
 
-            # profile: a beat of silence before the most important line, then a low hit
+            # profile: a beat of silence before the most important line (no cue: no visual event)
             silence = []
             hold = float((plan.get("audio") or {}).get("silence_before_line") or 0.0)
             if hold > 0:
@@ -923,15 +872,6 @@ def main(argv=None) -> int:
                 if at and at - hold > 0.5:
                     silence = [{"start": round(at - hold, 3), "end": round(at, 3), "before": at,
                                 "why": "the profile holds a beat of silence before the key line"}]
-                    if not any(abs(float(p["time"]) - at) < MIN_GAP for p in placements):
-                        placements.append({"time": beat_time(at), "beat_time": round(at, 6),
-                                           "beat": "key_line", "offset_ms": round((beat_time(at) - at) * 1000, 1),
-                                           "type": "impact", "gain_db": BASE_GAIN_DB,
-                                           "baseline_db": BASELINE_DB,
-                                           "raise_db": round(BASE_GAIN_DB - BASELINE_DB, 1),
-                                           "overlaps_voice": True,
-                                           "reason": "low impact as the key line starts, after the silence"})
-                        placements.sort(key=lambda p: p["time"])
             stat = density(placements, duration)
             missing = sorted({p["type"] for p in placements} - set(lib))
             raw_voice = work / "voice.wav"
@@ -1016,7 +956,9 @@ def main(argv=None) -> int:
                            "counts": var["counts"], "sequence": var["sequence"]},
                           f">= {min(3, var['count'])} sounds, top share <= 40%, no two in a row identical")
             run.add_check("sfx_density", "pass" if stat["ok"] else "warn",
-                          stat["count"], f">= {stat['min_required']} (1 per {MIN_PER_SECONDS:.0f}s)")
+                          stat["count"],
+                          f">= 1 sound, <= {stat['max_allowed']} in {duration:.1f}s "
+                          f"(<= {stat['max_per_minute']} per minute)")
             run.add_check("sfx_library", "fail" if missing else "pass",
                           len(lib), "effect wavs on disk" if not missing
                           else f"missing: {', '.join(missing)}")
