@@ -519,6 +519,26 @@ def single_source_from_sidecar(path: Path, joins: list, cuts: list) -> dict:
     return measure_single_source(path, cuts, joins)
 
 
+def single_segment_report(path: Path, out_path: Path, cut_info: dict, out_cfg: dict) -> dict:
+    """Report for a continuous take (one segment): zero cuts, the clip passes through."""
+    dur0 = float(cut_info.get("duration") or
+                 (ffprobe_json(path).get("format") or {}).get("duration") or 0.0)
+    return {"schema": 2, "style": "single-source moves (no two-shot blend)",
+            "source": str(path), "output": str(out_path),
+            "fps": int(out_cfg.get("fps") or 30),
+            "size": [int(out_cfg.get("width") or 1920), int(out_cfg.get("height") or 1080)],
+            "duration_out": round(dur0, 3),
+            "min_len": MIN_LEN, "max_len": float(MAX_LEN),
+            "count_used": 0, "count_cuts": 0, "seed": 0,
+            "pool": list(TRANSITION_POOL), "types": [], "unique_types": 0,
+            "lengths": [], "shortest": 0.0, "longest": 0.0,
+            "window": {"black": 0, "frozen": 0, "sampled": 0,
+                       "single_source": {"ok": True, "checked": 0,
+                                         "min_score": 1.0, "threshold": 0.88,
+                                         "frames": []}},
+            "cuts": [], "note": "single segment: no cuts to join; cut passed through"}
+
+
 # --------------------------------------------------------------------------
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Decide and render transitions on the cuts")
@@ -556,22 +576,7 @@ def main(argv=None) -> int:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             if Path(path).resolve() != out_path.resolve():
                 shutil.copyfile(path, out_path)
-            dur0 = float(cut_info.get("duration") or
-                         (ffprobe_json(path).get("format") or {}).get("duration") or 0.0)
-            report = {"schema": 2, "style": "single-source moves (no two-shot blend)",
-                      "source": str(path), "output": str(out_path),
-                      "fps": int(out_cfg0.get("fps") or 30),
-                      "size": [int(out_cfg0.get("width") or 1920), int(out_cfg0.get("height") or 1080)],
-                      "duration_out": round(dur0, 3),
-                      "min_len": MIN_LEN, "max_len": float(args.max_len),
-                      "count_used": 0, "count_cuts": 0, "seed": 0,
-                      "pool": list(TRANSITION_POOL), "types": [], "unique_types": 0,
-                      "lengths": [], "shortest": 0.0, "longest": 0.0,
-                      "window": {"black": 0, "frozen": 0, "sampled": 0,
-                                 "single_source": {"ok": True, "checked": 0,
-                                                   "min_score": 1.0, "threshold": 0.88,
-                                                   "frames": []}},
-                      "cuts": [], "note": "single segment: no cuts to join; cut passed through"}
+            report = single_segment_report(path, out_path, cut_info, out_cfg0)
             sidecar = work0 / "transitions.json"
             if not args.dry_run:
                 write_json(sidecar, report)

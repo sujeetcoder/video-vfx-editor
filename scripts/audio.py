@@ -66,7 +66,7 @@ def bed_gain(music: Path, voice_lufs: float, music_db: float) -> float:
 
 
 def extras_graph(voice_chain: str, sfx: list, tp_lin: float, music_db: float = -18.0,
-                 music: bool = False) -> str:
+                 music: bool = False, fade_end: float = 0.0) -> str:
     """Voice chain -> (ducked bed) + sound effects -> one mix -> true-peak limiter.
 
     The bed sits `music_db` (default -18 dB) under the voice and is compressed by
@@ -118,6 +118,10 @@ def extras_graph(voice_chain: str, sfx: list, tp_lin: float, music_db: float = -
     # The default 50 ms release ducked the whole line after one peak, so an effect
     # on a loud syllable lost its added energy to the limiter.
     parts.append(f"[mix]alimiter=limit={tp_lin:.4f}:level=false:attack=1:release=10[a]")
+    if fade_end and fade_end > 0.15:
+        # a short fade at the last frame: the picture ends on a word, so a hard
+        # audio stop leaves a click (last sample far from zero)
+        parts[-1] = parts[-1][:-3] + f",afade=t=out:st={max(0.0, fade_end - 0.08):.3f}:d=0.08[a]"
     return ";".join(parts)
 
 
@@ -737,7 +741,8 @@ def main(argv=None) -> int:
             log(f"bleep: muted {len(mutes)} word span(s), {len(bleep_items)} tin beep(s) mixed")
         mix_items = sfx_plan + bleep_items
         if music or mix_items:
-            graph = extras_graph(chain2, mix_items, tp_lin, bed_db, music=bool(music))
+            graph = extras_graph(chain2, mix_items, tp_lin, bed_db, music=bool(music),
+                                 fade_end=video_dur)
             extra = []
             if music:
                 extra += ["-stream_loop", "-1", "-i", str(bed)]
@@ -748,8 +753,11 @@ def main(argv=None) -> int:
                    "-c:v", "copy", "-c:a", "pcm_s24le", "-ar", "48000",
                    str(out_path)]
         else:
+            chain_out = chain2
+            if video_dur and video_dur > 0.15:
+                chain_out += f",afade=t=out:st={max(0.0, video_dur - 0.08):.3f}:d=0.08"
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
-                   "-map", "0:v?", "-map", "0:a:0", "-af", chain2,
+                   "-map", "0:v?", "-map", "0:a:0", "-af", chain_out,
                    "-c:v", "copy", "-c:a", "pcm_s24le", "-ar", "48000",
                    str(out_path)]
         run_cmd(cmd, dry_run=args.dry_run, timeout=7200, check=not args.dry_run)

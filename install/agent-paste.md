@@ -205,10 +205,8 @@ decoder profile, glossary.
     One content card and one b-roll may play behind the presenter via the chroma
     mask (`motion_behind_presenter`, `broll_behind_presenter`, `broll_no_split`).
     Cards need a real cue and sentence match (`motion_relevance`); digits are
-    ASCII 0-9 (`motion_digits`). Card labels come from complete clauses: no
-    label starts or ends on a connector/postposition (`card_labels`). Two full
-    cards keep 3 s apart, and no content card starts before 4 s. The matte edge
-    is choked 3 px and measured for a bright halo (`matte_halo`, <= 3 %).
+    ASCII 0-9 (`motion_digits`). Card labels are complete clauses (`card_labels`);
+    full cards keep 3 s apart, none before 4 s; matte choked 3 px (`matte_halo`, <= 3 %).
 
 20. social-media safe mode: the word list (`styles/wordlist/badwords.txt`, plain
     text the user edits) is matched whole-word only on the ASR timings; each hit

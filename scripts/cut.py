@@ -333,7 +333,8 @@ def main(argv=None) -> int:
                 int((plan.get("output") or {}).get("height") or 1080))
         punch_len = float((punch_cfg or {}).get("strength") or 1.0)
 
-        if len(segments) == 1 and abs(segments[0][1] - duration) < 0.01 and not punch_idx:
+        if (len(segments) == 1 and segments[0][0] <= 0.01
+                and abs(segments[0][1] - duration) < 0.01 and not punch_idx):
             # nothing to cut: still normalise to a clean, faststart mp4
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                    *encoder_args(dev["encoder"], 20), "-c:a", "aac", "-b:a", "192k",

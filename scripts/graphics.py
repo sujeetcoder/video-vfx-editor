@@ -99,6 +99,19 @@ def main(argv=None) -> int:
             if not args.json:
                 print("graphics skipped (off by choice)")
             return 0
+        def skip_no_cards(reason: str) -> int:
+            """No card fits this short clip: pass the captioned video through."""
+            sidecar = work / "graphics.json"
+            if not args.dry_run:
+                write_json(sidecar, {"skipped": True, "reason": reason, "cards": []})
+                record_stage(root, state, "graphics", path, skipped=True, manifest=str(sidecar))
+            run.add_check("motion_graphics", "pass", {"skipped": True, "reason": reason},
+                          "three.js scenes driven by the transcript, or skipped when none fits")
+            run.ok(output=str(path), artifacts=[str(path), str(sidecar)],
+                   next_cmd=f'python scripts/audio.py "{path}" --json')
+            if not args.json:
+                print(f"graphics skipped: {reason}")
+            return 0
         vf_parts, inputs = [], []
 
         if args.from_transcript:
@@ -136,8 +149,7 @@ def main(argv=None) -> int:
                                      "text": card["text"], "kicker": card["kicker"],
                                      "detail": card.get("detail") or {}, "trace": card.get("trace")})
                 if not cards:
-                    raise InvalidInput("the storyboard removed every motion card",
-                                       fix="keep at least one card row (keep: yes) in the storyboard")
+                    return skip_no_cards("no motion card in this clip (storyboard kept none)")
                 td_ids = {t.get("id") for t in (sb_data.get("three_d") or [])}
                 three_off = any(r["id"] in td_ids and not r["keep"] for r in sb_rows)
                 picked = {"log": sb_data.get("scene_log") or log_rows,
@@ -164,8 +176,7 @@ def main(argv=None) -> int:
                 except Exception:  # noqa: BLE001 - display numbering is optional here
                     pass
                 if not cards:
-                    raise InvalidInput("the transcript named no beat for a card",
-                                       fix="pass --title, or skip --from-transcript")
+                    return skip_no_cards("no motion card in this clip (transcript named no beat)")
                 for card in cards:
                     log(f"scene {card['type']} [{card['placement']}] {card['start']:.2f}-{card['end']:.2f}s: "
                         f"{card['reason']}")

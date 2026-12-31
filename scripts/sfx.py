@@ -412,7 +412,7 @@ def variety(placements: list) -> dict:
     top = max(counts.values()) if counts else 0
     share = round(top / n, 3) if n else 0.0
     need = min(3, n)
-    ok = n > 0 and len(counts) >= need and share <= 0.40 and not consecutive
+    ok = (n == 0) or (len(counts) >= need and share <= 0.40 and not consecutive)
     return {"count": n, "distinct": len(counts), "counts": counts,
             "max_share": share, "max_share_limit": 0.40,
             "consecutive_repeats": len(consecutive),
@@ -975,10 +975,12 @@ def main(argv=None) -> int:
                            "consecutive_repeats": var["consecutive_repeats"],
                            "counts": var["counts"], "sequence": var["sequence"]},
                           f">= {min(3, var['count'])} sounds, top share <= 40%, no two in a row identical")
-            run.add_check("sfx_density", "pass" if stat["ok"] else "warn",
+            run.add_check("sfx_density",
+                          "pass" if (stat["ok"] or not placements) else "warn",
                           stat["count"],
-                          f">= 1 sound, <= {stat['max_allowed']} in {duration:.1f}s "
-                          f"(<= {stat['max_per_minute']} per minute)")
+                          (f">= 1 sound, <= {stat['max_allowed']} in {duration:.1f}s "
+                           f"(<= {stat['max_per_minute']} per minute)" if placements else
+                           "no visual events: no sounds placed"))
             run.add_check("sfx_library", "fail" if missing else "pass",
                           len(lib), "effect wavs on disk" if not missing
                           else f"missing: {', '.join(missing)}")
@@ -987,14 +989,17 @@ def main(argv=None) -> int:
             for p in placements:
                 p["raise_db"] = round(float(p["gain_db"]) - float(p.get("baseline_db") or BASELINE_DB), 1)
             raises = [float(p.get("raise_db") or 0.0) for p in placements]
-            run.add_check("sfx_gain_raise", "pass" if raises and min(raises) >= MIN_RAISE_DB else "fail",
+            run.add_check("sfx_gain_raise",
+                          "pass" if (not raises or min(raises) >= MIN_RAISE_DB) else "fail",
                           round(min(raises), 1) if raises else None,
-                          f">= {MIN_RAISE_DB} dB above the old mix")
+                          f">= {MIN_RAISE_DB} dB above the old mix" if raises else "no sounds placed")
             deltas = [float(a["delta_db"]) for a in aud]
             under = all(float(a["sfx_peak_db"]) <= float(a["voice_rms_db"]) for a in aud)
             audible = bool(deltas) and all(AUDIBLE_DB[0] <= d <= AUDIBLE_DB[1] for d in deltas)
-            run.add_check("sfx_audible", "pass" if audible and under else "fail",
-                          {"delta_db": [round(d, 1) for d in deltas], "under_voice": under},
+            run.add_check("sfx_audible",
+                          "pass" if (not placements or (audible and under)) else "fail",
+                          ({"delta_db": [round(d, 1) for d in deltas], "under_voice": under}
+                           if placements else "no sounds placed"),
                           f"peak {AUDIBLE_DB[0]:.0f}..{AUDIBLE_DB[1]:.0f} dB against the voice, never above it")
             sync_rows = [{"i": i, "type": p["type"], "time": p["time"],
                           "beat": p.get("beat"), "beat_time": p.get("beat_time"),
@@ -1003,7 +1008,7 @@ def main(argv=None) -> int:
             sync_ok = bool(sync_rows) and all(
                 r["offset_ms"] is not None and r["offset_ms"] >= 0.0 and r["offset_ms"] <= 50.0
                 for r in sync_rows)
-            run.add_check("sfx_sync", "pass" if sync_ok else "fail",
+            run.add_check("sfx_sync", "pass" if (sync_ok or not sync_rows) else "fail",
                           {"max_lead_ms": max([-float(r["offset_ms"]) for r in sync_rows
                                                if r["offset_ms"] is not None] or [0.0]),
                            "max_late_ms": max([float(r["offset_ms"]) for r in sync_rows

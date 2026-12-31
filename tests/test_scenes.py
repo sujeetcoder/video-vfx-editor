@@ -371,6 +371,22 @@ def test_source_card_sits_on_its_b_roll():
     assert cards, picked["scenes"]
     c = cards[0]
     assert c["start"] >= 39.52 and c["end"] <= 43.52
+    # the kicker already says "स्रोत": the body must not repeat the prefix
+    assert c["detail"]["kicker"] == "स्रोत"
+    assert c["detail"]["text"] == "X / P — L"
+    assert "स्रोत" not in c["detail"]["text"]
+
+
+def test_single_segment_transition_report_has_no_cuts(tmp_path):
+    from transitions import single_segment_report
+    rep = single_segment_report(tmp_path / "cut.mp4", tmp_path / "out.mp4",
+                                {"segments": [[3.1, 12.0]], "duration": 8.9},
+                                {"fps": 30, "width": 1080, "height": 1920})
+    assert rep["count_cuts"] == 0 and rep["count_used"] == 0
+    assert rep["cuts"] == [] and rep["types"] == []
+    assert rep["size"] == [1080, 1920] and rep["fps"] == 30
+    assert rep["window"]["single_source"]["ok"] is True
+    assert "single segment" in rep["note"]
 
 
 def test_diagram_has_three_to_five_meaningful_steps():

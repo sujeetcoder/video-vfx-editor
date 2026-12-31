@@ -364,8 +364,16 @@ def main(argv=None) -> int:
             chroma_out = (state.get("artifacts") or {}).get("chroma")
             mask = Path(chroma_out).with_name("presenter-mask.mp4") if chroma_out else work / "presenter-mask.mp4"
             if not mask.is_file():
-                log("textbehind: no presenter mask for a behind card; it will render full-screen")
-                behind_card = None
+                # chroma is off (for example an awareness clip with no key): no
+                # matte exists, so the card stays a normal full card in graphics.py
+                log("textbehind: no presenter mask for a behind card; graphics renders it full")
+                if not args.dry_run:
+                    record_stage(root, state, "textbehind", path, effect="none")
+                run.add_check("text_behind", "pass", "skipped: no presenter mask (chroma off)",
+                              "behind card needs a presenter matte; graphics renders it full")
+                run.ok(output=str(path), artifacts=[str(path)],
+                       next_cmd=f'python scripts/caption.py "{path}" --burn')
+                return 0
 
         if behind_card is not None and not args.dry_run:
             from _motion3d import frame_path, render_card, renderer  # noqa: E402
@@ -473,6 +481,16 @@ def main(argv=None) -> int:
             Path(chroma_out).with_name("presenter-mask.mp4") if chroma_out
             else work / "presenter-mask.mp4")
         if not mask.is_file():
+            if args.from_plan and not args.text and not args.dry_run:
+                # chroma is off for this profile (no key): there is no matte, so
+                # the key-claim card stays a normal card and graphics.py draws it
+                log("textbehind: no presenter mask and chroma is off; graphics renders the card")
+                record_stage(root, state, "textbehind", path, effect="none")
+                run.add_check("text_behind", "pass", "skipped: no presenter mask (chroma off)",
+                              "behind text needs a presenter matte; graphics renders the card")
+                run.ok(output=str(path), artifacts=[str(path)],
+                       next_cmd=f'python scripts/caption.py "{path}" --burn')
+                return 0
             raise InvalidInput("no person mask next to the input",
                                fix="run chroma.py first: it writes presenter-mask.mp4")
         bg = args.bg or (plan.get("assets") or {}).get("background")

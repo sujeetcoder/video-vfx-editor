@@ -21,6 +21,16 @@
 - transitions.py handles a single-segment cut (continuous take): it copies the
   cut through with 0 cuts, and the transition gates pass as "no cuts" instead
   of failing with "nothing to join". Found by the 12 s awareness smoke run.
+- Second-input smoke fixes: a single-segment cut that starts after leading
+  silence now trims (the lossless copy dropped its seek offset with
+  `avoid_negative_ts make_zero` and checked nothing; it now verifies duration);
+  zero-event videos place no sound and the SFX gates pass as "no sounds placed";
+  textbehind skips cleanly when chroma is off (no matte) and graphics passes a
+  clip through when no card fits; `caption_word_accuracy` runs only on the
+  reference clip named in the fixture; `broll_count` does not warn when the
+  transcript named no b-roll; a clip shorter than one profile rhythm shot does
+  not fail `profile_cut_rhythm`; the audio mix ends with a short 80 ms fade
+  so a clip that ends on a word has no hard stop click.
 - Tests updated for the new card rules and matte string (`test_scenes.py`,
   `test_media_logic.py`).
 
