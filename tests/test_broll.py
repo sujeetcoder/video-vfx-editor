@@ -257,6 +257,14 @@ def test_zero_broll_inserts_warns_but_does_not_fail_full_frame(tmp_path, monkeyp
                                 "width": 1920, "height": 1080, "frame": {"w": 1920, "h": 1080}},
                                {"items": [weak]}, 60.0)
     assert {g["id"]: g for g in gates5}["broll_frame_change"]["status"] == "warn"
+    # a bright, full-content clip passes even when a plain wall matches the source
+    plain_wall = dict(behind, coverage=dict(behind["coverage"], changed_signal=0.87,
+                                            content_fraction=1.0, edge_luma=108.0))
+    gates6 = check.broll_gates(tmp_path / "chroma.mp4",
+                               {"inserts": [plain_wall], "requested": 1, "share": 0.1,
+                                "width": 1920, "height": 1080, "frame": {"w": 1920, "h": 1080}},
+                               {"items": [plain_wall]}, 60.0)
+    assert {g["id"]: g for g in gates6}["broll_frame_change"]["status"] == "pass"
 
 
 def test_stock_source_limit_and_429_hour_pause(tmp_path, monkeypatch):

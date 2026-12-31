@@ -31,6 +31,12 @@
   transcript named no b-roll; a clip shorter than one profile rhythm shot does
   not fail `profile_cut_rhythm`; the audio mix ends with a short 80 ms fade
   so a clip that ends on a word has no hard stop click.
+- `broll_frame_change` now passes a bright full-frame clip with >= 90% real
+  content when only a plain wall colour matches the source frame (a second
+  stock clip on the same topic hit 0.876 pixel change with 100% content).
+  A dark or blank clip still warns. Found by the fresh v6 run.
+- Tests: a single-segment transition report test and a broll bright-clip
+  test join the source-card "स्रोत once" check.
 - Tests updated for the new card rules and matte string (`test_scenes.py`,
   `test_media_logic.py`).
 

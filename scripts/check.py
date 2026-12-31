@@ -2113,12 +2113,19 @@ def broll_gates(path: Path, manifest: dict, credits: dict, duration: float) -> l
              "frame_changed": coverage, "edge_luma": edges},
             ">= 90% of the frame is real content, no bars",
             "the insert has real bars or letterboxing; pick a full-frame clip")
-        add("broll_frame_change", bool(signals) and min(signals) >= 0.90,
+        # a dark or blank clip is the real risk. A bright full-frame clip that shares
+        # a plain wall colour with the source can have a lower pixel-change score
+        # and still be real content: content_fraction and edge luma tell them apart.
+        moved = bool(signals) and min(signals) >= 0.90
+        solid = (bool(content) and min(content) >= 0.90
+                 and (not edges or min(edges) >= 60.0))
+        add("broll_frame_change", moved or solid,
             {"frame_changed": signals, "whole_frame": coverage, "regions": regions,
-             "edge_luma": edges},
+             "edge_luma": edges, "content_fraction": content},
             "signal only: share of pixels changed from the presenter frame; "
-            "for a behind-presenter insert measured outside the presenter mask",
-            "a low value can be a dark full-frame clip; check content_fraction before rejecting",
+            "for a behind-presenter insert measured outside the presenter mask; "
+            "a full-frame bright clip with >= 90% content also passes",
+            "the insert shows little real content or is near-black; pick another clip",
             warn_only=True)
     hero = [i for i in inserts if i.get("layout") == "hero-circle"]
     add("broll_hero_layout", len(hero) <= 1, len(hero), "0 or 1 hero insert per video",
