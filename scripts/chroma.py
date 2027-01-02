@@ -155,6 +155,143 @@ def key_graph(color_hex: str, sim: float, blend: float, despill_mix: float = 0.5
     return ",".join(parts)
 
 
+FADE_COLORS = {"flash": "white", "dip": "0x101C2E"}
+
+
+def deferred_fades(state: dict) -> list:
+    """Flat-colour transitions that transitions.py left for the keyed composite.
+
+    A flash/dip fade on a green-screen source breaks the key (the faded wall is
+    no longer green). transitions.py marks those cuts and chroma.py puts the
+    same full-frame fade on the composited picture, so the flash stays a flash.
+    """
+    side = None
+    st = ((state.get("stages") or {}).get("transitions") or {})
+    if st.get("sidecar") and Path(st["sidecar"]).is_file():
+        side = Path(st["sidecar"])
+    if side is None:
+        tr = (state.get("artifacts") or {}).get("transitions")
+        if not tr:
+            return []
+        for cand in (Path(tr).with_suffix(".json"), Path(tr).with_name("transitions.json")):
+            if cand.is_file():
+                side = cand
+                break
+    if side is None:
+        return []
+    data = read_json(side, {}) or {}
+    fades = []
+    for cut in data.get("cuts") or []:
+        if not cut.get("used") or cut.get("type") not in FADE_COLORS:
+            continue
+        if "fade_start" not in cut or "fade_end" not in cut:
+            continue
+        start, end = float(cut["fade_start"]), float(cut["fade_end"])
+        join = float(cut.get("out_time_render") or round((start + end) / 2.0, 3))
+        fades.append({"cut": cut.get("index"), "type": cut.get("type"),
+                      "color": FADE_COLORS[cut["type"]], "start": start, "end": end,
+                      "join": join, "length": round(end - start, 3)})
+    return fades
+
+
+def fade_composite(comp: str, fades: list, out_label: str = "out") -> str:
+    """Filtergraph tail that fades a composited label to a flat colour and back.
+
+    FFmpeg's fade filter holds the colour after a fade-out and before a fade-in,
+    so the timeline is split at every join: the part before the join fades out,
+    the part after it fades in, and the parts are concatenated. With no fades
+    the label is just pinned to yuv420p.
+    """
+    if not fades:
+        return f",format=yuv420p[{out_label}]"
+    intervals = []
+    cursor = 0.0
+    for f in sorted(fades, key=lambda x: float(x["join"])):
+        s, j, e = float(f["start"]), float(f["join"]), float(f["end"])
+        color = f.get("color") or FADE_COLORS.get(f.get("type"), "white")
+        if s - cursor > 0.001:
+            intervals.append((cursor, s, None, None))
+        intervals.append((s, j, "out", color))
+        intervals.append((j, e, "in", color))
+        cursor = e
+    intervals.append((cursor, None, None, None))
+    n = len(intervals)
+    parts = [f"[{comp}]split={n}" + "".join(f"[fc{i}]" for i in range(n))]
+    for i, (a, b, kind, color) in enumerate(intervals):
+        trim = f"trim=start={a:.3f}" + (f":end={b:.3f}" if b is not None else "")
+        chain = f"[fc{i}]{trim},setpts=PTS-STARTPTS"
+        if kind == "out":
+            chain += f",fade=t=out:st=0:d={max(b - a, 0.02):.3f}:color={color}"
+        elif kind == "in":
+            chain += f",fade=t=in:st=0:d={max(b - a, 0.02):.3f}:color={color}"
+        parts.append(chain + f"[fv{i}]")
+    parts.append("".join(f"[fv{i}]" for i in range(n))
+                 + f"concat=n={n}:v=1:a=0,format=yuv420p[{out_label}]")
+    return ";" + ";".join(parts)
+
+
+def measure_fades(out_path: Path, fades: list, limit_std: float = 8.0) -> dict:
+    """Gate: at every deferred flat fade the keyed composite reaches the flat colour.
+
+    A white flash must end on a near-uniform white frame; a navy dip on a
+    near-uniform navy frame at the join. The frames just outside the window
+    must not be flat, so a frozen colour plate cannot pass.
+    """
+    if not fades:
+        return {}
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return {"ok": False, "checked": 0, "frames": [], "why": "cv2 missing"}
+    cap = cv2.VideoCapture(str(out_path))
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    rows, ok_all = [], True
+
+    def grab(t: float):
+        idx = max(0, int(round(float(t) * fps)))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = cap.read()
+        return frame if ok and frame is not None else None
+
+    for f in fades:
+        join = float(f["join"])
+        color = f.get("color") or FADE_COLORS.get(f.get("type"), "white")
+        frame = grab(join)
+        row = {"cut": f.get("cut"), "type": f.get("type"), "join": round(join, 3),
+               "color": color, "ok": False}
+        if frame is not None:
+            small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
+            bgr = small.reshape(-1, 3).astype("float32")
+            mean = bgr.mean(axis=0)            # B, G, R
+            std = float(bgr.mean(axis=1).std())
+            row.update(mean_bgr=[round(float(x), 1) for x in mean], std=round(std, 2))
+            if color == "white":
+                flat = std <= limit_std and float(mean.min()) >= 220.0
+            else:
+                flat = (std <= limit_std and abs(float(mean[0]) - 46.0) <= 30.0
+                        and abs(float(mean[1]) - 28.0) <= 30.0
+                        and abs(float(mean[2]) - 16.0) <= 30.0)
+            row["flat"] = bool(flat)
+            # the frame before the fade window must still show the picture
+            before = grab(max(0.0, float(f["start"]) - 0.12))
+            after = grab(float(f["end"]) + 0.12)
+            edge_ok = True
+            for edge in (before, after):
+                if edge is None:
+                    continue
+                es = cv2.resize(edge, (160, 90), interpolation=cv2.INTER_AREA)
+                if float(es.reshape(-1, 3).astype("float32").mean(axis=1).std()) <= limit_std:
+                    edge_ok = False
+            row["edge_ok"] = bool(edge_ok)
+            row["ok"] = bool(flat and edge_ok)
+        ok_all = ok_all and bool(row["ok"])
+        rows.append(row)
+    cap.release()
+    return {"ok": bool(rows) and ok_all, "checked": len(rows), "frames": rows,
+            "limit_std": limit_std}
+
+
 BORDER_BAND = 0.10          # side bands where a near-white wall strip may touch the frame edge
 BORDER_V_MIN, BORDER_S_MAX = 140, 80  # white wall strip and its warm shadow; never skin, never green wall
 
@@ -464,6 +601,7 @@ def main(argv=None) -> int:
         work = work_dir(root, f"p-{path.stem}")
         plan_path = state.get("artifacts", {}).get("plan")
         plan = read_json(plan_path, {}) if plan_path and Path(plan_path).is_file() else {}
+        fades = deferred_fades(state)
         if args.from_plan and not (plan.get("effects") or {}).get("chroma"):
             # Nothing to key: the stage exists so the pipeline order stays fixed.
             if not args.dry_run:
@@ -489,10 +627,20 @@ def main(argv=None) -> int:
         if key is None:
             if args.from_plan:
                 run.warn("plan asked for chroma but no dominant green was measured; passing through")
+                passed = path
+                if fades and not (args.dry_run or args.analyze_only):
+                    # no key ran, so the deferred flat fades must still be drawn
+                    passed = work / "chroma-faded.mp4"
+                    fc = "[0:v]null[vsrc]" + fade_composite("vsrc", fades, "vout")
+                    cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
+                           "-filter_complex", fc,
+                           "-map", "[vout]", "-map", "0:a?", *encoder_args(dev["encoder"], 18),
+                           "-c:a", "copy", "-movflags", "+faststart", str(passed)]
+                    run_cmd(cmd, timeout=7200, check=True)
                 if not args.dry_run:
-                    record_stage(root, state, "chroma", path, effect="skipped-no-green")
-                run.ok(output=str(path), artifacts=[str(path)],
-                       next_cmd=f'python scripts/broll.py "{path}"')
+                    record_stage(root, state, "chroma", passed, effect="skipped-no-green")
+                run.ok(output=str(passed), artifacts=[str(passed)],
+                       next_cmd=f'python scripts/broll.py "{passed}"')
                 return 0
             raise InvalidInput(
                 "no dominant green found on the border",
@@ -583,7 +731,7 @@ def main(argv=None) -> int:
                     bg_input = None
             if bg_input is not None:
                 fc = (f"[1:v]fps={src_fps:.6f},scale={src_w}:{src_h}[bgv];{fg};"
-                      f"[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
+                      f"[bgv][fg]overlay=shortest=1[comp]" + fade_composite("comp", fades, "out"))
                 cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                        "-i", str(bg_input), "-filter_complex", fc, "-map", "[out]",
                        "-map", "0:a?", *encoder_args(dev["encoder"], 18), "-c:a", "aac",
@@ -591,7 +739,7 @@ def main(argv=None) -> int:
             else:
                 fc = (f"[1:v]scale={src_w}:{src_h}:force_original_aspect_ratio=increase,"
                       f"crop={src_w}:{src_h},fps={src_fps:.6f}[bgv];{fg};"
-                      f"[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
+                      f"[bgv][fg]overlay=shortest=1[comp]" + fade_composite("comp", fades, "out"))
                 # The looped still must run at the source fps, not ffmpeg's 25 fps
                 # default, or the composite loses frames and drifts from the voice.
                 cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
@@ -602,12 +750,24 @@ def main(argv=None) -> int:
         else:
             src_fps = _fps_value((src_probe.get("streams") or [{}])[0])
             fc = (f"[0:v]{graph}[fg];color=c={args.bg_color}:s={src_w}x{src_h}:d={duration:.3f}:"
-                  f"r={src_fps:.6f}[bgv];[bgv][fg]overlay=shortest=1,format=yuv420p[out]")
+                  f"r={src_fps:.6f}[bgv];[bgv][fg]overlay=shortest=1[comp]"
+                  + fade_composite("comp", fades, "out"))
             cmd = [ffmpeg_bin(), "-hide_banner", "-nostdin", "-y", "-i", str(path),
                    "-filter_complex", fc, "-map", "[out]", "-map", "0:a?",
                    *encoder_args(dev["encoder"], 18), "-c:a", "aac",
                    "-movflags", "+faststart", str(out_path)]
+        (work / "composite.filter").write_text(fc + "\n", encoding="utf-8", newline="\n")
         rc, out = run_cmd(cmd, timeout=7200)
+        if rc != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+            if fades:
+                # A broken fade graph must never leave a 0-byte composite behind
+                # silently: report the real FFmpeg error and the graph tail.
+                log(f"ERROR chroma: composite with {len(fades)} deferred fade(s) failed "
+                    f"(rc={rc}); graph tail: {fc[-300:]}")
+            raise InvalidInput(
+                f"chroma composite failed (rc={rc}): {(out or '').strip()[-700:]}",
+                fix="read the FFmpeg error above; the keyed composite was not written",
+                doc="references/troubleshooting.md#chroma")
 
         # Save the matte itself: textbehind.py puts big text behind the presenter
         # with this alpha, so no second model is needed.
@@ -648,6 +808,17 @@ def main(argv=None) -> int:
                     "why": str(exc)[:160]}
         analysis["halo"] = halo
         analysis["background_motion"] = bg_motion
+        analysis["deferred_fades"] = fades
+        if fades:
+            try:
+                fades_proof = measure_fades(out_path, fades)
+            except Exception as exc:  # noqa: BLE001 - a measure failure is reported, not hidden
+                fades_proof = {"ok": False, "checked": 0, "frames": [], "why": str(exc)[:160]}
+            analysis["fades_proof"] = fades_proof
+            run.add_check("chroma_fade_flat", "pass" if fades_proof.get("ok") else "fail",
+                          {"checked": fades_proof.get("checked"),
+                           "frames": fades_proof.get("frames")},
+                          "every deferred flat fade reaches the flat colour at the join")
         write_json(work / "chroma.json", analysis)
         run.add_check("chroma_clean", "pass" if leak["leak"] <= 0.02 else "fail", leak,
                       "<= 2% of the wall pixels stay green after the key")

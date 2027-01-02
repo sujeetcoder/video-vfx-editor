@@ -125,6 +125,33 @@ def test_graph_never_blends_two_shots():
     assert starts == [0.85, 1.85, 2.85]
 
 
+def test_flat_fades_defer_when_chroma_will_key():
+    from chroma import fade_composite
+    from transitions import rendered_joins
+    segs = [(0.0, 1.0), (1.5, 2.5), (3.0, 4.0)]
+    cuts = [{"used": True, "type": "flash", "length": 0.3},
+            {"used": True, "type": "dip", "length": 0.3}]
+    graph, *_ = build_graph(segs, cuts, [0.0, 0.0], 1920, 1080, 30, defer_flat=True)
+    # no flat fade on the raw wall; the zoom moves still stay in the source graph
+    assert graph.count(",fade=t=out") == 0 and graph.count(",fade=t=in") == 0
+    assert graph.count("afade=") == 4                 # the audio joins still fade
+    # the render keeps round(dur * source_fps) frames, so the real joins drift
+    assert rendered_joins([(0.0, 2.0), (2.0, 4.0)], 30.0501, 30) == [2.0]
+    assert rendered_joins([(0.0, 2.0), (2.0, 4.0)], 60.0, 30) == [4.0]
+    # chroma splits the keyed composite at each join and fades it to flat colour
+    fades = [{"type": "flash", "color": "white", "start": 4.85, "end": 5.0, "join": 5.0},
+             {"type": "dip", "color": "0x101C2E", "start": 8.85, "end": 9.0, "join": 9.0}]
+    fades[0]["end"] = 5.15
+    fades[1]["end"] = 9.15
+    chain = fade_composite("comp", fades, "out")
+    assert "[comp]split=7" in chain
+    assert "fade=t=out:st=0:d=0.150:color=white" in chain      # 4.85 -> 5.00
+    assert "fade=t=in:st=0:d=0.150:color=white" in chain       # 5.00 -> 5.15
+    assert "fade=t=out:st=0:d=0.150:color=0x101C2E" in chain   # 8.85 -> 9.00
+    assert "concat=n=7:v=1:a=0" in chain
+    assert fade_composite("comp", []) == ",format=yuv420p[out]"
+
+
 def test_legacy_type_names_map_to_safe_styles():
     from transitions import canonical
     assert canonical("slide") == "punch"

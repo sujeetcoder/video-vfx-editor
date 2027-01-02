@@ -882,6 +882,14 @@ def matte_gates(state: dict) -> list:
         out.append({"id": "matte_halo", "status": "warn", "value": "not measured",
                     "target": "<= 3% bright pixels on the inner matte edge",
                     "fix": "re-run chroma.py so the halo is measured"})
+    fp = data.get("fades_proof")
+    if isinstance(fp, dict):
+        fok = bool(fp.get("ok"))
+        out.append({"id": "chroma_fade_flat", "status": "pass" if fok else "fail",
+                    "value": {"checked": fp.get("checked"), "frames": fp.get("frames")},
+                    "target": "a deferred flash/dip reaches its flat colour (uniform white/navy) "
+                              "at the join on the keyed composite, and the frames beside it are not flat",
+                    "fix": None if fok else "check the fade composite in chroma.py; re-run chroma.py"})
     return out
 
 

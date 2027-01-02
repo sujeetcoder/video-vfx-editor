@@ -193,19 +193,45 @@ def handles(segments: list, cuts: list) -> list:
     return [0.0 for _ in range(max(len(segments) - 1, 0))]
 
 
+def src_fps_of(src_video: Path, fallback: float = 30.0) -> float:
+    """Source frame rate: the render keeps this many frames per shot."""
+    try:
+        st = (ffprobe_json(src_video).get("streams") or [{}])[0]
+        raw = str(st.get("avg_frame_rate") or st.get("r_frame_rate") or "")
+        num, den = raw.split("/")
+        value = float(num) / float(den or 1)
+        return value if value > 1.0 else float(fallback)
+    except Exception:  # noqa: BLE001 - a probe miss falls back to the output fps
+        return float(fallback)
+
+
+def rendered_joins(segments: list, src_fps: float, out_fps: float) -> list:
+    """Real join time of every cut in the rendered file (frame-quantized)."""
+    joins, frames = [], 0
+    for i in range(max(len(segments) - 1, 0)):
+        a, b = segments[i]
+        frames += int(round(max(float(b) - float(a), 0.05) * src_fps))
+        joins.append(round(frames / float(out_fps), 3))
+    return joins
+
+
 def _zoom_expr(ramp: str, var: str = "iw") -> str:
     """Zoom factor from a ramp in [0, 1] (1 = full zoom, 0 = normal)."""
     return f"trunc({var}*(1+{ZOOM_MAX:.2f}*{ramp})/2)*2"
 
 
 def build_graph(segments: list, cuts: list, hs: list, width: int, height: int,
-                fps: int, fade_ms: int = 30) -> tuple:
+                fps: int, fade_ms: int = 30, defer_flat: bool = False) -> tuple:
     """Filtergraph, output labels and the time of each transition in the render.
 
     Each segment is trimmed once and kept at its own length. A zoom or a fade is
     applied inside the segment (never between two shots), then the segments are
     concatenated. Returns (graph, total, v, a, starts_out, joins_out); a used
     transition window is [joins_out - length/2, joins_out + length/2].
+
+    defer_flat=True leaves the flat-colour fades (flash/dip) out of the source
+    graph: a green-screen source is keyed later, and a fade on the raw wall
+    breaks the key. chroma.py puts the same fade on the keyed composite instead.
     """
     fade = max(fade_ms, 1) / 1000.0
     n = len(segments)
@@ -226,7 +252,7 @@ def build_graph(segments: list, cuts: list, hs: list, width: int, height: int,
             chain += (f",scale=eval=frame:w='{_zoom_expr(ramp, 'iw')}'"
                       f":h='{_zoom_expr(ramp, 'ih')}':flags=bicubic,"
                       f"crop={width}:{height},setsar=1")
-        elif head_type in ("flash", "dip") and head_h > 0:
+        elif head_type in ("flash", "dip") and head_h > 0 and not defer_flat:
             color = TRANSITIONS[head_type]["color"]
             chain += f",fade=t=in:st=0:d={head_h:.4f}:color={color}"
         # single-source move of this segment's tail (outgoing side of the cut)
@@ -235,7 +261,7 @@ def build_graph(segments: list, cuts: list, hs: list, width: int, height: int,
             chain += (f",scale=eval=frame:w='{_zoom_expr(ramp, 'iw')}'"
                       f":h='{_zoom_expr(ramp, 'ih')}':flags=bicubic,"
                       f"crop={width}:{height},setsar=1")
-        elif tail_type in ("flash", "dip") and tail_h > 0:
+        elif tail_type in ("flash", "dip") and tail_h > 0 and not defer_flat:
             color = TRANSITIONS[tail_type]["color"]
             chain += f",fade=t=out:st={max(dur - tail_h, 0.0):.4f}:d={tail_h:.4f}:color={color}"
         chain += ",setsar=1"
@@ -379,10 +405,20 @@ def measure_single_source(path: Path, cuts: list, joins: list) -> dict:
         small = cv2.resize(frame, (160, 90), interpolation=cv2.INTER_AREA)
         return cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
 
-    frames_out, checked, worst = [], 0, 1.0
+    frames_out, checked, worst, deferred = [], 0, 1.0, 0
     ok_all = True
     for cut, join in zip(cuts, joins):
         if not cut.get("used"):
+            continue
+        if cut.get("deferred_to_chroma"):
+            # this render holds a plain cut: the flat fade is put on the keyed
+            # composite by chroma.py, which measures the flat frame there
+            # (gate chroma_fade_flat). No frame here can mix two shots.
+            frames_out.append({"cut": cut.get("index"), "join": round(float(join), 3),
+                               "style": canonical(cut.get("type")) or "flash",
+                               "score": None, "single": "deferred to chroma",
+                               "ok": True, "deferred": True})
+            deferred += 1
             continue
         kind = canonical(cut.get("type")) or "punch"
         style = TRANSITIONS[kind]["style"]
@@ -429,7 +465,9 @@ def measure_single_source(path: Path, cuts: list, joins: list) -> dict:
             if not checked_row["ok"]:
                 ok_all = False
     cap.release()
-    return {"ok": bool(ok_all and checked > 0), "checked": checked,
+    if checked == 0 and deferred == 0:
+        ok_all = False
+    return {"ok": bool(ok_all), "checked": checked, "deferred": deferred,
             "min_score": round(worst, 4) if checked else None,
             "threshold": SINGLE_SOURCE_MIN, "frames": frames_out}
 
@@ -664,15 +702,29 @@ def main(argv=None) -> int:
             type_counts[pick] = type_counts.get(pick, 0) + 1
             last_used_type = pick
         hs = handles(segments, cuts)
+        # A keyed (green-screen) source is keyed after this stage, so a flat fade
+        # baked into the raw wall is lost or leaves a white patch. Leave those
+        # two flat styles to chroma.py, which fades the keyed composite instead.
+        defer_flat = bool((plan.get("effects") or {}).get("chroma"))
         graph, total, vlabel, alabel, starts_out, joins_out = build_graph(
             segments, cuts, hs, width, height, fps,
-            int((plan.get("cut") or {}).get("fade_ms", 30)))
+            int((plan.get("cut") or {}).get("fade_ms", 30)), defer_flat=defer_flat)
+        # The render resamples the source frame grid to the output fps, so a shot
+        # keeps round(dur * source_fps) frames and the real join drifts a little
+        # from the nominal sum of seconds. Measure the real join for later stages.
+        render_joins = rendered_joins(segments, src_fps_of(src_video, fps), fps)
         timeline = [s if s is not None else 0.0 for s in starts_out]
-        for cut, at in zip(cuts, joins_out):
+        for cut, at, at_render in zip(cuts, joins_out, render_joins):
             # where the join sits in the rendered file: sfx.py places against this
             cut["out_time"] = at
+            cut["out_time_render"] = at_render
             if cut.get("used"):
                 cut["out_start"] = round(float(at) - float(cut["length"]) / 2, 3)
+                if defer_flat and cut.get("type") in ("flash", "dip"):
+                    half = float(cut["length"]) / 2
+                    cut["deferred_to_chroma"] = True
+                    cut["fade_start"] = round(float(at_render) - half, 3)
+                    cut["fade_end"] = round(float(at_render) + half, 3)
 
         out_path = Path(args.out) if args.out else work / "transitioned.mp4"
         graph_path = work / "transitions.filter"
