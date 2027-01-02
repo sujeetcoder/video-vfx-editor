@@ -76,7 +76,7 @@ python scripts/forge.py clip "D:\videos\podcast.mp4" --yes
 | sentence_boundaries | source words + sentence units: no cut word, first/last word at a unit edge |
 | no_overlap | clip start/end times |
 | hook_present | hook ASS dialogue, timing ≤ 1 s / ≥ 1.2 s, and a real top-band pixel change |
-| face_in_frame | tracked face box vs the planned crop path (the crop the render uses) + face samples on the rendered frames. A normal-size box must lie inside the frame; a face wider than 88% of the frame is measured at 88% round its centre. A face touching the frame edge, a box outside the crop, or no measurable face (warn) |
+| face_in_frame | tracked face box vs the planned crop path (the crop the render uses) + face samples on the rendered frames. A normal-size box must lie inside the frame (2% of the frame side as slack); a face wider than 88% of the frame is measured at 88% round its centre. A face touching the rendered frame edge, a box outside the crop, or no measurable face (warn) |
 | captions_in_sync | SRT cue times vs clip words, word coverage, ASS present |
 | sensitive_words | bleep audio measure (original gone, beep present) + caption mask audit |
 | audio_levels | −14 ± 2 LUFS, true peak ≤ −1 dBTP, no clipped samples, no cut-click samples |

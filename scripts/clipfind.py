@@ -485,7 +485,15 @@ def hook_title(units: list, win: dict, max_words: int = 6, max_chars: int = 46) 
             break
         take.append(t)
     title = " ".join(take).strip().rstrip(".,!?।॥;:—-")
-    return title or units[idx]["text"][:max_chars].strip()
+    if not title:
+        title = units[idx]["text"][:max_chars].strip()
+    try:
+        # same rule as the captions and the hook band: numbers read as ASCII digits
+        from _numbers import normalize_numbers
+        title = normalize_numbers(title)
+    except Exception:  # noqa: BLE001 - normalisation must never break the title
+        pass
+    return title
 
 
 def padded_window(win: dict, words: list, duration: float) -> dict:

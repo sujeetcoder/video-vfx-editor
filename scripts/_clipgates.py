@@ -228,7 +228,8 @@ def face_geometry_check(camera: dict) -> dict:
     A face that is wider (or taller) than 88% of the frame cannot fit fully in it:
     such a box is measured at 88% round its centre, so the check asks that the
     face centre stays near the middle of the frame. A normal-size box must lie
-    fully inside the crop (2 px tolerance).
+    fully inside the crop (2% of the frame side as measurement slack, at least
+    2 px: a face box is an estimate from a Haar detection, not a pixel-exact edge).
     """
     crop = (camera or {}).get("crop") or {}
     boxes = (camera or {}).get("face_boxes") or []
@@ -237,6 +238,7 @@ def face_geometry_check(camera: dict) -> dict:
     if not (cw and chh and path and boxes):
         return {"available": False, "ok": None, "boxes": 0, "outside": []}
     outside, shrunk = [], 0
+    tol_x, tol_y = max(2.0, 0.02 * cw), max(2.0, 0.02 * chh)
     for t, x0, y0, x1, y1 in boxes:
         x, y = _crop_at(path, float(t))
         cx, cy = (float(x0) + float(x1)) / 2.0, (float(y0) + float(y1)) / 2.0
@@ -244,8 +246,8 @@ def face_geometry_check(camera: dict) -> dict:
         ehw, ehh = min(hw, FACE_MAX_FRAC * cw), min(hh, FACE_MAX_FRAC * chh)
         if ehw < hw - 0.01 or ehh < hh - 0.01:
             shrunk += 1
-        if not (cx - ehw >= x - 2.0 and cx + ehw <= x + cw + 2.0
-                and cy - ehh >= y - 2.0 and cy + ehh <= y + chh + 2.0):
+        if not (cx - ehw >= x - tol_x and cx + ehw <= x + cw + tol_x
+                and cy - ehh >= y - tol_y and cy + ehh <= y + chh + tol_y):
             outside.append({"t": round(float(t), 2),
                             "face_box": [round(x0), round(y0), round(x1), round(y1)],
                             "crop": [round(x), round(y), round(x + cw), round(y + chh)]})

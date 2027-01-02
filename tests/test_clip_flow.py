@@ -294,6 +294,13 @@ def test_face_geometry_check_and_crop_interpolation():
     cam_huge_off = {"crop": {"w": 606, "h": 1080, "path": [[0.0, 684.0, 0.0]]},
                     "face_boxes": [[0.0, 400.0, 111.0, 1019.0, 755.0]]}
     assert clipgates.face_geometry_check(cam_huge_off)["ok"] is False
+    # 2% of the frame side is measurement slack (606 -> 12 px); more fails
+    cam_near = {"crop": {"w": 606, "h": 1080, "path": [[0.0, 472.0, 0.0]]},
+                "face_boxes": [[0.0, 464.0, 82.0, 928.0, 565.0]]}
+    assert clipgates.face_geometry_check(cam_near)["ok"] is True
+    cam_far = {"crop": {"w": 606, "h": 1080, "path": [[0.0, 472.0, 0.0]]},
+               "face_boxes": [[0.0, 420.0, 82.0, 884.0, 565.0]]}
+    assert clipgates.face_geometry_check(cam_far)["ok"] is False
 
 
 def test_crop_plan_stores_crop_path_and_face_boxes():
