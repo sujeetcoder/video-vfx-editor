@@ -77,27 +77,27 @@ look, pace, audio treatment, extra effects. Do not re-ask anything answered in
 Defaults that matter: captions **Hindi (Devanagari)**, aspect **9:16** for
 shorts/reels, loudness **−14 LUFS** (−16 podcast), true peak **≤ −1 dBTP**.
 
-## 3. Job type `clip` (long video → 3–10 vertical clips)
+## 3. Clipping — `forge clip <file or link>` (long video → ranked short clips)
 
-```bash
-python scripts/forge.py init "https://youtu.be/..." --job clip --json
-python scripts/forge.py run --until plan --json
-# ingest needs --acknowledge-rights for URLs (YouTube ToS)
-```
-
-`plan.py` writes `candidates.json` and prints a compact table (≤30 rows) with
-five signals: speech, pace, hook, self-containedness, external position.
-**You rank it, the user approves.** Then:
-
-```bash
-python scripts/forge.py approve 1 4 7 --json
-python scripts/clips.py --from-plan --json
-```
-
-`clips.py` writes `clip_NN.mp4` + `.srt` + `.jpg` + `.json` + `manifest.json` +
-`review.html` under the run output folder, for example
-`D:\master_folder_coding\video-vfx-editor\edit\out\run-<id>\`. `--rules` gives a deterministic
-fallback ranking. This measures clip strength, **not virality** — say so.
+One command: ingest → clip questions → cleaned word-level ASR → highlight
+ranking → render → 10 clipping gates. `python scripts/forge.py clip
+"D:\videos\podcast.mp4"` asks, prints the ranked list, renders on yes;
+`--acknowledge-rights` is needed for a link (you own it or may reuse it);
+`--yes` = defaults + render; `--list-only` = list only; `--answers clip.json
+--go` repeats a run exactly. Questions (intake style, each a flag too — full
+list in `references/clipping.md`): aspect (9:16, 1:1, 16:9), count, length
+(20–60 s), language (hi, hinglish, en, none), caption style, grade (look,
+`choose` for 3 previews, or `none`), bleep, topic, music, SFX, end card, b-roll
+folder. `--asr-model small` is fast; use `large-v3` for final Hindi captions.
+A YouTube link needs Node.js, Deno or Bun on PATH.
+`clip-NN/` = `clip.mp4`, `captions.srt/.ass`, `meta.json`, `thumb.jpg`,
+`sheet.jpg`; the batch = `clips.json`, `check.json`, `clip.json`; default output
+`<root>/clips/` (root: `--project`, `VFE_PROJECT`, or
+`<cwd>/edit/clips/<source-key>`). Gates: count, duration, sentence boundaries,
+no overlap, hook present, face in frame, captions in sync, sensitive words,
+audio levels, playable. Score = clip strength (hook, complete thought, facts,
+emotion, energy, no dead air, topic) — **not virality**. Say so. Older manual flow:
+`init --job clip` → `run --until plan` → `approve 1 4 7` → `clips.py --from-plan`. Details: `references/clipping.md`.
 
 ## 4. What to read, and only when
 

@@ -422,10 +422,16 @@ def main(argv=None) -> int:
     p_appr = sub.add_parser("approve")
     p_appr.add_argument("ids", nargs="*", help="candidate ids, e.g. 1 4 7")
     p_appr.add_argument("--all", action="store_true")
+    p_clip = sub.add_parser("clip", help="clip a long video or link into ranked, publish-ready short clips")
+    from shorts import add_clip_args  # noqa: E402 - local import keeps forge startup light
+    add_clip_args(p_clip)
 
     args = parser.parse_args(rest)
     for key, value in vars(common).items():
         setattr(args, key, value)
+    if args.cmd == "clip":
+        from shorts import run as run_clip  # noqa: E402 - clip flow has its own root and stage
+        return run_clip(args)
     root = project_root(args.project)
 
     with stage("forge", args) as run:

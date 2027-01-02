@@ -54,7 +54,7 @@ to re-link the agent folders, then restart the agent so it reloads `SKILL.md`.
 - **Chroma**: samples the real green, sweeps similarity × blend, despills, white/black QC
 - **Matte**: person cutout without green screen (rembg / BiRefNet / RVM / SAM2)
 - **Reframe**: 16:9 → 9:16 with face-tracked virtual camera and crop-loss guard
-- **Clips**: sentence-snapped windows, 5-signal scoring table, agent ranks, you approve
+- **Clips (`forge clip <file|link>`)**: one command: questions → cleaned word ASR **→ sentence-snapped ranked highlights (hook, complete thought, facts, emotion, energy, no dead air, topic) → per-clip render (face-tracked reframe, animated captions, bleep + mask, optional grade, music bed, SFX on hook/end card, hook title, end card) → 10 clip gates; each clip gets its own folder with mp4, captions, meta.json, thumb and sheet. The older 5-signal manual flow (`init --job clip`, `approve`, `clips.py`) still works.
 - **Style**: learns 12+ facets from 3–5 references, then enforces tolerance
 - **Motion/SFX**: HyperFrames bridge (Node) and earshot, both gated
 - **Gates**: loudness, black/freeze, caption overflow, platform specs, contact sheets

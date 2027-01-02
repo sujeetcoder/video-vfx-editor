@@ -26,6 +26,13 @@ Node <20 or missing blocks motion graphics. `node -v`, then
 ## yt-dlp
 URL ingest fails on age/region locks: `pip install --user -U yt-dlp` then
 `--cookies-from-browser chrome`. URL jobs require `--acknowledge-rights`.
+A YouTube link needs a JavaScript runtime on PATH (Node.js, Deno or Bun).
+`ingest.py` passes the first one it finds to yt-dlp with `--js-runtimes`.
+Without it yt-dlp lists no usable formats, or the download ends with
+`HTTP Error 403`. Install Node 20+ (`node -v` to check), then retry the link.
+If the site still refuses, pass a local file path instead (download the
+video in your browser) or `--cookies-from-browser chrome` with your own
+signed-in browser. No key and no paid service is needed.
 
 ## asr
 No backend → `pip install --user faster-whisper`. PyAV 19 removed the

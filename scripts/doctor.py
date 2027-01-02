@@ -48,6 +48,15 @@ def _run_ver(cmd: list, timeout: int = 15) -> str:
         return ""
 
 
+def _run_text(cmd: list, timeout: int = 30) -> str:
+    """Full stdout + stderr of a probe command (the filter list is many lines)."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (r.stdout or "") + (r.stderr or "")
+    except Exception:  # noqa: BLE001 - a probe must never fail the doctor
+        return ""
+
+
 def _three_files(root: Path) -> tuple:
     script = ROOT / "motion3d" / "render.mjs"
     three = None
@@ -177,6 +186,33 @@ def collect(root) -> list:
         add("edit_writable", "pass", f"{ed} writable", "project edit/ folder writable")
     else:
         add("edit_writable", "fail", f"{ed}: {detail}", "project edit/ folder writable", FIX["edit"])
+    # clipping flow: modules import, caption presets and the FFmpeg filters it needs
+    try:
+        import clipfind  # noqa: F401 - import check
+        import _clipgates  # noqa: F401 - import check
+        import shorts  # noqa: F401 - import check
+        from caption import STYLES
+        need_styles = ("shorts-pop", "bold-yellow")
+        missing_styles = [s for s in need_styles if s not in STYLES]
+        add("clip_flow", "pass" if not missing_styles else "fail",
+            f"forge clip ready; caption styles: {', '.join(sorted(STYLES)[:5])}"
+            if not missing_styles else f"missing caption style(s): {missing_styles}",
+            "clip finder, clip pipeline and clip gates import; caption presets present",
+            FIX["python"])
+    except Exception as exc:  # noqa: BLE001 - a broken import is a doctor failure
+        add("clip_flow", "fail", str(exc)[:60], "clip pipeline modules import", FIX["python"])
+    ff_bin = ff or shutil.which("ffmpeg")
+    if ff_bin:
+        filters = _run_text([str(ff_bin), "-hide_banner", "-filters"], timeout=30)
+        need = ("subtitles", "loudnorm", "crop", "overlay", "sidechaincompress", "chromakey")
+        missing_filters = [n for n in need if n not in filters]
+        if missing_filters:
+            add("clip_filters", "fail", f"missing: {', '.join(missing_filters)}"
+                if filters else "filter list unreadable",
+                "FFmpeg filters for clipping: " + ", ".join(need), FIX["ffmpeg"])
+        else:
+            add("clip_filters", "pass", "subtitles, loudnorm, crop, overlay, sidechaincompress, chromakey",
+                "FFmpeg filters for clipping present")
     return checks
 
 

@@ -1,5 +1,63 @@
 # Changelog
 
+## Unreleased — clipping flow (`forge clip`) and keyed flat-fade fix
+
+- New clipping flow, one command: `forge clip <file|link>`. It asks the clip
+  questions in the editing-intake style (aspect, number of clips, length range
+  default 20–60 s, caption language or none, caption style, optional grade with
+  3-preview `choose` flow, bleep safe mode, focus topic, music bed, SFX, end
+  card, local b-roll folder), prints a ranked highlight list (id, start–end,
+  length, score, hook title in the video's language, one-line reason), and
+  renders the full set on `--go` or a yes answer. Every answer is a flag and
+  `--answers clip.json --go` repeats a run exactly; `--yes` accepts defaults;
+  `--list-only` prints the list only; `--asr-model small` is the clip default.
+- `scripts/clipfind.py`: new `find_highlights`, `sentence_units`,
+  `build_sentence_windows`, `score_highlight`, `padded_window`, `hook_title`,
+  `energy_profile`, `ranked_table`. Sentence-snapped, non-overlapping windows
+  scored on hook (first 3 s), complete thought, facts/numbers, emotion/energy,
+  no dead air and optional topic. Old `find_candidates` and `score_window` are
+  unchanged for `plan.py`.
+- `scripts/shorts.py`: per-clip render in one FFmpeg pass with face-tracked
+  reframe, word-level animated captions, bleep + caption mask, optional grade,
+  local ducked music bed, SFX only on the hook title and end card, hook title
+  in the first seconds, optional end card, 2-pass loudnorm (−14 LUFS, −1 dBTP),
+  clean start/end fades. Outputs per clip: `clip.mp4`, `captions.srt`,
+  `captions.ass`, `meta.json`, `thumb.jpg`, `sheet.jpg`; batch `clips.json`,
+  `check.json`, `clip.json`.
+- `scripts/_clipgates.py`: 10 clipping gates measured on the real outputs — clip
+  count, duration range, sentence boundaries (no cut word, unit edges),
+  no overlap, hook present + burned (top-band pixel change), face in frame,
+  captions in sync, sensitive words (bleep audio + caption audit), audio levels
+  (loudness, true peak, clipped samples, cut-click samples), playable.
+- Clipping proof fixes: `ingest.py` passes the local JavaScript runtime
+  (Node.js, Deno or Bun) to yt-dlp with `--js-runtimes` so YouTube links
+  download (without it yt-dlp ends with HTTP 403); clip reframe uses the
+  full-height aspect window (606×1080 for 9:16 from 1920×1080, no 1.25×
+  punch-in) so the face has margin; the face gate measures the tracked face
+  box against the planned crop path and caps a box at 88% of the frame round
+  its centre (a face as wide as the frame cannot fit fully); hook titles drop
+  leading and trailing dangling words ("में...", "के"); the audio gate
+  decodes the stereo channels (a mono downmix showed false clipping); a
+  transcript whose only failed ASR check is `asr_no_holes` is accepted when
+  every gap over 2.5 s is measured silence below −40 dB in the source.
+- `forge clip` wired into the CLI; doctor adds `clip_flow` and `clip_filters`.
+  SKILL.md section 3, README, `references/clipping.md` and
+  `references/clip-scoring.md` updated; agent paste rebuilt.
+- Piece A: keyed (green-screen) flat fades. Flash/dip transitions on a chroma
+  source were baked into the raw green wall before keying, so the wall failed
+  to key (washed ghost presenter + bright inset rectangle from border cleanup,
+  dip lost). `transitions.py` now defers flat fades when `plan.effects.chroma`
+  is true and records `fade_start`/`fade_end`/`out_time_render`; `chroma.py`
+  (`fade_composite`) splits the keyed composite at each join and applies the
+  flat fade out + in there; `check.py` adds gate `chroma_fade_flat` from
+  `chroma.json` `fades_proof`; `transitions.py` skips deferred cuts in the
+  single-source frame gate. `deferred_fades` reads the stage sidecar
+  (`transitions.json`), not a guessed path beside the artifact. A failed
+  composite now raises with the real FFmpeg error instead of a 0-byte file.
+- Tests: `tests/test_clip_flow.py` (highlight finder, clip gates, answers,
+  ASS builders, crop plan, caption mask) and `test_transitions_sfx.py::
+  test_flat_fades_defer_when_chroma_will_key`.
+
 ## Unreleased — client-ready pass (card labels, matte halo, viewer review)
 
 - Card labels come from complete clauses (`clause_units`, `clean_label`,

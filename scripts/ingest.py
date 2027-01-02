@@ -94,6 +94,13 @@ def ingest_url(url: str, root, cookies: str | None, max_height: int, dry_run: bo
     cmd = [*base]
     if cookies:
         cmd += ["--cookies-from-browser", cookies]
+    # YouTube serves its formats only after a JavaScript challenge. yt-dlp needs
+    # a JS runtime on PATH for that (Node.js, Deno or Bun); without it the
+    # download fails with HTTP 403 or "only images are available".
+    for name in ("node", "deno", "bun"):
+        if which(name):
+            cmd += ["--js-runtimes", name]
+            break
     cmd += ["--no-playlist", "-f",
             f"bv*[height<={max_height}]+ba/b[height<={max_height}]/b",
             "--merge-output-format", "mp4", "-o", template, "--restrict-filenames", "--", url]
